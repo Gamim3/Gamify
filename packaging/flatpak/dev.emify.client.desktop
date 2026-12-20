@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Gamify
+Comment=Modern Navidrome & Local Library Music Client
+Exec=gamify
+Icon=dev.emify.client
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;Music;
+StartupWMClass=emify-app

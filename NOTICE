@@ -1,0 +1,48 @@
+Gamify
+Copyright (C) 2025-2026 Gamime - Nodemi
+Official Repository: https://github.com/Gamim3/Gamify
+
+================================================================================
+ATTRIBUTION & LICENSE NOTICE
+================================================================================
+
+Gamify is a non-commercial, open-source music client created, designed, and
+directed by Gamime - Nodemi to add features that were missing from existing
+music players. Gamify is not commercial and does not accept donations.
+
+1. SOURCE CODE LICENSE (GNU AGPL-3.0-only)
+   The source code of this repository is licensed under the GNU Affero General
+   Public License, Version 3.0 ONLY (SPDX: AGPL-3.0-only). See the root LICENSE
+   file for the complete license text.
+
+   In accordance with GNU AGPL-3.0 (Sections 7 and 13):
+   - All copies, forks, ports, and derivative works MUST preserve this NOTICE
+     file and all copyright / attribution headers crediting Gamime - Nodemi.
+   - Any modified version that interacts with users over a computer network
+     (including self-hosted web apps, public instances, or backend services)
+     MUST prominently offer all users access to the Complete Corresponding
+     Source Code under GNU AGPL-3.0-only.
+
+2. GAMIFY QUEUE & FLOW ENGINE PROTECTION
+   The Gamify Queue & Flow Engine is a flagship original system of this project,
+   comprising:
+     - apps/web/src/lib/smartQueueEngine.ts
+     - apps/web/src/lib/smartQueueFlowEngine.ts
+     - apps/web/src/lib/acousticEnergy.ts
+     - apps/web/src/lib/energyMemoryStore.ts
+     - apps/web/src/lib/skipMemoryStore.ts
+     - apps/web/src/lib/dailyMixEngine.ts
+     - apps/web/src/lib/deepMixEngine.ts
+     - apps/web/src/lib/radioEngine.ts
+
+   Any project, plugin, fork, or hosted service incorporating or adapting any
+   part of the Gamify Queue & Flow Engine MUST remain licensed under GNU
+   AGPL-3.0-only, retain full copyright and origin attribution to
+   "Gamime - Nodemi (Gamify)", and publish its complete corresponding source.
+
+3. BRAND, NAME & ORIGINAL ARTWORK (ALL RIGHTS RESERVED — NOT AGPL)
+   The "Gamify" name, "Gamime - Nodemi" brand, and all original logos and icon
+   artwork (Fulllogo.*, iconlogo.*, textlogo.*, textlogo2-1.*, GAMIFY_DJ_PLUS.*)
+   are Copyright (C) Gamime - Nodemi, All Rights Reserved. They are NOT
+   licensed under AGPL-3.0 and may not be reused, redistributed in forks, or
+   sold without explicit written permission. See TRADEMARK.md.

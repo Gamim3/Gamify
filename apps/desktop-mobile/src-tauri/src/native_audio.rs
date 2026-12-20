@@ -1,0 +1,324 @@
+use emify_audio::dsp::{EqConfig, KaraokeConfig, ReplayGainMode};
+use emify_audio::engine::{
+    AudioOutputDevice, EngineStateSnapshot, LoadTrackRequest, TransitionConfig,
+};
+
+#[cfg(desktop)]
+use emify_audio::engine::{EngineEvent, NativeAudioEngine};
+#[cfg(desktop)]
+use std::sync::Arc;
+#[cfg(desktop)]
+use tauri::Emitter;
+
+pub struct NativeAudioState {
+    #[cfg(desktop)]
+    pub engine: NativeAudioEngine,
+}
+
+impl NativeAudioState {
+    pub fn new(app_handle: tauri::AppHandle) -> Self {
+        #[cfg(desktop)]
+        {
+            let handle = app_handle.clone();
+            let engine = NativeAudioEngine::new(Some(Arc::new(move |event: EngineEvent| {
+                let _ = handle.emit("emify-audio-event", &event);
+            })));
+            Self { engine }
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = app_handle;
+            Self {}
+        }
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_state(state: tauri::State<'_, NativeAudioState>) -> EngineStateSnapshot {
+    #[cfg(desktop)]
+    {
+        state.engine.get_state()
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        EngineStateSnapshot {
+            available: false,
+            ..Default::default()
+        }
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_get_fft(state: tauri::State<'_, NativeAudioState>) -> Vec<u8> {
+    #[cfg(desktop)]
+    {
+        state.engine.get_fft_bins()
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        vec![0u8; 32]
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_list_devices() -> Vec<AudioOutputDevice> {
+    #[cfg(desktop)]
+    {
+        NativeAudioEngine::list_output_devices()
+    }
+    #[cfg(not(desktop))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_load_and_play(
+    state: tauri::State<'_, NativeAudioState>,
+    request: LoadTrackRequest,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.load_and_play(request);
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, request);
+        Err("Native desktop audio engine is not active on mobile".into())
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_preload_next(
+    state: tauri::State<'_, NativeAudioState>,
+    request: LoadTrackRequest,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.preload_next(request);
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, request);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_play(state: tauri::State<'_, NativeAudioState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.play();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_pause(state: tauri::State<'_, NativeAudioState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.pause();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_stop(state: tauri::State<'_, NativeAudioState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.stop();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_seek(
+    state: tauri::State<'_, NativeAudioState>,
+    position_secs: f64,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.seek(position_secs);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, position_secs);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_volume(
+    state: tauri::State<'_, NativeAudioState>,
+    volume: f32,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_volume(volume);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, volume);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_muted(
+    state: tauri::State<'_, NativeAudioState>,
+    muted: bool,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_muted(muted);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, muted);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_speed(
+    state: tauri::State<'_, NativeAudioState>,
+    speed: f32,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_playback_speed(speed);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, speed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_eq(
+    state: tauri::State<'_, NativeAudioState>,
+    config: EqConfig,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_eq(config);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, config);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_replay_gain(
+    state: tauri::State<'_, NativeAudioState>,
+    mode: ReplayGainMode,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_replay_gain_mode(mode);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, mode);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_karaoke(
+    state: tauri::State<'_, NativeAudioState>,
+    config: KaraokeConfig,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_karaoke(config);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, config);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_transition(
+    state: tauri::State<'_, NativeAudioState>,
+    config: TransitionConfig,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_transition(config);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, config);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_bit_perfect(
+    state: tauri::State<'_, NativeAudioState>,
+    enabled: bool,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_bit_perfect(enabled);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, enabled);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_exclusive_mode(
+    state: tauri::State<'_, NativeAudioState>,
+    enabled: bool,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_exclusive_mode(enabled);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, enabled);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_audio_set_output_device(
+    state: tauri::State<'_, NativeAudioState>,
+    device_id: Option<String>,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        state.engine.set_output_device(device_id);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, device_id);
+    }
+    Ok(())
+}

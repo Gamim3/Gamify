@@ -1,0 +1,38 @@
+app-id: dev.emify.client
+runtime: org.gnome.Platform
+runtime-version: "49"
+sdk: org.gnome.Sdk
+command: gamify
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-music:ro
+  - --filesystem=xdg-run/discord-ipc-0
+  - --filesystem=xdg-run/discord-ipc-1
+  - --filesystem=xdg-run/app/com.discordapp.Discord:create
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.mpris.MediaPlayer2.*
+modules:
+  - name: gamify
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 emify-app /app/bin/gamify
+      - install -Dm644 dev.emify.client.desktop /app/share/applications/dev.emify.client.desktop
+      - install -Dm644 dev.emify.client.metainfo.xml /app/share/metainfo/dev.emify.client.metainfo.xml
+      - install -Dm644 128x128.png /app/share/icons/hicolor/128x128/apps/dev.emify.client.png
+      - install -Dm644 128x128@2x.png /app/share/icons/hicolor/256x256/apps/dev.emify.client.png
+    sources:
+      - type: file
+        path: ../../target/release/emify-app
+      - type: file
+        path: dev.emify.client.desktop
+      - type: file
+        path: dev.emify.client.metainfo.xml
+      - type: file
+        path: ../../apps/desktop-mobile/src-tauri/icons/128x128.png
+      - type: file
+        path: ../../apps/desktop-mobile/src-tauri/icons/128x128@2x.png

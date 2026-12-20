@@ -1,0 +1,9 @@
+{
+  "name": "Gamify",
+  "short_name": "Gamify",
+  "description": "Cross-platform Navidrome music client with AutoMix, AudioMuse-AI Radio, and Jam sessions",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0a0f",
+  "theme_color": "#0a0a0f"
+}

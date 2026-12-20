@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs & release bundles
+dist/
+target/
+releases/
+apps/web/dist/
+apps/web/dist-lite/
+apps/web/tsconfig.tsbuildinfo
+*.tsbuildinfo
+apps/desktop-mobile/src-tauri/target/
+
+# Android Gradle & native jniLibs outputs
+apps/desktop-mobile/src-tauri/gen/android/.gradle/
+apps/desktop-mobile/src-tauri/gen/android/build/
+apps/desktop-mobile/src-tauri/gen/android/app/build/
+apps/desktop-mobile/src-tauri/gen/android/app/src/main/jniLibs/
+apps/desktop-mobile/src-tauri/gen/android/local.properties
+
+# Packaging scratch & outputs
+packaging/flatpak/build-dir/
+packaging/flatpak/repo/
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*
+
+# Env, secrets & local data
+.env
+.env.*
+!apps/web/.env.lite
+**/.env
+.share_key
+gamify_auto_config.json
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS & agent scratch
+.agents/
+.DS_Store
+.directory
+Thumbs.db
+dist-electron/
+backups/
+
+# Private non-pushable plugins (Yubal, Dev Inspector, Lunatics SpotiDrome/JamiDrome)
+gamify-private-plugins/
+# Private non-pushable roadmaps, internal dev manuals & audit reports
+gamify-private-docs/
+AGENTS.md
+**/__pycache__/

@@ -1,0 +1,1387 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+  }
+
+  html,
+  body,
+  #root {
+    max-width: 100%;
+    overflow-x: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.11) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.11);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.22);
+  }
+}
+
+.glass-surface {
+  background: rgba(18, 19, 26, 0.72);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+}
+
+.glass-panel {
+  background: rgba(20, 21, 29, 0.68);
+  backdrop-filter: blur(26px) saturate(145%);
+  -webkit-backdrop-filter: blur(26px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.038);
+  backdrop-filter: blur(16px) saturate(130%);
+  -webkit-backdrop-filter: blur(16px) saturate(130%);
+  border: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+.glass-player {
+  isolation: isolate;
+  background: rgba(15, 16, 22, 0.88);
+  backdrop-filter: blur(32px) saturate(150%);
+  -webkit-backdrop-filter: blur(32px) saturate(150%);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/*
+ * Linux WebKitGTK (Tauri/Flatpak) falls back to CPU readback for nested
+ * backdrop-filter + large Gaussian blurs on every dirty rect (scroll/hover/tick).
+ * Replacing backdrop-filter with crisp high-opacity dark glass surfaces keeps the
+ * exact aesthetic while jumping from ~15 FPS to smooth 60–144 FPS.
+ */
+html[data-webkit-gtk="true"] .glass-surface,
+html[data-webkit-gtk="true"] .glass-panel,
+html[data-webkit-gtk="true"] .glass-card,
+html[data-webkit-gtk="true"] .glass-player,
+html[data-webkit-gtk="true"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-webkit-gtk="true"] .glass-surface {
+  background: rgba(15, 16, 23, 0.94);
+}
+
+html[data-webkit-gtk="true"] .glass-panel {
+  background: rgba(17, 18, 26, 0.92);
+}
+
+html[data-webkit-gtk="true"] .glass-card {
+  background: rgba(24, 25, 36, 0.78);
+}
+
+html[data-webkit-gtk="true"] .glass-player {
+  background: rgba(13, 14, 22, 0.96);
+}
+
+html[data-webkit-gtk="true"] .blur-3xl,
+html[data-webkit-gtk="true"] .blur-2xl {
+  filter: blur(24px) !important;
+}
+
+.specular-top {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+@keyframes eqBar1 {
+  0%, 100% { height: 28%; }
+  50% { height: 95%; }
+}
+
+@keyframes eqBar2 {
+  0%, 100% { height: 85%; }
+  50% { height: 32%; }
+}
+
+@keyframes eqBar3 {
+  0%, 100% { height: 42%; }
+  50% { height: 100%; }
+}
+
+@keyframes toastIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes heartPop {
+  0% { transform: scale(1); }
+  30% { transform: scale(1.42); }
+  60% { transform: scale(0.9); }
+  82% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+
+.animate-heart-pop {
+  animation: heartPop 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes playerSlideNext {
+  0% {
+    opacity: 0;
+    transform: translateX(28px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes playerSlidePrev {
+  0% {
+    opacity: 0;
+    transform: translateX(-28px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.animate-player-slide-next {
+  animation: playerSlideNext 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-player-slide-prev {
+  animation: playerSlidePrev 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes landscapePlayerExtend {
+  0% {
+    opacity: 0.35;
+    transform: translate3d(-24%, 0, 0) scaleX(0.84);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scaleX(1);
+  }
+}
+
+@keyframes landscapePlayerCollapse {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scaleX(1);
+  }
+  100% {
+    opacity: 0.2;
+    transform: translate3d(-26%, 0, 0) scaleX(0.82);
+  }
+}
+
+/* NowPlayingOverlay on-demand side-by-side split on medium viewports (foldables, tablets, narrow windows) */
+.foldable-dual-grid[data-foldable-split="true"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 1.5rem;
+}
+
+@media (horizontal-viewport-segments: 2) {
+  .foldable-dual-grid[data-foldable-split="true"] {
+    display: grid;
+    grid-template-columns:
+      env(viewport-segment-width 0 0, 50%)
+      minmax(0, 1fr);
+    column-gap: calc(env(viewport-segment-left 1 0, 50%) - env(viewport-segment-right 0 0, 50%));
+  }
+}
+
+/* Uniform Pixel-9-style cinematic 3D CoverFlow layout across ALL landscape mobile phones */
+@media (orientation: landscape) and (max-height: 540px) {
+  .landscape-phone-app-shell {
+    flex-direction: row !important;
+  }
+
+  .landscape-phone-nav-wrap {
+    order: -2 !important;
+    height: 100dvh !important;
+    flex-shrink: 0 !important;
+    display: flex !important;
+  }
+
+  .landscape-phone-player-wrap {
+    order: -1 !important;
+    height: 100dvh !important;
+    flex-shrink: 0 !important;
+    display: flex !important;
+    position: relative !important;
+    z-index: 30 !important;
+    overflow: visible !important;
+  }
+
+  .landscape-phone-overlay-extend {
+    transform-origin: left center;
+    animation: landscapePlayerExtend 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .landscape-phone-overlay-collapse {
+    transform-origin: left center;
+    animation: landscapePlayerCollapse 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .landscape-phone-show-flex {
+    display: flex !important;
+  }
+
+  .landscape-phone-main-scroll {
+    padding-bottom: max(1.25rem, env(safe-area-inset-bottom)) !important;
+    padding-right: max(0.875rem, env(safe-area-inset-right)) !important;
+  }
+
+  .landscape-phone-hide {
+    display: none !important;
+  }
+
+  .landscape-phone-center {
+    grid-column: 1 / -1 !important;
+    justify-content: center !important;
+    gap: 0.75rem !important;
+    padding-top: 0 !important;
+    padding-bottom: 0.5rem !important;
+  }
+
+  .landscape-phone-coverflow {
+    height: clamp(170px, 58dvh, 260px) !important;
+  }
+
+  .landscape-phone-tile {
+    width: clamp(152px, 54dvh, 232px) !important;
+  }
+
+  .landscape-phone-visualizer {
+    display: flex !important;
+  }
+
+  .landscape-phone-queue-btn {
+    display: inline-flex !important;
+  }
+
+  .landscape-phone-sheet {
+    position: fixed !important;
+    inset: max(0.75rem, env(safe-area-inset-top)) 0 0 0 !important;
+    z-index: 40 !important;
+    border-top-left-radius: 1.5rem !important;
+    border-top-right-radius: 1.5rem !important;
+    border-top: 1px solid rgba(255, 255, 255, 0.1) !important;
+    background: rgba(11, 12, 20, 0.96) !important;
+    padding: 0.625rem max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)) !important;
+    backdrop-filter: blur(28px) !important;
+  }
+
+  .landscape-phone-sheet-closed {
+    transform: translate3d(0, 105%, 0) !important;
+    pointer-events: none !important;
+  }
+
+  .landscape-phone-sheet-open {
+    transform: translate3d(0, 0, 0) !important;
+    pointer-events: auto !important;
+  }
+
+  .landscape-phone-sheet-header {
+    display: block !important;
+  }
+
+  .landscape-phone-lyrics-viewport {
+    min-height: 140px !important;
+  }
+}
+
+/* ============================================================================
+ * Gamify Lite v1.0.0 — Flat-UI Performance Mode
+ * Scoped strictly to [data-gamify-flavor="lite"] so Gamify Full v2.0.0 keeps
+ * 100% of glassmorphism, backdrop-blur, AmbientMesh, and 3D transforms.
+ * ============================================================================ */
+[data-gamify-flavor="lite"] *,
+[data-gamify-flavor="lite"] *::before,
+[data-gamify-flavor="lite"] *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-gamify-flavor="lite"] .glass-card,
+[data-gamify-flavor="lite"] .glass-panel,
+[data-gamify-flavor="lite"] .glass-surface {
+  background: #141622 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35) !important;
+}
+
+[data-gamify-flavor="lite"] [class*="backdrop-blur"] {
+  background-color: #121420 !important;
+}
+
+[data-gamify-flavor="lite"] [class*="blur-"] {
+  filter: none !important;
+}
+
+[data-gamify-flavor="lite"] * {
+  perspective: none !important;
+  transform-style: flat !important;
+}
+
+/* Opt-in Android 12+ Material You wallpaper dynamic color preset (Full glass + Lite flat) */
+html[data-gamify-material-you="true"] {
+  --accent-primary: var(--gamify-mu-primary, #8b5cf6);
+  --accent-secondary: var(--gamify-mu-secondary, #a78bfa);
+}
+
+html[data-gamify-material-you="true"] .glass-surface,
+html[data-gamify-material-you="true"] .glass-panel {
+  background: color-mix(in srgb, var(--gamify-mu-surface, #0f172a) 78%, transparent);
+  border-color: color-mix(in srgb, var(--gamify-mu-outline, #64748b) 28%, transparent);
+}
+
+html[data-gamify-material-you="true"] .glass-player {
+  background: color-mix(in srgb, var(--gamify-mu-surface-container, #1e293b) 88%, transparent);
+  border-top-color: color-mix(in srgb, var(--gamify-mu-primary, #8b5cf6) 28%, transparent);
+}
+
+html[data-gamify-material-you="true"][data-gamify-flavor="lite"] .glass-surface,
+html[data-gamify-material-you="true"][data-gamify-flavor="lite"] .glass-panel,
+html[data-gamify-material-you="true"][data-gamify-flavor="lite"] .glass-player {
+  background: var(--gamify-mu-surface-container, #1e293b);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@keyframes sheetEnterUp {
+  from {
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes backdropFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes viewFadeIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes miniPlayerEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-sheet-enter-up {
+  animation: sheetEnterUp 290ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.animate-backdrop-fade {
+  animation: backdropFadeIn 200ms ease-out backwards;
+}
+
+.animate-view-enter {
+  animation: viewFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-mini-player-enter {
+  animation: miniPlayerEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheet-enter-up,
+  .animate-backdrop-fade,
+  .animate-view-enter,
+  .animate-mini-player-enter,
+  .animate-player-slide-next,
+  .animate-player-slide-prev,
+  .animate-heart-pop {
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+ * Real Zero-Filter Themes: OLED Pure-Black & Clean Light Mode (v2.5.0-dev-1)
+ * ============================================================================ */
+
+/* --- OLED Pure-Black Mode (AMOLED true #000000 canvas & chrome) --- */
+html[data-theme="oled"],
+html[data-theme="oled"] body,
+html[data-theme="oled"] .emify-ambient-root {
+  background: #000000 !important;
+}
+
+html[data-theme="oled"] .emify-ambient-img {
+  opacity: 0.05 !important;
+}
+
+html[data-theme="oled"] .emify-ambient-scrim {
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0.92), #000000) !important;
+}
+
+html[data-theme="oled"] .emify-ambient-orb {
+  opacity: 0.05 !important;
+}
+
+html[data-theme="oled"] .glass-surface,
+html[data-theme="oled"] .glass-player {
+  background: #000000 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+html[data-theme="oled"] .glass-panel,
+html[data-theme="oled"] .glass-card {
+  background: #060609 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+html[data-theme="oled"] [class*="bg-[#08090f]"],
+html[data-theme="oled"] [class*="bg-[#0a0b10]"],
+html[data-theme="oled"] [class*="bg-[#0b0c12]"],
+html[data-theme="oled"] [class*="bg-[#0b0c14]"],
+html[data-theme="oled"] [class*="bg-[#0c0d15]"],
+html[data-theme="oled"] [class*="bg-[#0d0e16]"],
+html[data-theme="oled"] [class*="bg-[#0d0e17]"],
+html[data-theme="oled"] [class*="bg-[#0f1018]"],
+html[data-theme="oled"] [class*="bg-[#101118]"],
+html[data-theme="oled"] [class*="bg-[#10121d]"] {
+  background-color: #000000 !important;
+}
+
+/* --- Clean Light Mode (Zero CSS invert filters — true light palette) --- */
+html[data-theme="light"] {
+  color-scheme: light;
+  /* Invert Tailwind v4 neutral zinc scale natively for crisp slate typography & surfaces */
+  --color-zinc-50: #09090b;
+  --color-zinc-100: #0f172a;
+  --color-zinc-200: #1e293b;
+  --color-zinc-300: #334155;
+  --color-zinc-400: #475569;
+  --color-zinc-500: #64748b;
+  --color-zinc-600: #94a3b8;
+  --color-zinc-700: #cbd5e1;
+  --color-zinc-800: #e2e8f0;
+  --color-zinc-900: #f1f5f9;
+  --color-zinc-950: #f8fafc;
+}
+
+html[data-theme="light"],
+html[data-theme="light"] body,
+html[data-theme="light"] .emify-ambient-root {
+  background: #f5f6fa !important;
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] .emify-ambient-img {
+  opacity: 0.12 !important;
+  filter: blur(110px) saturate(140%) brightness(1.15);
+}
+
+html[data-theme="light"] .emify-ambient-scrim {
+  background: linear-gradient(
+    to bottom,
+    rgba(245, 246, 250, 0.72),
+    rgba(245, 246, 250, 0.86),
+    rgba(245, 246, 250, 0.95)
+  ) !important;
+}
+
+html[data-theme="light"] .emify-ambient-orb {
+  opacity: 0.12 !important;
+}
+
+html[data-theme="light"] * {
+  scrollbar-color: rgba(15, 23, 42, 0.2) transparent;
+}
+
+html[data-theme="light"] *::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.2);
+}
+
+html[data-theme="light"] *::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.35);
+}
+
+/* Light Mode glass surfaces */
+html[data-theme="light"] .glass-surface {
+  background: rgba(255, 255, 255, 0.88) !important;
+  border-color: rgba(15, 23, 42, 0.09) !important;
+}
+
+html[data-theme="light"] .glass-panel {
+  background: rgba(255, 255, 255, 0.92) !important;
+  border: 1px solid rgba(15, 23, 42, 0.09) !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+html[data-theme="light"] .glass-card {
+  background: rgba(255, 255, 255, 0.96) !important;
+  border: 1px solid rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+
+html[data-theme="light"] .glass-player {
+  background: rgba(255, 255, 255, 0.94) !important;
+  border-top: 1px solid rgba(15, 23, 42, 0.1) !important;
+  box-shadow: 0 -2px 12px rgba(15, 23, 42, 0.05) !important;
+}
+
+/* Light Mode shell, sidebars, modals, popovers & inputs */
+html[data-theme="light"] [class*="bg-[#08090f]"],
+html[data-theme="light"] [class*="bg-[#0a0b10]"],
+html[data-theme="light"] [class*="bg-[#0b0c12]"] {
+  background-color: #f5f6fa !important;
+}
+
+html[data-theme="light"] [class*="bg-[#0b0c14]"],
+html[data-theme="light"] [class*="bg-[#0c0d15]"],
+html[data-theme="light"] [class*="bg-[#0d0e16]"],
+html[data-theme="light"] [class*="bg-[#0d0e17]"],
+html[data-theme="light"] [class*="bg-[#0f1018]"],
+html[data-theme="light"] [class*="bg-[#101118]"],
+html[data-theme="light"] [class*="bg-[#10121d]"],
+html[data-theme="light"] [class*="bg-[#12131c]"],
+html[data-theme="light"] [class*="bg-[#12131d]"],
+html[data-theme="light"] [class*="bg-[#12131e]"],
+html[data-theme="light"] [class*="bg-[#14151e]"],
+html[data-theme="light"] [class*="bg-[#151621]"],
+html[data-theme="light"] [class*="bg-[#151624]"],
+html[data-theme="light"] [class*="bg-[#171822]"] {
+  background-color: #ffffff !important;
+  color: #0f172a;
+}
+
+/* Light Mode translucent white utility surfaces -> subtle slate tints */
+html[data-theme="light"] [class*="bg-white/[0.02]"],
+html[data-theme="light"] [class*="bg-white/[0.03]"],
+html[data-theme="light"] [class*="bg-white/[0.035]"],
+html[data-theme="light"] [class*="bg-white/[0.04]"],
+html[data-theme="light"] [class*="bg-white/[0.05]"],
+html[data-theme="light"] [class*="bg-white/[0.06]"] {
+  background-color: rgba(15, 23, 42, 0.045) !important;
+}
+
+html[data-theme="light"] [class*="bg-white/[0.08]"],
+html[data-theme="light"] [class*="bg-white/[0.09]"],
+html[data-theme="light"] [class*="bg-white/10"],
+html[data-theme="light"] [class*="bg-white/12"],
+html[data-theme="light"] [class*="bg-white/15"] {
+  background-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+html[data-theme="light"] [class*="hover:bg-white/"]:hover {
+  background-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+html[data-theme="light"] [class*="border-white/"] {
+  border-color: rgba(15, 23, 42, 0.11) !important;
+}
+
+html[data-theme="light"] [class*="hover:border-violet-"]:hover {
+  border-color: var(--gamify-accent, #7c3aed) !important;
+}
+
+html[data-theme="light"] [class*="divide-white/"] > :not(:first-child) {
+  border-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+html[data-theme="light"] [class*="ring-white/"] {
+  --tw-ring-color: rgba(15, 23, 42, 0.12) !important;
+}
+
+/* Light Mode text-white -> dark slate, EXCEPT on solid colored / dark-overlay controls.
+ * Uses exact solid class names (.bg-violet-500 etc.) so translucent tints like bg-violet-500/15
+ * still get dark readable text, and wraps in :where(...) so dark artwork overlays win. */
+html[data-theme="light"] :where(.text-white:not(.bg-violet-500):not(.bg-violet-600):not(.bg-emerald-500):not(.bg-rose-500):not(.bg-amber-500):not(.bg-sky-500):not([class*="bg-black"])) {
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] :where([class*="hover:text-white"]:hover:not(.bg-violet-500):not(.bg-violet-600):not(.bg-emerald-500):not(.bg-rose-500)) {
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] [class*="bg-black/25"],
+html[data-theme="light"] [class*="bg-black/30"],
+html[data-theme="light"] [class*="bg-black/40"] {
+  background-color: rgba(15, 23, 42, 0.05) !important;
+}
+
+/* Light Mode primary inverted buttons (bg-white text-black -> crisp dark slate pill with white icon/text) */
+html[data-theme="light"] .bg-white.text-black {
+  background-color: #0f172a !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.18) !important;
+}
+
+/* Preserve crisp white & light typography on dark artwork, CD spines, CoverFlow & dark badges in Light Mode */
+html[data-theme="light"] [data-dark-overlay="true"],
+html[data-theme="light"] [class*="from-black"],
+html[data-theme="light"] [class*="bg-black/5"],
+html[data-theme="light"] [class*="bg-black/6"],
+html[data-theme="light"] [class*="bg-black/7"],
+html[data-theme="light"] [class*="bg-black/8"],
+html[data-theme="light"] [class*="bg-black/9"] {
+  --color-zinc-50: #fafafa;
+  --color-zinc-100: #f4f4f5;
+  --color-zinc-200: #e4e4e7;
+  --color-zinc-300: #d4d4d8;
+  --color-zinc-400: #a1a1aa;
+  --color-zinc-500: #71717a;
+  color: #ffffff;
+}
+
+html[data-theme="light"] [data-dark-overlay="true"] .text-white,
+html[data-theme="light"] [class*="from-black"] .text-white,
+html[data-theme="light"] [class*="bg-black/5"] .text-white,
+html[data-theme="light"] [class*="bg-black/6"] .text-white,
+html[data-theme="light"] [class*="bg-black/7"] .text-white,
+html[data-theme="light"] [class*="bg-black/8"] .text-white,
+html[data-theme="light"] [class*="bg-black/9"] .text-white {
+  color: #ffffff !important;
+}
+
+html[data-theme="light"] [data-dark-overlay="true"] .text-zinc-100 {
+  color: #f4f4f5 !important;
+}
+
+html[data-theme="light"] [data-dark-overlay="true"] .text-zinc-200 {
+  color: #e4e4e7 !important;
+}
+
+html[data-theme="light"] [data-dark-overlay="true"] .text-zinc-300 {
+  color: #d4d4d8 !important;
+}
+
+html[data-theme="light"] [data-dark-overlay="true"] .text-zinc-400 {
+  color: #a1a1aa !important;
+}
+
+html[data-theme="light"] select,
+html[data-theme="light"] option {
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+/* ============================================================================
+ * Gamify v2.5 Remade Settings Surface System (Dark Glass / OLED / Light)
+ * ============================================================================ */
+.gamify-settings-shell {
+  background: rgba(13, 14, 23, 0.96);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.gamify-settings-rail {
+  background: rgba(9, 10, 17, 0.92);
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+.gamify-settings-header {
+  background: rgba(13, 14, 23, 0.88);
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+.gamify-settings-card {
+  background: rgba(255, 255, 255, 0.032);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.gamify-settings-inset {
+  background: rgba(255, 255, 255, 0.024);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+}
+
+.gamify-settings-input {
+  background: rgba(19, 20, 31, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #f4f4f5;
+}
+
+.gamify-settings-input:focus {
+  border-color: var(--gamify-accent, #8b5cf6);
+}
+
+/* OLED Pure-Black Settings */
+html[data-theme="oled"] .gamify-settings-shell {
+  background: #000000 !important;
+  border-color: rgba(255, 255, 255, 0.13) !important;
+}
+
+html[data-theme="oled"] .gamify-settings-rail,
+html[data-theme="oled"] .gamify-settings-header {
+  background: #000000 !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html[data-theme="oled"] .gamify-settings-card {
+  background: #07070b !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html[data-theme="oled"] .gamify-settings-inset {
+  background: #0c0c12 !important;
+  border-color: rgba(255, 255, 255, 0.085) !important;
+}
+
+html[data-theme="oled"] .gamify-settings-input {
+  background: #050508 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+/* Clean Light Mode Settings */
+html[data-theme="light"] .gamify-settings-shell {
+  background: #f8fafc !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.18) !important;
+}
+
+html[data-theme="light"] .gamify-settings-rail {
+  background: #f1f5f9 !important;
+  border-color: rgba(15, 23, 42, 0.09) !important;
+}
+
+html[data-theme="light"] .gamify-settings-header {
+  background: rgba(248, 250, 252, 0.92) !important;
+  border-color: rgba(15, 23, 42, 0.09) !important;
+}
+
+html[data-theme="light"] .gamify-settings-card {
+  background: #ffffff !important;
+  border: 1px solid rgba(15, 23, 42, 0.085) !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+html[data-theme="light"] .gamify-settings-inset {
+  background: #f8fafc !important;
+  border: 1px solid rgba(15, 23, 42, 0.08) !important;
+}
+
+html[data-theme="light"] .gamify-settings-input {
+  background: #ffffff !important;
+  border: 1px solid rgba(15, 23, 42, 0.14) !important;
+  color: #0f172a !important;
+}
+
+/* High-contrast status text inside Settings in Light Mode */
+html[data-theme="light"] .gamify-settings-shell .text-emerald-300 {
+  color: #047857 !important;
+}
+
+html[data-theme="light"] .gamify-settings-shell .text-amber-200,
+html[data-theme="light"] .gamify-settings-shell .text-amber-300 {
+  color: #b45309 !important;
+}
+
+html[data-theme="light"] .gamify-settings-shell .text-rose-200,
+html[data-theme="light"] .gamify-settings-shell .text-rose-300 {
+  color: #be123c !important;
+}
+
+html[data-theme="light"] .gamify-settings-shell .text-sky-200,
+html[data-theme="light"] .gamify-settings-shell .text-sky-300 {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .gamify-settings-shell .text-indigo-200 {
+  color: #4338ca !important;
+}
+
+/* ============================================================================
+ * iOS PWA Safe-Area Inset Guards (iPhone / iPad viewport-fit=cover)
+ * ============================================================================ */
+@media (min-width: 768px) and (min-height: 541px) {
+  .landscape-phone-player-wrap > footer {
+    padding-bottom: max(0.625rem, env(safe-area-inset-bottom));
+    padding-left: max(1rem, env(safe-area-inset-left));
+    padding-right: max(1rem, env(safe-area-inset-right));
+  }
+}
+
+@supports (padding-bottom: env(safe-area-inset-bottom)) {
+  .landscape-phone-player-wrap > nav {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+    padding-left: max(0.25rem, env(safe-area-inset-left));
+    padding-right: max(0.25rem, env(safe-area-inset-right));
+  }
+
+  .landscape-phone-sheet {
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* ============================================================================
+ * Gamify Lookback — Living Album-Art Prism & Tiered Celebration Motion
+ * ============================================================================ */
+@keyframes lookbackPrismDrift {
+  0% {
+    transform: scale(1.18) translate3d(-2%, -1.5%, 0) rotate(-1.2deg);
+  }
+  33% {
+    transform: scale(1.28) translate3d(2.5%, 1.8%, 0) rotate(1.1deg);
+  }
+  66% {
+    transform: scale(1.22) translate3d(-1.2%, 2.2%, 0) rotate(-0.6deg);
+  }
+  100% {
+    transform: scale(1.18) translate3d(-2%, -1.5%, 0) rotate(-1.2deg);
+  }
+}
+
+@keyframes lookbackOrbFloatA {
+  0%, 100% {
+    transform: translate3d(-8%, -6%, 0) scale(1);
+    opacity: 0.42;
+  }
+  50% {
+    transform: translate3d(12%, 10%, 0) scale(1.18);
+    opacity: 0.68;
+  }
+}
+
+@keyframes lookbackOrbFloatB {
+  0%, 100% {
+    transform: translate3d(10%, 8%, 0) scale(1.08);
+    opacity: 0.36;
+  }
+  50% {
+    transform: translate3d(-14%, -8%, 0) scale(0.92);
+    opacity: 0.62;
+  }
+}
+
+@keyframes lookbackSheenSweep {
+  0%, 62% {
+    transform: translate3d(-140%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+  70% {
+    opacity: 1;
+  }
+  92% {
+    transform: translate3d(240%, 0, 0) skewX(-24deg);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(240%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes lookbackStardustDrift {
+  0% {
+    transform: translate3d(0, 12px, 0) scale(0.6);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.85;
+  }
+  80% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(14px, -26px, 0) scale(1.15);
+    opacity: 0;
+  }
+}
+
+@keyframes lookbackCollageBob {
+  0%, 100% {
+    translate: 0 0;
+  }
+  50% {
+    translate: 0 -4px;
+  }
+}
+
+@keyframes lookbackCtaShimmer {
+  0%, 68% {
+    transform: translate3d(-160%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  76% {
+    opacity: 0.85;
+  }
+  95% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes lookbackRimGlow {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+.lookback-banner-shell {
+  --lookback-orb-a: rgba(167, 139, 250, 0.32);
+  --lookback-orb-b: rgba(232, 121, 249, 0.24);
+  --lookback-rim: rgba(196, 181, 253, 0.42);
+  --lookback-sheen-duration: 12s;
+  --lookback-mosaic-duration: 24s;
+  --lookback-orb-opacity: 0.72;
+}
+
+/* Q1 Winter Frost — calm icy sky & periwinkle crystal glass */
+.lookback-banner-shell[data-lookback-tier="q1"] {
+  --lookback-orb-a: rgba(56, 189, 248, 0.34);
+  --lookback-orb-b: rgba(129, 140, 248, 0.28);
+  --lookback-rim: rgba(125, 211, 252, 0.45);
+  --lookback-sheen-duration: 12.5s;
+  --lookback-mosaic-duration: 25s;
+  --lookback-orb-opacity: 0.68;
+}
+
+/* Q2 Spring Bloom — calm botanical emerald & soft blossom glass */
+.lookback-banner-shell[data-lookback-tier="q2"] {
+  --lookback-orb-a: rgba(52, 211, 153, 0.32);
+  --lookback-orb-b: rgba(244, 114, 182, 0.24);
+  --lookback-rim: rgba(110, 231, 183, 0.44);
+  --lookback-sheen-duration: 12s;
+  --lookback-mosaic-duration: 24s;
+  --lookback-orb-opacity: 0.68;
+}
+
+/* Q3 Summer Solstice — warm golden hour & coral sunbeam glass */
+.lookback-banner-shell[data-lookback-tier="q3"] {
+  --lookback-orb-a: rgba(251, 191, 36, 0.34);
+  --lookback-orb-b: rgba(251, 113, 133, 0.26);
+  --lookback-rim: rgba(253, 224, 71, 0.46);
+  --lookback-sheen-duration: 11.5s;
+  --lookback-mosaic-duration: 23s;
+  --lookback-orb-opacity: 0.72;
+}
+
+/* Q4 Autumn Ember — cozy burnt copper & plum velvet glass */
+.lookback-banner-shell[data-lookback-tier="q4"] {
+  --lookback-orb-a: rgba(249, 115, 22, 0.34);
+  --lookback-orb-b: rgba(190, 24, 93, 0.26);
+  --lookback-rim: rgba(253, 186, 116, 0.45);
+  --lookback-sheen-duration: 12s;
+  --lookback-mosaic-duration: 24s;
+  --lookback-orb-opacity: 0.70;
+}
+
+/* Yearly Lookback Finale — vibrant, celebratory golden-violet & fuchsia prism */
+.lookback-banner-shell[data-lookback-tier="year"] {
+  --lookback-orb-a: rgba(251, 191, 36, 0.54);
+  --lookback-orb-b: rgba(217, 70, 239, 0.54);
+  --lookback-rim: rgba(245, 208, 254, 0.85);
+  --lookback-sheen-duration: 6.0s;
+  --lookback-mosaic-duration: 16s;
+  --lookback-orb-opacity: 1;
+}
+
+.lookback-prism-mosaic {
+  animation: lookbackPrismDrift var(--lookback-mosaic-duration, 22s) ease-in-out infinite;
+  will-change: transform;
+}
+
+.lookback-prism-orb-a {
+  background: radial-gradient(circle, var(--lookback-orb-a) 0%, transparent 70%);
+  animation: lookbackOrbFloatA 12s ease-in-out infinite;
+  filter: opacity(var(--lookback-orb-opacity, 0.8));
+  will-change: transform, opacity;
+}
+
+.lookback-prism-orb-b {
+  background: radial-gradient(circle, var(--lookback-orb-b) 0%, transparent 70%);
+  animation: lookbackOrbFloatB 15s ease-in-out infinite;
+  filter: opacity(var(--lookback-orb-opacity, 0.8));
+  will-change: transform, opacity;
+}
+
+.lookback-prism-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.03) 24%,
+    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.03) 76%,
+    transparent 100%
+  );
+  animation: lookbackSheenSweep var(--lookback-sheen-duration, 12s) cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.lookback-banner-shell[data-lookback-tier="year"] .lookback-prism-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(253, 224, 71, 0.10) 20%,
+    rgba(255, 255, 255, 0.34) 48%,
+    rgba(232, 121, 249, 0.16) 72%,
+    transparent 100%
+  );
+}
+
+/* Holographic Frosted-Glass Collector's Pass (Slide 6 Finale) */
+.lookback-keepsake-card {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.12) 0%,
+    rgba(255, 255, 255, 0.04) 48%,
+    rgba(10, 11, 22, 0.42) 100%
+  );
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.lookback-keepsake-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.09) 42%,
+    rgba(255, 255, 255, 0.02) 55%,
+    transparent 75%
+  );
+}
+
+.lookback-rim-highlight {
+  background: linear-gradient(
+    90deg,
+    transparent 5%,
+    var(--lookback-rim) 50%,
+    transparent 95%
+  );
+  animation: lookbackRimGlow 5.5s ease-in-out infinite;
+}
+
+.lookback-stardust-dot {
+  animation: lookbackStardustDrift var(--dust-duration, 5.5s) ease-in-out var(--dust-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.lookback-collage-card {
+  animation: lookbackCollageBob 5.2s ease-in-out var(--bob-delay, 0s) infinite;
+  transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 360ms ease;
+  will-change: transform;
+}
+
+.lookback-banner-shell:hover .lookback-collage-card {
+  transform: translateX(var(--fan-x, 0px)) translateY(var(--fan-y, 0px)) rotate(var(--fan-rot, 0deg)) scale(1.06) !important;
+}
+
+.lookback-cta-shimmer {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: lookbackCtaShimmer 5.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Theme-specific frosted readability veils for Dark, OLED & Light modes */
+.lookback-prism-veil {
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.10) 0%,
+    rgba(11, 12, 20, 0.56) 48%,
+    rgba(11, 12, 20, 0.80) 100%
+  );
+}
+
+html[data-theme="oled"] .lookback-prism-veil {
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.06) 0%,
+    rgba(0, 0, 0, 0.66) 50%,
+    rgba(0, 0, 0, 0.88) 100%
+  );
+}
+
+html[data-theme="light"] .lookback-prism-veil {
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(248, 250, 252, 0.62) 52%,
+    rgba(241, 245, 249, 0.78) 100%
+  );
+}
+
+html[data-theme="light"] [data-testid="home-recap-banner"].lookback-banner-shell {
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  box-shadow: 0 14px 40px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.85) !important;
+}
+
+html[data-theme="light"] [data-testid="home-recap-banner"] .lookback-prism-mosaic {
+  opacity: 0.30;
+}
+
+html[data-theme="light"] [data-testid="home-recap-banner"] .lookback-prism-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.15) 25%,
+    rgba(255, 255, 255, 0.65) 50%,
+    rgba(255, 255, 255, 0.15) 75%,
+    transparent 100%
+  );
+}
+
+html[data-theme="light"] [data-testid="home-recap-banner"] .lookback-cta-primary {
+  background: #0f172a !important;
+  color: #ffffff !important;
+}
+
+html[data-theme="light"] [data-testid="home-recap-banner"] .lookback-cta-primary:hover {
+  background: #1e293b !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lookback-prism-mosaic,
+  .lookback-prism-orb-a,
+  .lookback-prism-orb-b,
+  .lookback-prism-sheen,
+  .lookback-rim-highlight,
+  .lookback-stardust-dot,
+  .lookback-collage-card,
+  .lookback-cta-shimmer,
+  .lb-snow-fall,
+  .lb-rain-fall,
+  .lb-petal-drift,
+  .lb-sun-spin,
+  .lb-wave-shift,
+  .lb-ball-bounce,
+  .lb-firework-burst,
+  .lb-disco-spin,
+  .lb-note-float {
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+ * Gamify Lookback — Bespoke Seasonal & Yearly Scene Animations
+ * ============================================================================ */
+@keyframes lbSnowFall {
+  0% {
+    transform: translate3d(0, -18px, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--lb-op, 0.8);
+  }
+  50% {
+    transform: translate3d(var(--lb-sway, 14px), 55px, 0) rotate(140deg);
+  }
+  88% {
+    opacity: var(--lb-op, 0.75);
+  }
+  100% {
+    transform: translate3d(calc(var(--lb-sway, 14px) * -0.6), 130px, 0) rotate(280deg);
+    opacity: 0;
+  }
+}
+
+@keyframes lbRainFall {
+  0% {
+    transform: translate3d(14px, -24px, 0) rotate(16deg);
+    opacity: 0;
+  }
+  15% {
+    opacity: var(--lb-op, 0.55);
+  }
+  85% {
+    opacity: var(--lb-op, 0.45);
+  }
+  100% {
+    transform: translate3d(-24px, 130px, 0) rotate(16deg);
+    opacity: 0;
+  }
+}
+
+@keyframes lbPetalDrift {
+  0% {
+    transform: translate3d(-12px, -16px, 0) rotate(0deg) scale(0.85);
+    opacity: 0;
+  }
+  15% {
+    opacity: var(--lb-op, 0.85);
+  }
+  55% {
+    transform: translate3d(22px, 52px, 0) rotate(150deg) scale(1);
+  }
+  88% {
+    opacity: var(--lb-op, 0.7);
+  }
+  100% {
+    transform: translate3d(44px, 122px, 0) rotate(310deg) scale(0.9);
+    opacity: 0;
+  }
+}
+
+@keyframes lbSunSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes lbWaveShift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(-28px, 3px, 0);
+  }
+}
+
+@keyframes lbBallBounce {
+  0%, 100% {
+    transform: translate3d(0, 8px, 0) rotate(-18deg);
+  }
+  35% {
+    transform: translate3d(18px, -16px, 0) rotate(35deg);
+  }
+  70% {
+    transform: translate3d(34px, 6px, 0) rotate(95deg);
+  }
+}
+
+@keyframes lbFireworkBurst {
+  0%, 12% {
+    transform: scale(0.18) rotate(0deg);
+    opacity: 0;
+  }
+  26% {
+    transform: scale(0.95) rotate(12deg);
+    opacity: 0.95;
+  }
+  58% {
+    transform: scale(1.22) rotate(24deg);
+    opacity: 0.55;
+  }
+  76%, 100% {
+    transform: scale(1.38) rotate(30deg);
+    opacity: 0;
+  }
+}
+
+@keyframes lbDiscoSpin {
+  0%, 100% {
+    transform: rotate(-4deg) scale(1);
+    filter: brightness(1);
+  }
+  50% {
+    transform: rotate(4deg) scale(1.04);
+    filter: brightness(1.22);
+  }
+}
+
+@keyframes lbNoteFloat {
+  0% {
+    transform: translate3d(0, 18px, 0) rotate(-10deg) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    opacity: var(--lb-op, 0.85);
+  }
+  60% {
+    transform: translate3d(12px, -18px, 0) rotate(12deg) scale(1);
+  }
+  100% {
+    transform: translate3d(-6px, -48px, 0) rotate(-8deg) scale(0.9);
+    opacity: 0;
+  }
+}
+
+.lb-snow-fall {
+  animation: lbSnowFall var(--lb-dur, 7s) linear var(--lb-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.lb-rain-fall {
+  animation: lbRainFall var(--lb-dur, 2.2s) linear var(--lb-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.lb-petal-drift {
+  animation: lbPetalDrift var(--lb-dur, 8s) ease-in-out var(--lb-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.lb-sun-spin {
+  animation: lbSunSpin 28s linear infinite;
+  will-change: transform;
+}
+
+.lb-wave-shift {
+  animation: lbWaveShift 7s ease-in-out infinite;
+  will-change: transform;
+}
+
+.lb-ball-bounce {
+  animation: lbBallBounce 4.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.lb-firework-burst {
+  animation: lbFireworkBurst var(--lb-dur, 4.4s) cubic-bezier(0.16, 1, 0.3, 1) var(--lb-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.lb-disco-spin {
+  animation: lbDiscoSpin 4.6s ease-in-out infinite;
+  will-change: transform, filter;
+}
+
+.lb-note-float {
+  animation: lbNoteFloat var(--lb-dur, 5.2s) ease-in-out var(--lb-delay, 0s) infinite;
+  will-change: transform, opacity;
+}

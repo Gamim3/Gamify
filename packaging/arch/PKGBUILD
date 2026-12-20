@@ -1,0 +1,30 @@
+# Maintainer: Gamify
+pkgname=gamify-bin
+pkgver=2.7.0
+pkgrel=1
+pkgdesc="Gamify v2.0.0 — Modern Navidrome & Local Library Music Client (Electron 42 + Native Rust Symphonia/cpal Audio)"
+arch=('x86_64')
+url="https://music.nodemi.nl"
+license=('MIT')
+depends=('gtk3' 'nss' 'alsa-lib')
+optdepends=('gamify-connect-integrated: Optional GCI - Toolset add-on for local Casting, Music Ingest, On-Disk Library Tools, and Richer Scrobbling & Metadata')
+provides=('gamify')
+conflicts=('gamify')
+source=()
+sha256sums=()
+
+package() {
+  local root_dir="${GAMIFY_REPO_ROOT:-${startdir}/../..}"
+  local unpacked="${root_dir}/apps/desktop-electron/dist-electron/linux-unpacked"
+  install -dm755 "${pkgdir}/opt/gamify" "${pkgdir}/usr/bin"
+  cp -a "${unpacked}/." "${pkgdir}/opt/gamify/"
+  cat > "${pkgdir}/usr/bin/gamify" <<'EOF'
+#!/usr/bin/env bash
+exec /opt/gamify/gamify --ozone-platform-hint=auto --enable-features=UseOzonePlatform,WaylandWindowDecorations "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/gamify"
+  install -Dm644 "${root_dir}/packaging/flatpak/dev.emify.client.desktop" "${pkgdir}/usr/share/applications/dev.emify.client.desktop"
+  install -Dm644 "${root_dir}/apps/desktop-mobile/src-tauri/icons/128x128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/dev.emify.client.png"
+  install -Dm644 "${root_dir}/apps/desktop-mobile/src-tauri/icons/128x128@2x.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/dev.emify.client.png"
+  install -Dm644 "${root_dir}/apps/desktop-mobile/src-tauri/icons/32x32.png" "${pkgdir}/usr/share/icons/hicolor/32x32/apps/dev.emify.client.png"
+}

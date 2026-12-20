@@ -1,0 +1,22 @@
+{
+  "name": "@emify/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node ./run.ts",
+    "test:tier1": "node ./run.ts --tier=1",
+    "test:tier2": "node ./run.ts --tier=2",
+    "test:tier3": "node ./run.ts --tier=3",
+    "test:tier4": "node ./run.ts --tier=4",
+    "test:tier5": "node ./run.ts --tier=5",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.1",
+    "playwright-core": "1.64.1",
+    "typescript": "^5.8.2",
+    "ws": "^8.23.1"
+  }
+}

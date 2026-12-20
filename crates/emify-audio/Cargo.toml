@@ -1,0 +1,29 @@
+[package]
+name = "emify-audio"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "emify_audio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "emify-audio-daemon"
+path = "src/bin/emify-audio-daemon.rs"
+
+[dependencies]
+emify-protocol = { path = "../emify-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "rustls-tls-native-roots"] }
+ringbuf = "0.4"
+tempfile = "3"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.15"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com"] }

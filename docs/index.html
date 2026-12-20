@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gamify — Self-Hosted & Local Music Client by Gamime - Nodemi</title>
+  <meta name="description" content="Gamify is a non-commercial, open-source self-hosted and local music client featuring a frosted-glass UI, native Rust audio engine, MIR Perceived Energy, and the Gamify Queue & Flow Engine." />
+  <link rel="icon" type="image/svg+xml" href="./assets/iconlogo.svg" />
+  <style>
+    :root {
+      --bg: #07080f;
+      --bg-elev: rgba(18, 20, 34, 0.62);
+      --bg-card: rgba(24, 27, 46, 0.56);
+      --border: rgba(255, 255, 255, 0.12);
+      --border-hi: rgba(255, 255, 255, 0.24);
+      --text: #f5f7ff;
+      --muted: #a6aec9;
+      --accent: #a855f7;
+      --accent-2: #38bdf8;
+      --accent-3: #f472b6;
+      --green: #34d399;
+      --shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      --code-bg: rgba(8, 10, 18, 0.82);
+    }
+
+    [data-theme="light"] {
+      --bg: #f3f5fc;
+      --bg-elev: rgba(255, 255, 255, 0.72);
+      --bg-card: rgba(255, 255, 255, 0.78);
+      --border: rgba(15, 23, 42, 0.1);
+      --border-hi: rgba(124, 58, 237, 0.28);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #7c3aed;
+      --accent-2: #0284c7;
+      --accent-3: #db2777;
+      --green: #059669;
+      --shadow: 0 20px 50px rgba(15, 23, 42, 0.1);
+      --code-bg: rgba(15, 23, 42, 0.92);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+      overflow-x: hidden;
+      transition: background 0.3s ease, color 0.3s ease;
+    }
+
+    /* Living Frosted-Glass Prism Backdrop */
+    .prism-bg {
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .orb {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(110px);
+      opacity: 0.42;
+      animation: drift 22s ease-in-out infinite alternate;
+    }
+    [data-theme="light"] .orb { opacity: 0.25; }
+    .orb-1 { width: 520px; height: 520px; background: var(--accent); top: -140px; left: -120px; }
+    .orb-2 { width: 460px; height: 460px; background: var(--accent-2); top: 20%; right: -140px; animation-delay: -7s; }
+    .orb-3 { width: 420px; height: 420px; background: var(--accent-3); bottom: -140px; left: 30%; animation-delay: -13s; }
+
+    @keyframes drift {
+      0% { transform: translate3d(0, 0, 0) scale(1); }
+      100% { transform: translate3d(48px, -36px, 0) scale(1.12); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .orb { animation: none; }
+    }
+
+    /* Layout */
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 22px;
+    }
+
+    /* Glass surface */
+    .glass {
+      background: var(--bg-card);
+      backdrop-filter: blur(22px) saturate(150%);
+      -webkit-backdrop-filter: blur(22px) saturate(150%);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+
+    /* Nav */
+    header {
+      position: sticky;
+      top: 14px;
+      z-index: 40;
+      padding: 0 16px;
+    }
+    nav {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      border-radius: 999px;
+      background: var(--bg-elev);
+      backdrop-filter: blur(24px) saturate(160%);
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      border: 1px solid var(--border);
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.25);
+    }
+    .nav-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .nav-brand img { height: 28px; width: auto; }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 0.92rem;
+    }
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      font-weight: 500;
+      transition: color 0.2s;
+    }
+    .nav-links a:hover { color: var(--text); }
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.2s, transform 0.15s;
+    }
+    .theme-btn:hover { border-color: var(--border-hi); transform: translateY(-1px); }
+
+    /* Hero */
+    .hero {
+      text-align: center;
+      padding: 88px 0 56px;
+    }
+    .hero-logo {
+      width: min(320px, 78vw);
+      height: auto;
+      margin-bottom: 24px;
+      filter: drop-shadow(0 14px 36px rgba(168, 85, 247, 0.28));
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 22px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill strong { color: var(--text); }
+    .hero h1 {
+      font-size: clamp(2.1rem, 5vw, 3.6rem);
+      font-weight: 800;
+      letter-spacing: -0.035em;
+      line-height: 1.12;
+      max-width: 840px;
+      margin: 0 auto 18px;
+    }
+    .gradient-text {
+      background: linear-gradient(120deg, var(--accent), var(--accent-2), var(--accent-3));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero p {
+      font-size: clamp(1rem, 2vw, 1.18rem);
+      color: var(--muted);
+      max-width: 700px;
+      margin: 0 auto 30px;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 30px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 24px;
+      border-radius: 14px;
+      font-weight: 650;
+      font-size: 0.96rem;
+      text-decoration: none;
+      transition: transform 0.16s ease, box-shadow 0.2s ease, border-color 0.2s;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #fff;
+      box-shadow: 0 12px 30px rgba(124, 58, 237, 0.35);
+    }
+    .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 16px 36px rgba(124, 58, 237, 0.45); }
+    .btn-glass {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-glass:hover { transform: translateY(-2px); border-color: var(--border-hi); }
+
+    /* Sections */
+    section { padding: 44px 0; }
+    .section-head {
+      text-align: center;
+      margin-bottom: 34px;
+    }
+    .section-eyebrow {
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--accent-2);
+      margin-bottom: 8px;
+    }
+    .section-head h2 {
+      font-size: clamp(1.65rem, 3.4vw, 2.45rem);
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      margin-bottom: 10px;
+    }
+    .section-head p {
+      color: var(--muted);
+      max-width: 650px;
+      margin: 0 auto;
+    }
+
+    /* Bento Grid */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 18px;
+    }
+    .card {
+      padding: 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.2s, transform 0.2s;
+    }
+    .card:hover { border-color: var(--border-hi); transform: translateY(-2px); }
+    .span-12 { grid-column: span 12; }
+    .span-7 { grid-column: span 7; }
+    .span-6 { grid-column: span 6; }
+    .span-5 { grid-column: span 5; }
+    .span-4 { grid-column: span 4; }
+    .card-tag {
+      display: inline-block;
+      width: fit-content;
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(168, 85, 247, 0.16);
+      color: var(--accent);
+      border: 1px solid rgba(168, 85, 247, 0.3);
+    }
+    .card h3 { font-size: 1.24rem; font-weight: 750; letter-spacing: -0.015em; }
+    .card p { color: var(--muted); font-size: 0.95rem; }
+    .feature-bullets {
+      list-style: none;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-top: 8px;
+    }
+    .feature-bullets li {
+      font-size: 0.9rem;
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+    }
+    [data-theme="light"] .feature-bullets li { background: rgba(15, 23, 42, 0.03); }
+
+    /* Quick Install Tabs */
+    .install-box { padding: 26px; }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      padding: 9px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      font-weight: 650;
+      font-size: 0.9rem;
+      cursor: pointer;
+      transition: all 0.18s;
+    }
+    .tab-btn.active {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #fff;
+      border-color: transparent;
+    }
+    .code-wrap {
+      position: relative;
+      background: var(--code-bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.9rem;
+      overflow-x: auto;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      border-radius: 8px;
+      padding: 5px 12px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.18); }
+    .install-note {
+      margin-top: 14px;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 48px;
+      padding: 36px 0 54px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 18px;
+      margin-bottom: 14px;
+    }
+    .footer-links a {
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .footer-links a:hover { color: var(--accent-2); }
+
+    @media (max-width: 860px) {
+      .nav-links { display: none; }
+      .span-7, .span-6, .span-5, .span-4 { grid-column: span 12; }
+      .hero { padding-top: 56px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="prism-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <header>
+    <nav>
+      <a class="nav-brand" href="#">
+        <img src="./assets/iconlogo.svg" alt="Gamify icon" />
+        <span>Gamify</span>
+      </a>
+      <div class="nav-links">
+        <a href="#queue-engine">Queue Engine</a>
+        <a href="#features">Features</a>
+        <a href="#install">Quick Install</a>
+        <a href="#transparency">Transparency &amp; Legal</a>
+        <a href="https://github.com/Gamim3/Gamify" target="_blank" rel="noopener">GitHub</a>
+      </div>
+      <button class="theme-btn" id="themeToggle" type="button">Light Mode</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- Hero -->
+    <section class="hero">
+      <img class="hero-logo" src="./assets/Fulllogo.svg" alt="Gamify Full Logo" />
+      <div class="badge-row">
+        <span class="pill"><strong>v2.7.0</strong></span>
+        <span class="pill"><strong>GNU AGPL-3.0-only</strong></span>
+        <span class="pill"><strong>Non-Commercial · No Donations</strong></span>
+        <span class="pill"><strong>Zero Telemetry</strong></span>
+      </div>
+      <h1>
+        Your music library, <span class="gradient-text">finally alive.</span>
+      </h1>
+      <p>
+        Built by <strong>Gamime - Nodemi</strong> as a non-commercial passion project to add the queueing, psychoacoustic energy, and frosted-glass features missing from existing music players. Works with Navidrome, Jellyfin, Plex, NAS shares, or 100% local folders.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#install">Quick Install</a>
+        <a class="btn btn-glass" href="#features">Explore Features</a>
+        <a class="btn btn-glass" href="https://github.com/Gamim3/Gamify" target="_blank" rel="noopener">View on GitHub</a>
+      </div>
+      <div class="badge-row">
+        <span class="pill">Web PWA</span>
+        <span class="pill">Linux · Windows · macOS</span>
+        <span class="pill">Android · Android Auto · Wear OS</span>
+        <span class="pill">Foldables &amp; Tablets</span>
+        <span class="pill">Docker &amp; Proxmox LXC</span>
+      </div>
+    </section>
+
+    <!-- Flagship Queue Engine -->
+    <section id="queue-engine">
+      <div class="section-head">
+        <div class="section-eyebrow">Flagship Architecture</div>
+        <h2>The Gamify Queue &amp; Flow Engine</h2>
+        <p>Transparent, linear queueing paired with psychoacoustic MIR energy modeling and real-time skip memory.</p>
+      </div>
+      <div class="bento">
+        <article class="glass card span-12">
+          <span class="card-tag">Protected Under GNU AGPL-3.0-only</span>
+          <h3>Linear Queue Truth + Adaptive Intelligence</h3>
+          <p>
+            The visible queue is always the source of truth. Flow Shuffle builds a cohesive, non-repeating listening arc tailored to your session settings, then adapts naturally when you skip or complete tracks.
+          </p>
+          <ul class="feature-bullets">
+            <li><strong>MIR Perceived Energy</strong><br />Measures RMS loudness, spectral centroid, spectral flux, and LUFS—decoupled from raw BPM.</li>
+            <li><strong>Adaptive Skip &amp; Redemption Memory</strong><br />Penalizes repeatedly skipped vibes and smoothly lifts penalties when you listen through.</li>
+            <li><strong>Familiar · Balanced · Discover</strong><br />Shapes how Daily Cuts and Endless Queue blend comfort favorites with unplayed gems.</li>
+            <li><strong>Bridge Path &amp; Camelot Harmony</strong><br />Builds harmonic transitions between any two tracks using key compatibility and mood vectors.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- Feature Bento -->
+    <section id="features">
+      <div class="section-head">
+        <div class="section-eyebrow">Crafted For Listeners</div>
+        <h2>Everything Missing From Your Music Stack</h2>
+        <p>Designed around frosted-glass clarity, audiophile playback, and total local ownership.</p>
+      </div>
+      <div class="bento">
+        <article class="glass card span-7">
+          <span class="card-tag">Gamify Lookback</span>
+          <h3>Seasonal &amp; Yearly Frosted-Glass Stories</h3>
+          <p>
+            Celebrate your listening seasons (Q1–Q4) and full-year finale with animated seasonal backdrops (snowflakes, spring rain &amp; blossoms, summer sun, fireworks), holographic collector's PNG posters, and immutable year-long frozen Lookback Mixes.
+          </p>
+        </article>
+        <article class="glass card span-5">
+          <span class="card-tag">Native Rust Audio</span>
+          <h3>FlowMix &amp; Audiophile DSP</h3>
+          <p>
+            Dual-deck gapless transitions, native Rust <code>emify-audio</code> daemon (Symphonia + <code>cpal</code>), Exclusive DAC output, Parametric EQ, AutoEQ, Crossfeed, and 6 WebGL2 Spectrum Shaders.
+          </p>
+        </article>
+        <article class="glass card span-4">
+          <span class="card-tag">Multi-Server &amp; Local</span>
+          <h3>Your Library, Anywhere</h3>
+          <p>
+            Connect OpenSubsonic / Navidrome, Jellyfin, or Plex—or point Gamify at 100% local folders and NFS / SMB NAS shares with zero external server required.
+          </p>
+        </article>
+        <article class="glass card span-4">
+          <span class="card-tag">Link &amp; Rooms</span>
+          <h3>Seamless Multi-Device Control</h3>
+          <p>
+            Hand off playback across devices with Gamify Link, host synchronized Listening Rooms, and cast to Chromecast, DLNA, Sonos, or AirPlay.
+          </p>
+        </article>
+        <article class="glass card span-4">
+          <span class="card-tag">Lyrics &amp; Library</span>
+          <h3>Romaji Lyrics &amp; Tag Studio</h3>
+          <p>
+            Time-synced lyrics with per-line Romaji &amp; self-hosted LibreTranslate support, built-in Tag Studio, multi-artist normalization, and duplicate artist cleanup.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Interactive Quick Install -->
+    <section id="install">
+      <div class="section-head">
+        <div class="section-eyebrow">Self-Host In Minutes</div>
+        <h2>One-Command Install &amp; Updates</h2>
+        <p>Includes optional Navidrome, AudioMuse-AI, LibreTranslate, and guided Local / NFS / SMB NAS storage setup.</p>
+      </div>
+      <div class="glass install-box">
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="docker" type="button">Docker Stack</button>
+          <button class="tab-btn" data-tab="proxmox" type="button">Proxmox VE LXC</button>
+          <button class="tab-btn" data-tab="update" type="button">1-Command Update</button>
+          <button class="tab-btn" data-tab="local" type="button">Local Dev / Standalone</button>
+        </div>
+        <div class="code-wrap">
+          <button class="copy-btn" id="copyBtn" type="button">Copy</button>
+          <pre id="installCode">git clone https://github.com/Gamim3/Gamify.git
+cd Gamify
+sudo bash deploy/install-docker.sh</pre>
+        </div>
+        <p class="install-note" id="installNote">
+          Interactive Docker installer: configures Local, NFS, or SMB/CIFS NAS music storage and lets you toggle Navidrome, AudioMuse-AI, and LibreTranslate.
+        </p>
+      </div>
+    </section>
+
+    <!-- Transparency & Legal -->
+    <section id="transparency">
+      <div class="section-head">
+        <div class="section-eyebrow">Open, Honest &amp; Protected</div>
+        <h2>Transparency, Credit &amp; Brand Rights</h2>
+        <p>Non-commercial open-source software with clear attribution and strict protection for creator-made artwork.</p>
+      </div>
+      <div class="bento">
+        <article class="glass card span-6">
+          <span class="card-tag">Transparent AI Disclosure</span>
+          <h3>Built With Human Vision &amp; AI Assistance</h3>
+          <p>
+            Gamify is conceived, designed, hand-branded (original logos by <strong>Gamime - Nodemi</strong>), directed, tested, and security-audited by a human creator, using AI coding assistants to accelerate implementation and automated test coverage (591 passing tests).
+          </p>
+        </article>
+        <article class="glass card span-6">
+          <span class="card-tag">Non-Commercial · No Donations</span>
+          <h3>Built For Missing Features, Not Profit</h3>
+          <p>
+            Gamify is strictly non-commercial and <strong>does not accept donations, sponsorships, or paid tiers</strong>. Anyone asking for money under the Gamify name is unauthorized and unaffiliated with Gamime - Nodemi.
+          </p>
+        </article>
+        <article class="glass card span-6">
+          <span class="card-tag">GNU AGPL-3.0-only</span>
+          <h3>Open-Source Code &amp; Queue Engine Protection</h3>
+          <p>
+            All source code—including the Gamify Queue &amp; Flow Engine—is licensed under <strong>GNU AGPL-3.0-only</strong>. Forks and network-hosted derivatives must remain AGPL-3.0-only, publish their source, and preserve <code>NOTICE</code> attribution to <strong>Gamime - Nodemi</strong>.
+          </p>
+        </article>
+        <article class="glass card span-6">
+          <span class="card-tag">All Rights Reserved</span>
+          <h3>Original Logos &amp; Brand Strictly Protected</h3>
+          <p>
+            The Gamify name and all creator-made logos (<code>Fulllogo.*</code>, <code>iconlogo.*</code>, <code>textlogo.*</code>) are <strong>All Rights Reserved — Gamime - Nodemi</strong> and are NOT covered by AGPL-3.0. Informal reuse, commercial sales, or forks using the Gamify brand/logos are prohibited.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="https://github.com/Gamim3/Gamify" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Gamim3/Gamify/blob/main/LICENSE" target="_blank" rel="noopener">LICENSE (AGPL-3.0)</a>
+        <a href="https://github.com/Gamim3/Gamify/blob/main/NOTICE" target="_blank" rel="noopener">NOTICE</a>
+        <a href="https://github.com/Gamim3/Gamify/blob/main/TRADEMARK.md" target="_blank" rel="noopener">TRADEMARK.md</a>
+        <a href="https://github.com/Gamim3/Gamify/blob/main/TERMS.md" target="_blank" rel="noopener">TERMS.md</a>
+        <a href="https://github.com/Gamim3/Gamify/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a>
+      </div>
+      <p>Copyright &copy; 2025&ndash;2026 <strong>Gamime - Nodemi</strong>. Source code under GNU AGPL-3.0-only. Original logos &amp; brand All Rights Reserved.</p>
+    </div>
+  </footer>
+
+  <script>
+    const snippets = {
+      docker: {
+        code: `git clone https://github.com/Gamim3/Gamify.git\ncd Gamify\nsudo bash deploy/install-docker.sh`,
+        note: "Interactive Docker installer: configures Local, NFS, or SMB/CIFS NAS music storage and lets you toggle Navidrome, AudioMuse-AI, and LibreTranslate."
+      },
+      proxmox: {
+        code: `git clone https://github.com/Gamim3/Gamify.git\ncd Gamify\nbash deploy/quick-install-proxmox.sh`,
+        note: "Run on your Proxmox VE host: creates an unprivileged LXC, mounts Local / NFS / SMB NAS storage on the host, and bind-mounts it cleanly to /music."
+      },
+      update: {
+        code: `gamify-update`,
+        note: "Zero-downtime 1-command updater installed automatically by both the Docker and Proxmox LXC installers."
+      },
+      local: {
+        code: `git clone https://github.com/Gamim3/Gamify.git\ncd Gamify\npnpm install && pnpm dev`,
+        note: "Run Gamify locally for development or 100% offline local library playback—no remote music server required."
+      }
+    };
+
+    const codeEl = document.getElementById("installCode");
+    const noteEl = document.getElementById("installNote");
+    const copyBtn = document.getElementById("copyBtn");
+    let activeKey = "docker";
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeKey = btn.dataset.tab;
+        codeEl.textContent = snippets[activeKey].code;
+        noteEl.textContent = snippets[activeKey].note;
+        copyBtn.textContent = "Copy";
+      });
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(snippets[activeKey].code);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1800);
+      } catch {
+        copyBtn.textContent = "Select & Copy";
+      }
+    });
+
+    const themeBtn = document.getElementById("themeToggle");
+    themeBtn.addEventListener("click", () => {
+      const root = document.documentElement;
+      const isDark = root.getAttribute("data-theme") !== "light";
+      root.setAttribute("data-theme", isDark ? "light" : "dark");
+      themeBtn.textContent = isDark ? "Dark Mode" : "Light Mode";
+    });
+  </script>
+</body>
+</html>

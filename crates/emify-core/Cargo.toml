@@ -1,0 +1,16 @@
+[package]
+name = "emify-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+emify-protocol = { path = "../emify-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+md5.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

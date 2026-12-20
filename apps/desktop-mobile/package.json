@@ -1,0 +1,14 @@
+{
+  "name": "@emify/desktop-mobile",
+  "version": "2.7.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "author": "Gamime - Nodemi",
+  "scripts": {
+    "tauri": "tauri",
+    "tauri:build:lite": "tauri build -c src-tauri/tauri.lite.conf.json"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.4.0"
+  }
+}

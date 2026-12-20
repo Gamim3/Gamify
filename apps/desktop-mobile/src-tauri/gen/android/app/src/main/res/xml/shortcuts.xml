@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="static_resume"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_play"
+        android:shortcutShortLabel="@string/shortcut_resume_short"
+        android:shortcutLongLabel="@string/shortcut_resume_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="gamify://action/resume"
+            android:targetPackage="dev.emify.client"
+            android:targetClass="dev.emify.client.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_offline_mix"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_offline"
+        android:shortcutShortLabel="@string/shortcut_offline_short"
+        android:shortcutLongLabel="@string/shortcut_offline_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="gamify://action/offline-mix"
+            android:targetPackage="dev.emify.client"
+            android:targetClass="dev.emify.client.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_favorites"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_fav_filled"
+        android:shortcutShortLabel="@string/shortcut_favorites_short"
+        android:shortcutLongLabel="@string/shortcut_favorites_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="gamify://favorites"
+            android:targetPackage="dev.emify.client"
+            android:targetClass="dev.emify.client.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_search"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_search"
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="gamify://search"
+            android:targetPackage="dev.emify.client"
+            android:targetClass="dev.emify.client.MainActivity" />
+    </shortcut>
+</shortcuts>

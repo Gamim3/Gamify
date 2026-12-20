@@ -1,0 +1,34 @@
+name: CI
+
+# Manual-only trigger: run explicitly via GitHub Actions "Run workflow" when requested
+on:
+  workflow_dispatch:
+
+jobs:
+  web:
+    name: Web Typecheck, Tests & Full/Lite Builds
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @emify/web exec tsc -b --noEmit
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm build:lite
+
+  rust:
+    name: Rust Audio Engine, Companion & Core Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux audio development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config ffmpeg
+      - run: cargo test -p emify-audio -p emify-companion -p emify-core -p emify-protocol

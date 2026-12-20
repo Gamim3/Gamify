@@ -1,0 +1,113 @@
+services:
+  gamify-companion:
+    build:
+      context: ..
+      dockerfile: apps/companion/Dockerfile
+    container_name: gamify-companion
+    restart: unless-stopped
+    environment:
+      EMIFY_BIND: "0.0.0.0:4534"
+      NAVIDROME_URL: "${NAVIDROME_URL:-http://navidrome:4533}"
+      AUDIOMUSE_URL: "${AUDIOMUSE_URL:-http://audiomuse-ai:8000}"
+      MUSIC_DIR: "/music"
+      DATA_DIR: "/data"
+      EMIFY_PLUGINS_DIR: "/data/plugins"
+      UPDATES_DIR: "/data/releases"
+      EMIFY_PUBLIC_URL: "${EMIFY_PUBLIC_URL:-}"
+      EMIFY_ALLOWED_ORIGINS: "${EMIFY_ALLOWED_ORIGINS:-http://localhost:8080}"
+      ALLOWED_UPLOAD_USERS: "${ALLOWED_UPLOAD_USERS:-}"
+      EMIFY_SHARE_SECRET: "${EMIFY_SHARE_SECRET:-}"
+      EMIFY_ALLOW_LOCAL_TRANSLATE: "${EMIFY_ALLOW_LOCAL_TRANSLATE:-0}"
+    volumes:
+      - "${MUSIC_DIR:-./music}:/music"
+      - gamify_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4534/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  gamify-web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+      args:
+        VITE_NAVIDROME_URL: "same-origin"
+        VITE_COMPANION_URL: "same-origin"
+    container_name: gamify-web
+    restart: unless-stopped
+    depends_on:
+      gamify-companion:
+        condition: service_healthy
+    environment:
+      NAVIDROME_UPSTREAM: "${NAVIDROME_URL:-http://navidrome:4533}"
+      COMPANION_UPSTREAM: "http://gamify-companion:4534"
+    ports:
+      - "${GAMIFY_PORT:-8080}:80"
+
+  # ---------------------------------------------------------------------------
+  # Optional Profile: Bundled Navidrome Music Server
+  # Enable via: COMPOSE_PROFILES=with-navidrome
+  # ---------------------------------------------------------------------------
+  navidrome:
+    image: deluan/navidrome:latest
+    container_name: gamify-navidrome
+    profiles: ["with-navidrome"]
+    restart: unless-stopped
+    environment:
+      ND_SCANSCHEDULE: "${ND_SCANSCHEDULE:-1h}"
+      ND_LOGLEVEL: "info"
+      ND_ENABLETRANSCODINGCONFIG: "true"
+    volumes:
+      - "${MUSIC_DIR:-./music}:/music:ro"
+      - navidrome_data:/data
+    ports:
+      - "${NAVIDROME_PORT:-4533}:4533"
+
+  # ---------------------------------------------------------------------------
+  # Optional Profile: AudioMuse-AI + Redis (Sonic Similarity & Bridge Path AI)
+  # Enable via: COMPOSE_PROFILES=with-audiomuse
+  # ---------------------------------------------------------------------------
+  audiomuse-redis:
+    image: redis:7-alpine
+    container_name: gamify-audiomuse-redis
+    profiles: ["with-audiomuse"]
+    restart: unless-stopped
+    volumes:
+      - audiomuse_redis:/data
+
+  audiomuse-ai:
+    image: ghcr.io/neptunehub/audiomuse-ai:latest
+    container_name: gamify-audiomuse-ai
+    profiles: ["with-audiomuse"]
+    restart: unless-stopped
+    depends_on:
+      - audiomuse-redis
+    environment:
+      MEDIASERVER_TYPE: "navidrome"
+      NAVIDROME_URL: "${NAVIDROME_URL:-http://navidrome:4533}"
+      NAVIDROME_USER: "${AUDIOMUSE_NAVIDROME_USER:-}"
+      NAVIDROME_PASSWORD: "${AUDIOMUSE_NAVIDROME_PASS:-}"
+      REDIS_URL: "redis://audiomuse-redis:6379/0"
+      TEMP_DIR: "/tmp/audiomuse"
+    ports:
+      - "${AUDIOMUSE_PORT:-8000}:8000"
+
+  # ---------------------------------------------------------------------------
+  # Optional Profile: Self-Hosted LibreTranslate (Offline Lyrics/Title Translation)
+  # Enable via: COMPOSE_PROFILES=with-translate
+  # ---------------------------------------------------------------------------
+  libretranslate:
+    image: libretranslate/libretranslate:latest
+    container_name: gamify-libretranslate
+    profiles: ["with-translate"]
+    restart: unless-stopped
+    environment:
+      LT_LOAD_ONLY: "${LT_LOAD_ONLY:-en,ja,ko,zh,es,fr,de,nl}"
+    ports:
+      - "${LIBRETRANSLATE_PORT:-5000}:5000"
+
+volumes:
+  gamify_data:
+  navidrome_data:
+  audiomuse_redis:

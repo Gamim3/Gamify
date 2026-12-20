@@ -1,0 +1,39 @@
+[package]
+name = "emify-companion"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+emify-core = { path = "../../crates/emify-core" }
+emify-protocol = { path = "../../crates/emify-protocol" }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+aes-gcm = "0.10"
+futures-util = "0.3"
+sha2 = "0.10"
+md5 = "0.7"
+url = "2"
+bytes = "1"
+mdns-sd = "0.13"
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+prost = "0.13"
+socket2 = "0.5"
+roxmltree = "0.20"
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+tempfile = "3"
+md5.workspace = true

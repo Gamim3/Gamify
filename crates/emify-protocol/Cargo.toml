@@ -1,0 +1,12 @@
+[package]
+name = "emify-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

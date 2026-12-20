@@ -1,0 +1,86 @@
+{
+  "name": "@emify/desktop-electron",
+  "version": "2.7.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Gamify — Full Chromium Desktop Client with Native Rust Symphonia + cpal Audio Engine",
+  "homepage": "https://music.nodemi.nl",
+  "author": "Gamime - Nodemi",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:linux": "electron-builder --linux dir deb --x64",
+    "build:dir": "electron-builder --linux dir --x64",
+    "build:win": "electron-builder --win nsis --x64",
+    "build:mac": "electron-builder --mac dmg"
+  },
+  "build": {
+    "appId": "dev.emify.client",
+    "productName": "Gamify",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "updaterBridge.cjs",
+      "discordRpc.cjs",
+      "audioDaemon.cjs",
+      "icon.png",
+      {
+        "from": "../web/dist",
+        "to": "web-dist",
+        "filter": ["**/*"]
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "mprisBridge.py",
+        "to": "mprisBridge.py"
+      },
+      {
+        "from": "../../target/release",
+        "to": "bin",
+        "filter": ["emify-audio-daemon", "emify-audio-daemon.exe"]
+      },
+      {
+        "from": "../../target/release",
+        "to": "gci-staging",
+        "filter": ["emify-companion.exe"]
+      }
+    ],
+    "linux": {
+      "category": "AudioVideo;Audio;Music;Player;",
+      "icon": "icon.png",
+      "executableName": "gamify",
+      "maintainer": "Gamify <gamify@nodemi.nl>",
+      "target": ["dir", "deb"]
+    },
+    "deb": {
+      "artifactName": "Gamify_${version}_amd64.deb"
+    },
+    "win": {
+      "icon": "icon.png",
+      "target": ["nsis"]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Gamify",
+      "include": "installer-gci.nsh",
+      "artifactName": "Gamify_${version}_x64-setup.exe"
+    },
+    "mac": {
+      "category": "public.app-category.music",
+      "icon": "icon.png",
+      "target": ["dmg"],
+      "artifactName": "Gamify_${version}_${arch}.dmg"
+    }
+  },
+  "devDependencies": {
+    "electron": "^42.11.16",
+    "electron-builder": "^26.0.12"
+  }
+}

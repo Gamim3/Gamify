@@ -1,0 +1,15 @@
+pkgbase = gamify-bin
+	pkgdesc = Gamify v2.0.0 — Modern Navidrome & Local Library Music Client (Electron 42 + Native Rust Symphonia/cpal Audio)
+	pkgver = 2.7.0
+	pkgrel = 1
+	url = https://music.nodemi.nl
+	arch = x86_64
+	license = MIT
+	depends = gtk3
+	depends = nss
+	depends = alsa-lib
+	optdepends = gamify-connect-integrated: Optional GCI - Toolset add-on for local Casting, Music Ingest, On-Disk Library Tools, and Richer Scrobbling & Metadata
+	provides = gamify
+	conflicts = gamify
+
+pkgname = gamify-bin

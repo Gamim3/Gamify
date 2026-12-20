@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">"Gamify"</string>
+    <string name="main_activity_title">"Gamify"</string>
+    <string name="gamify_media_channel_name">Playback Controls</string>
+    <string name="widget_now_playing_label">Gamify Now Playing</string>
+    <string name="widget_now_playing_desc">Responsive music player with cover art, controls, and Up Next queue</string>
+    <string name="widget_quick_launch_label">Gamify Quick Launch</string>
+    <string name="widget_quick_launch_desc">One-tap access to Favorites, Offline Mix, Search, and Recent Albums</string>
+    <string name="qs_tile_label">Gamify</string>
+    <string name="qs_tile_subtitle_idle">Tap to resume</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search Library</string>
+    <string name="shortcut_favorites_short">Favorites</string>
+    <string name="shortcut_favorites_long">Open Favorites</string>
+    <string name="shortcut_resume_short">Resume</string>
+    <string name="shortcut_resume_long">Continue Listening</string>
+    <string name="shortcut_offline_short">Offline Mix</string>
+    <string name="shortcut_offline_long">Play Offline Mix</string>
+    <string name="pip_action_prev">Previous</string>
+    <string name="pip_action_play">Play</string>
+    <string name="pip_action_pause">Pause</string>
+    <string name="pip_action_next">Next</string>
+</resources>

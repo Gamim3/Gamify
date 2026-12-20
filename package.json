@@ -1,0 +1,32 @@
+{
+  "name": "emify",
+  "version": "2.7.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "author": "Gamime - Nodemi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Gamim3/Gamify.git"
+  },
+  "description": "Gamify (Full) & Gamify Lite — Cross-platform self-hosted & local music client with Native Rust Audio Engine",
+  "scripts": {
+    "dev": "pnpm --filter @emify/web dev",
+    "build": "pnpm --filter @emify/web build",
+    "build:lite": "pnpm --filter @emify/web build:lite",
+    "build:audio-daemon": "cargo build --release -p emify-audio --bin emify-audio-daemon",
+    "build:full:linux": "pnpm build && pnpm build:audio-daemon && pnpm --filter @emify/desktop-electron build:linux",
+    "build:lite:linux": "pnpm --filter @emify/desktop-mobile tauri:build:lite",
+    "typecheck": "pnpm --filter @emify/web typecheck",
+    "test": "pnpm --filter @emify/web test",
+    "test:e2e": "pnpm --filter @emify/e2e test",
+    "test:e2e:tier1": "pnpm --filter @emify/e2e test:tier1",
+    "test:e2e:tier2": "pnpm --filter @emify/e2e test:tier2",
+    "test:e2e:tier3": "pnpm --filter @emify/e2e test:tier3",
+    "test:e2e:tier4": "pnpm --filter @emify/e2e test:tier4",
+    "test:e2e:tier5": "pnpm --filter @emify/e2e test:tier5",
+    "tauri:dev": "pnpm --filter @emify/desktop-mobile tauri dev",
+    "tauri:build": "pnpm --filter @emify/desktop-mobile tauri build",
+    "tauri:build:lite": "pnpm --filter @emify/desktop-mobile tauri:build:lite"
+  },
+  "packageManager": "pnpm@12.22.0"
+}

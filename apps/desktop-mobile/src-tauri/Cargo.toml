@@ -1,0 +1,22 @@
+[package]
+name = "emify-app"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "emify_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+emify-audio = { path = "../../../crates/emify-audio" }
+emify-core = { path = "../../../crates/emify-core" }
+emify-protocol = { path = "../../../crates/emify-protocol" }
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "2.0"

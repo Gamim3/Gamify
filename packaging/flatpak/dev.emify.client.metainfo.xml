@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.emify.client</id>
+  <name>Gamify</name>
+  <summary>Modern Navidrome &amp; Local Library Music Client</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Gamify is a cross-platform music player for Navidrome (OpenSubsonic) and private local audio libraries,
+      featuring 3D cover shelves, dual-deck AutoMix, synced karaoke lyrics, offline caching, and Jamify listening rooms.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.emify.client.desktop</launchable>
+  <provides>
+    <binary>gamify</binary>
+  </provides>
+</component>

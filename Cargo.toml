@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emify-protocol",
+    "crates/emify-core",
+    "crates/emify-audio",
+    "apps/companion",
+    "apps/desktop-mobile/src-tauri",
+]
+
+[workspace.package]
+version = "2.7.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["Gamime - Nodemi"]
+repository = "https://github.com/Gamim3/Gamify"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+md5 = "0.7"
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "z"
+codegen-units = 1

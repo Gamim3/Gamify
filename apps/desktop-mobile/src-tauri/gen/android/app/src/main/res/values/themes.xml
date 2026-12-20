@@ -1,0 +1,13 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.emify_app" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/gamify_splash_bg</item>
+    </style>
+
+    <!-- Android 12+ SplashScreen theme eliminating white flash on cold start -->
+    <style name="Theme.Gamify.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/gamify_splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="postSplashScreenTheme">@style/Theme.emify_app</item>
+    </style>
+</resources>
