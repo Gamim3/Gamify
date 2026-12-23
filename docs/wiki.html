@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gamify Wiki — User &amp; Developer Guide (v2.7.1)</title>
+  <meta name="description" content="Official public User & Developer Wiki for Gamify v2.7.1: installation, audio DSP, Flow v2.1, Tag Studio v3, self-hosting security, architecture, and Gamify API v2 declarative plugin development." />
+  <link rel="icon" type="image/svg+xml" href="./assets/iconlogo.svg" />
+  <style>
+    :root {
+      --bg: #07080f;
+      --bg-elev: rgba(18, 20, 34, 0.72);
+      --bg-card: rgba(24, 27, 46, 0.62);
+      --border: rgba(255, 255, 255, 0.11);
+      --border-hi: rgba(255, 255, 255, 0.24);
+      --text: #f5f7ff;
+      --muted: #a6aec9;
+      --accent: #a855f7;
+      --accent-2: #38bdf8;
+      --accent-3: #f472b6;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      --code-bg: rgba(8, 10, 18, 0.88);
+    }
+    [data-theme="light"] {
+      --bg: #f3f5fc;
+      --bg-elev: rgba(255, 255, 255, 0.84);
+      --bg-card: rgba(255, 255, 255, 0.86);
+      --border: rgba(15, 23, 42, 0.1);
+      --border-hi: rgba(124, 58, 237, 0.28);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #7c3aed;
+      --accent-2: #0284c7;
+      --accent-3: #db2777;
+      --green: #059669;
+      --amber: #d97706;
+      --shadow: 0 20px 50px rgba(15, 23, 42, 0.1);
+      --code-bg: rgba(15, 23, 42, 0.94);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+    .prism-bg {
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .orb {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(110px);
+      opacity: 0.26;
+    }
+    .orb-1 { width: 520px; height: 520px; background: var(--accent); top: -180px; left: -120px; }
+    .orb-2 { width: 460px; height: 460px; background: var(--accent-2); bottom: -160px; right: -100px; }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(20px);
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+    }
+    nav.topbar {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .nav-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 800;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }
+    .nav-brand img { width: 28px; height: 28px; }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.88rem;
+      font-weight: 500;
+      transition: color 0.15s;
+    }
+    .nav-links a:hover, .nav-links a.active { color: var(--text); }
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--border-hi); }
+
+    .layout {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 28px 24px 80px;
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr);
+      gap: 32px;
+      align-items: start;
+    }
+    aside.sidebar {
+      position: sticky;
+      top: 76px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      backdrop-filter: blur(18px);
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
+    }
+    .audience-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .audience-btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 7px 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .audience-btn.active {
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.25), rgba(56, 189, 248, 0.2));
+      border-color: var(--border-hi);
+      color: var(--text);
+    }
+    .toc-group { margin-top: 14px; }
+    .toc-label {
+      font-size: 0.7rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .toc-list { list-style: none; display: flex; flex-direction: column; gap: 3px; }
+    .toc-list a {
+      display: block;
+      padding: 5px 9px;
+      border-radius: 8px;
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.83rem;
+      transition: background 0.15s, color 0.15s;
+    }
+    .toc-list a:hover {
+      background: rgba(168, 85, 247, 0.14);
+      color: var(--text);
+    }
+
+    main { min-width: 0; display: flex; flex-direction: column; gap: 24px; }
+    .hero-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 28px 30px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(18px);
+    }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(168, 85, 247, 0.12);
+      color: var(--text);
+    }
+    .pill.green { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.35); }
+    .pill.sky { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); }
+    .hero-card h1 {
+      font-size: clamp(1.7rem, 3vw, 2.3rem);
+      letter-spacing: -0.03em;
+      margin-bottom: 8px;
+    }
+    .hero-card p { color: var(--muted); max-width: 72ch; font-size: 0.96rem; }
+
+    section.card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px 28px;
+      backdrop-filter: blur(18px);
+      scroll-margin-top: 84px;
+    }
+    section.card h2 {
+      font-size: 1.32rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .sec-tag {
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent-2);
+    }
+    .sec-tag.dev { background: rgba(168, 85, 247, 0.16); color: var(--accent); }
+    section.card h3 {
+      font-size: 1rem;
+      margin: 18px 0 8px;
+      color: var(--text);
+    }
+    section.card p, section.card li {
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    section.card ul, section.card ol {
+      padding-left: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 8px 0 12px;
+    }
+    strong { color: var(--text); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.84em;
+      background: rgba(168, 85, 247, 0.14);
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: var(--text);
+    }
+    pre {
+      background: var(--code-bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+      line-height: 1.55;
+      margin: 10px 0 14px;
+    }
+    pre code { background: none; padding: 0; color: inherit; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0;
+      font-size: 0.86rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--text); font-weight: 700; background: rgba(255, 255, 255, 0.03); }
+    td { color: var(--muted); }
+    .callout {
+      border-left: 3px solid var(--accent-2);
+      background: rgba(56, 189, 248, 0.08);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin: 12px 0;
+      font-size: 0.88rem;
+      color: var(--text);
+    }
+    .callout.warn {
+      border-left-color: var(--amber);
+      background: rgba(251, 191, 36, 0.09);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin: 12px 0;
+    }
+    .mini-card {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      background: rgba(255, 255, 255, 0.02);
+    }
+    .mini-card h4 { font-size: 0.92rem; margin-bottom: 4px; color: var(--text); }
+    .mini-card p { font-size: 0.83rem; }
+    .hidden { display: none !important; }
+    footer {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.82rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    footer a { color: var(--accent-2); text-decoration: none; }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.sidebar { position: static; max-height: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="prism-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+  </div>
+
+  <header>
+    <nav class="topbar">
+      <a class="nav-brand" href="./index.html">
+        <img src="./assets/iconlogo.svg" alt="Gamify" />
+        <span>Gamify Wiki</span>
+      </a>
+      <div class="nav-links">
+        <a href="./index.html">Home</a>
+        <a href="./wiki.html" class="active">Wiki</a>
+        <a href="https://github.com/Gamim3/Gamify/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/Gamim3/Gamify/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/Gamim3/Gamify" target="_blank" rel="noopener">GitHub</a>
+      </div>
+      <button class="theme-btn" id="themeToggle" type="button">Light Mode</button>
+    </nav>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Wiki navigation">
+      <div class="audience-tabs" role="tablist">
+        <button class="audience-btn active" data-filter="all" type="button">All Docs</button>
+        <button class="audience-btn" data-filter="user" type="button">Users</button>
+        <button class="audience-btn" data-filter="dev" type="button" style="grid-column: span 2;">Developers &amp; Plugins</button>
+      </div>
+
+      <div class="toc-group" data-group="user">
+        <div class="toc-label">User Guide</div>
+        <ul class="toc-list">
+          <li><a href="#install">1. Install &amp; Flavors</a></li>
+          <li><a href="#servers">2. Music Servers &amp; Uploads</a></li>
+          <li><a href="#audio">3. Audio Engine &amp; DSP</a></li>
+          <li><a href="#flow">4. Flow v2.1, Search &amp; Lookback</a></li>
+          <li><a href="#tools">5. Tag Studio, Lyrics &amp; Jam</a></li>
+          <li><a href="#selfhost">6. Self-Hosting &amp; Security</a></li>
+        </ul>
+      </div>
+
+      <div class="toc-group" data-group="dev">
+        <div class="toc-label">Developer Guide</div>
+        <ul class="toc-list">
+          <li><a href="#arch">7. Repo &amp; Architecture</a></li>
+          <li><a href="#dev-setup">8. Local Dev, Tests &amp; Builds</a></li>
+          <li><a href="#plugins-v2">9. Gamify API v2 Plugins</a></li>
+          <li><a href="#companion-api">10. Companion HTTP &amp; WS API</a></li>
+          <li><a href="#contributing">11. Branches, License &amp; Security</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main>
+      <div class="hero-card">
+        <div class="pill-row">
+          <span class="pill green">v2.7.1 Public Release</span>
+          <span class="pill sky">AGPL-3.0-only · Non-Commercial</span>
+          <span class="pill">Zero Built-In Downloaders</span>
+        </div>
+        <h1>Gamify User &amp; Developer Wiki</h1>
+        <p>
+          Everything you need to install, self-host, tune, and extend <strong>Gamify</strong> — a cross-platform, open-source music client for OpenSubsonic/Navidrome, Jellyfin, Plex, and local folders with a native Rust audio engine and declarative API v2 plugins.
+        </p>
+      </div>
+
+      <!-- ==================== USER GUIDE ==================== -->
+      <section class="card" id="install" data-audience="user">
+        <h2>1. Install &amp; Flavors <span class="sec-tag">User</span></h2>
+        <div class="grid-2">
+          <div class="mini-card">
+            <h4>Gamify Full (<code>v2.7.1</code>)</h4>
+            <p>Full feature set across Web PWA, Desktop (Electron 45 — <code>.deb</code>, <code>.flatpak</code>, <code>.exe</code>, <code>.dmg</code>, Arch <code>PKGBUILD</code>), Android APK, and optional Rust Companion server.</p>
+          </div>
+          <div class="mini-card">
+            <h4>Gamify Lite (<code>v1.0.0-lite</code>)</h4>
+            <p>Frozen lightweight Tauri Flat-UI desktop build for low-spec hardware with native Rust audio and minimal RAM/GPU overhead.</p>
+          </div>
+        </div>
+        <h3>Self-Hosting Quick Start</h3>
+        <pre><code># Docker Compose (Web PWA + Companion + optional Navidrome / AudioMuse-AI / LibreTranslate)
+git clone https://github.com/Gamim3/Gamify.git
+cd Gamify/deploy
+bash install-docker.sh
+
+# Proxmox LXC (zero-downtime updater included: `gamify-update`)
+bash deploy/quick-install-proxmox.sh</code></pre>
+      </section>
+
+      <section class="card" id="servers" data-audience="user">
+        <h2>2. Music Servers &amp; Direct Local Upload <span class="sec-tag">User</span></h2>
+        <ul>
+          <li><strong>Multi-Server Backends:</strong> Connect to <strong>OpenSubsonic / Navidrome</strong>, <strong>Jellyfin</strong>, or <strong>Plex</strong> from the Login or Server Switcher modal, with isolated offline caches per server.</li>
+          <li><strong>Local Folders (Desktop):</strong> Link local music directories directly inside the Electron client without a server.</li>
+          <li><strong>Direct Local Upload:</strong> In <strong>Discover &rarr; Upload</strong>, drag and drop your own FLAC, Opus, MP3, or M4A files to upload them directly to your Companion-managed Navidrome library with automatic post-upload Tag Studio autopilot and incremental rescanning.</li>
+        </ul>
+      </section>
+
+      <section class="card" id="audio" data-audience="user">
+        <h2>3. Native Rust Audio Engine &amp; DSP <span class="sec-tag">User</span></h2>
+        <ul>
+          <li><strong><code>emify-audio</code> (Symphonia + cpal):</strong> Native gapless dual-deck decoder and DSP pipeline on Desktop, with Bit-Perfect Exclusive DAC mode (WASAPI Exclusive, CoreAudio Hog, PipeWire, ALSA Direct).</li>
+          <li><strong>Real Envelope "Sweet Fades":</strong> FlowMix and Smart Skip track actual <code>-24 dB</code> / <code>-18 dB</code> loudness knees so vocals are never clipped and fade-outs leave zero dead air.</li>
+          <li><strong>Per-Output Auto-Switching DSP:</strong> Bind Parametric EQ (Peak, LowShelf, HighShelf, HighPass, LowPass, Notch), AutoEQ headphone presets, and Bauer Crossfeed to individual output devices (<code>sinkId</code> or Cast target).</li>
+          <li><strong>Untagged Track LUFS Fallback:</strong> Cumulative BS.1770 integrated loudness leveling with a soft-knee true-peak limiter for tracks missing <code>REPLAYGAIN_*</code> tags.</li>
+        </ul>
+      </section>
+
+      <section class="card" id="flow" data-audience="user">
+        <h2>4. Gamify Flow v2.1, Power Search &amp; Lookback <span class="sec-tag">User</span></h2>
+        <ul>
+          <li><strong>Gamify Flow v2.1:</strong> Context seed boosts (Artist, Album, Playlist), 3-pass stochastic rollouts, instant first-track start with background refinement, cross-script artist deduplication, and <strong>"Why This Track?"</strong> score pills with 1-tap steering.</li>
+          <li><strong>Flow Lenses &amp; Smart Playlists v2:</strong> Layer reversible queue lenses (<em>Harmonic Key Reorder</em>, <em>Vibe Freeze &plusmn;5 BPM</em>, <em>Twin Spin</em>) and build nested <code>AND/OR</code> smart playlists using BPM, Camelot key, MIR energy, codec, and relative dates.</li>
+          <li><strong>Power Search Filters:</strong> Use inline tokens anywhere in search: <code>bpm:120..140</code>, <code>key:8A</code>, <code>lang:ja</code>, <code>plays:0</code>, <code>codec:flac</code>, <code>added:&lt;30d</code>, <code>-artist:...</code>, or <code>lyrics:"..."</code>.</li>
+          <li><strong>Gamify Lookback &amp; History Import:</strong> Seasonal/yearly Lookback stories and poster exports, plus a GDPR JSON &amp; Last.fm CSV listening-history importer into Listening DNA.</li>
+        </ul>
+      </section>
+
+      <section class="card" id="tools" data-audience="user">
+        <h2>5. Tag Studio v3, Lyrics, Connect, Cast &amp; Jam <span class="sec-tag">User</span></h2>
+        <ul>
+          <li><strong>Tag Studio v3 &amp; Quick Picard:</strong> Batch ID3/FLAC disk tagging with SQLite Undo/Rollback journal, dry-run before/after diff preview, AcoustID (<code>fpcalc</code>) fingerprinting, and inline Quick Picard from Track, Album, and Artist pages.</li>
+          <li><strong>Duet &amp; Romaji Live Lyrics:</strong> Multi-pass LRCLIB / TTML / KPoe lyrics with color-coded vocalist styling, backing-vocal italics, per-line Romaji, and word-level tap-to-seek.</li>
+          <li><strong>Desktop Mini-Player &amp; Floating Lyric Bar:</strong> Compact mini-player mode, always-on-top single-line lyric/Romaji overlay, and configurable global OS hotkeys (including <em>Star Current Track</em>).</li>
+          <li><strong>Connect, Cast, Mobile P2P &amp; Jam:</strong> Cross-device playback control, Chromecast &amp; UPnP/DLNA casting, direct LAN Mobile P2P sync, and group Jam Listening Rooms with synced guest lyrics, reactions, and optional 50% Vote-to-Skip.</li>
+        </ul>
+      </section>
+
+      <section class="card" id="selfhost" data-audience="user">
+        <h2>6. Self-Hosting &amp; Security Configuration <span class="sec-tag">User</span></h2>
+        <div class="callout warn">
+          Always place Gamify behind an HTTPS reverse proxy (Nginx, Caddy, Traefik) when exposing it beyond your LAN, and keep <code>/etc/emify-companion.env</code> at <code>chmod 600</code>.
+        </div>
+        <table>
+          <thead>
+            <tr><th>Environment Variable</th><th>Purpose</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>NAVIDROME_URL</code></td><td>Upstream OpenSubsonic/Navidrome URL used for user authentication and library scans.</td></tr>
+            <tr><td><code>EMIFY_PUBLIC_URL</code></td><td>Canonical HTTPS origin (enables strict CORS guardrails and safe share OG URLs).</td></tr>
+            <tr><td><code>ALLOWED_UPLOAD_USERS</code></td><td>Comma-separated Navidrome usernames allowed to perform mutating actions (uploads, tag writes, plugin installs, Cast/GamifAI scans). Strongly recommended on multi-user servers.</td></tr>
+            <tr><td><code>EMIFY_PLUGIN_ALLOWED_HOSTS</code></td><td>Comma-separated local/LAN hostnames or IPs (e.g. <code>127.0.0.1,localhost</code>) explicitly permitted for API v2 sidecar plugins. Blocked by default for SSRF protection.</td></tr>
+            <tr><td><code>EMIFY_PLUGIN_TOKEN_*</code></td><td>Server-only secret env vars referenced by operator-provisioned sidecar manifests (only variables with this prefix are readable by plugins).</td></tr>
+            <tr><td><code>EMIFY_TRUSTED_PROXIES</code></td><td>Optional trusted proxy IP/CIDR list for accurate client IP rate-limiting in Docker/reverse-proxy setups.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- ==================== DEVELOPER GUIDE ==================== -->
+      <section class="card" id="arch" data-audience="dev">
+        <h2>7. Repository &amp; Architecture <span class="sec-tag dev">Developer</span></h2>
+        <table>
+          <thead>
+            <tr><th>Path</th><th>Stack</th><th>Role</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>apps/web</code></td><td>React 19, TypeScript, Zustand, Vite 6, Tailwind v4</td><td>Unified SPA &amp; PWA UI shared across Web, Electron, Tauri, and Android.</td></tr>
+            <tr><td><code>apps/companion</code></td><td>Rust, Axum 0.8, Tokio, SQLite (<code>rusqlite 0.37</code>)</td><td>Optional self-hosted sidecar for Connect/WS, Jam, Cast, Tag Studio, Share, Localize, and API v2 Plugin Proxy.</td></tr>
+            <tr><td><code>apps/desktop-electron</code></td><td>Electron 45, Node.js, <code>@electron/fuses</code></td><td>Full Desktop shell with sandboxed renderer, IPC origin guards, Ed25519 updater, Discord RPC, and D-Bus MPRIS2 bridge.</td></tr>
+            <tr><td><code>apps/desktop-mobile</code></td><td>Tauri 2, Kotlin / Android Media3</td><td>Android app (MediaLibraryService, Android Auto, Glance Widgets, Wear OS, Artwork ContentProvider) &amp; Gamify Lite desktop shell.</td></tr>
+            <tr><td><code>crates/emify-audio</code></td><td>Rust, Symphonia, cpal</td><td>Native audio decoder, DSP chain, Exclusive DAC negotiation, and stdin/stdout JSON-RPC <code>emify-audio-daemon</code>.</td></tr>
+            <tr><td><code>crates/emify-core</code> &amp; <code>emify-protocol</code></td><td>Rust</td><td>Shared OpenSubsonic client and WebSocket/HTTP protocol types.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="card" id="dev-setup" data-audience="dev">
+        <h2>8. Local Development, Tests &amp; Builds <span class="sec-tag dev">Developer</span></h2>
+        <pre><code># Prerequisites: Node 22+, pnpm 12.22+, Rust stable (1.88+)
+pnpm install
+
+# Web dev server (http://localhost:5173)
+pnpm dev
+
+# Typecheck &amp; full Web unit test suite (695 tests)
+pnpm typecheck &amp;&amp; pnpm test
+
+# Full Rust workspace tests (199 tests)
+cargo +stable test --workspace
+
+# Production builds (Full &amp; Lite)
+pnpm build
+pnpm build:lite
+
+# Desktop Electron Linux build &amp; Flatpak
+pnpm build:full:linux
+bash packaging/flatpak/build-flatpak.sh</code></pre>
+      </section>
+
+      <section class="card" id="plugins-v2" data-audience="dev">
+        <h2>9. Gamify API v2 — Declarative Plugin Development <span class="sec-tag dev">Developer</span></h2>
+        <p>
+          Gamify API v2 plugins are <strong>100% declarative JSON manifests</strong> backed by an HTTP service. Neither the browser nor Companion ever executes arbitrary JS or shell code from a plugin — all UI is rendered natively by Gamify and all outbound calls pass through Companion's authenticated, SSRF-protected <code>POST /api/v1/plugins/{id}/invoke</code> proxy.
+        </p>
+
+        <h3>Available Action Slots (<code>actions[].slot</code>)</h3>
+        <ul>
+          <li><code>discover-release-card</code> — Replaces the <em>Info</em> button on non-library Discover New Releases cards (supports 2-step <code>resolvePath</code> &rarr; <code>path</code> with <code>{{release.artist}}</code>, <code>{{release.title}}</code>, <code>{{resolved.*}}</code>).</li>
+          <li><code>artist-missing-release</code> — Replaces the <em>Release Info</em> button on Artist page Missing Releases cards.</li>
+          <li><code>album-menu</code> — Adds an action item to Album 3-dots and right-click context menus (supports <code>{{album.artist}}</code>, <code>{{album.name}}</code>, <code>{{resolved.*}}</code>).</li>
+          <li><code>track-menu</code> / <code>artist-menu</code> / <code>settings-panel</code> — Context menu &amp; settings actions.</li>
+        </ul>
+
+        <h3>Declarative Full-Page UI (<code>uiView.sections</code>)</h3>
+        <ul>
+          <li><code>search-action</code> — Search input + optional select/toggle controls &rarr; GET <code>searchPath</code> &rarr; renders result cards with a per-item button calling <code>actionPath</code>.</li>
+          <li><code>form-action</code> — Typed form fields (<code>text</code>, <code>url</code>, <code>select</code>, <code>toggle</code>) submitting JSON to <code>path</code>.</li>
+          <li><code>live-list</code> — Polled list view (2s–60s) with status badges, per-item <code>itemAction</code> (e.g. Cancel/Delete), and optional <code>headerAction</code>.</li>
+          <li><code>json-panel</code> — Live refreshable JSON diagnostic viewer.</li>
+        </ul>
+
+        <h3>Example Plugin Manifest (<code>manifest.json</code>)</h3>
+        <pre><code>{
+  "id": "my-metadata-bridge",
+  "name": "Metadata Bridge",
+  "version": "1.0.0",
+  "origin": "community",
+  "source": "companion",
+  "description": "Example declarative Gamify API v2 sidecar plugin.",
+  "permissions": ["ui-slots", "companion-proxy"],
+  "externalService": {
+    "baseUrl": "http://127.0.0.1:8085",
+    "healthPath": "/health",
+    "authHeader": "X-Plugin-Token",
+    "authTokenEnv": "EMIFY_PLUGIN_TOKEN_METADATA"
+  },
+  "actions": [
+    {
+      "id": "lookup-album",
+      "label": "Enrich Album",
+      "slot": "album-menu",
+      "method": "POST",
+      "path": "/v1/enrich",
+      "payloadTemplate": {
+        "artist": "{{album.artist}}",
+        "album": "{{album.name}}"
+      }
+    }
+  ],
+  "uiView": {
+    "navLabel": "Metadata Bridge",
+    "title": "Metadata Bridge",
+    "sections": [
+      {
+        "type": "json-panel",
+        "id": "bridge-health",
+        "title": "Service Diagnostics",
+        "path": "/health"
+      }
+    ]
+  }
+}</code></pre>
+        <div class="callout">
+          Drop the folder under <code>$DATA_DIR/plugins/&lt;plugin-id&gt;/manifest.json</code> on your Companion server, allowlist the sidecar host in <code>EMIFY_PLUGIN_ALLOWED_HOSTS</code>, and define any <code>EMIFY_PLUGIN_TOKEN_*</code> env var in <code>/etc/emify-companion.env</code>.
+        </div>
+      </section>
+
+      <section class="card" id="companion-api" data-audience="dev">
+        <h2>10. Companion HTTP &amp; WebSocket API <span class="sec-tag dev">Developer</span></h2>
+        <ul>
+          <li><strong>Session Auth (<code>POST /api/v1/auth/session</code>):</strong> Exchanges Navidrome credentials once for a 12-hour HMAC-SHA256 signed bearer token (<code>Authorization: Bearer &lt;token&gt;</code> or <code>X-Emify-Session</code>), avoiding repeated password headers.</li>
+          <li><strong>Realtime WebSocket (<code>GET /ws/realtime</code>):</strong> Authenticates within 10s via <code>{ type: "auth_hello", sessionToken, deviceId, deviceName, platform }</code> (64 KiB frame cap, per-IP pre-auth concurrency limit).</li>
+          <li><strong>Desktop Local IPC Mode:</strong> When spawned as a local desktop sidecar, Electron/Tauri passes a random 32-byte <code>EMIFY_LOCAL_IPC_TOKEN</code> and Companion enforces a strict loopback <code>Host</code> header allowlist.</li>
+        </ul>
+      </section>
+
+      <section class="card" id="contributing" data-audience="dev">
+        <h2>11. Branches, License &amp; Security Policy <span class="sec-tag dev">Developer</span></h2>
+        <ul>
+          <li><strong>Branch Strategy:</strong> <code>main</code> tracks the latest stable release (<code>v2.7.1</code>); <code>2.7.x-fixes</code> is strictly for tiny bugfixes and maintenance patches; <code>2.8.0-dev</code> is the active branch for the UI/UX &amp; Myxer Default milestone.</li>
+          <li><strong>License &amp; Trademarks:</strong> Source code is licensed under <strong>GNU AGPL-3.0-only</strong>. Gamify logos and brand identity remain All Rights Reserved by <strong>Gamime - Nodemi</strong> (see <code>TRADEMARK.md</code> and <code>NOTICE</code>).</li>
+          <li><strong>Vulnerability Reporting:</strong> Please report security issues privately via <a href="https://github.com/Gamim3/Gamify/security/advisories/new" target="_blank" rel="noopener" style="color:var(--accent-2);">GitHub Security Advisories</a> — never open public issues for unpatched vulnerabilities.</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer>
+    <span>Gamify Wiki &middot; Synced for <strong>v2.7.1</strong> &middot; AGPL-3.0-only</span>
+    <span>
+      <a href="./index.html">Back to Gamify Home</a> &middot;
+      <a href="https://github.com/Gamim3/Gamify" target="_blank" rel="noopener">GitHub Repository</a>
+    </span>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const btn = document.getElementById("themeToggle");
+      const saved = localStorage.getItem("gamify_docs_theme");
+      if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+      function syncBtn() {
+        btn.textContent = root.dataset.theme === "dark" ? "Light Mode" : "Dark Mode";
+      }
+      syncBtn();
+      btn.addEventListener("click", () => {
+        root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+        localStorage.setItem("gamify_docs_theme", root.dataset.theme);
+        syncBtn();
+      });
+
+      const tabs = document.querySelectorAll(".audience-btn");
+      const cards = document.querySelectorAll("section.card[data-audience]");
+      const groups = document.querySelectorAll(".toc-group[data-group]");
+      tabs.forEach((tab) => {
+        tab.addEventListener("click", () => {
+          const mode = tab.dataset.filter;
+          tabs.forEach((t) => t.classList.toggle("active", t === tab));
+          cards.forEach((c) => {
+            c.classList.toggle("hidden", mode !== "all" && c.dataset.audience !== mode);
+          });
+          groups.forEach((g) => {
+            g.classList.toggle("hidden", mode !== "all" && g.dataset.group !== mode);
+          });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
