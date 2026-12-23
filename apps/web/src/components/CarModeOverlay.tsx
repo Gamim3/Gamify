@@ -15,9 +15,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { generateTunableRadio } from "../lib/radioEngine";
 import { useEmifyStore } from "../store/useEmifyStore";
-import { notify } from "../store/useToastStore";
 import type { Album, PlaylistSummary, Track } from "../types/music";
 
 type CarTab = "now_playing" | "home" | "albums" | "playlists" | "favorites" | "queue";
@@ -47,8 +45,6 @@ export function CarModeOverlay() {
   const albums = useEmifyStore((s) => s.albums);
   const playlists = useEmifyStore((s) => s.playlists);
   const recentTracks = useEmifyStore((s) => s.recentTracks);
-  const companionUrl = useEmifyStore((s) => s.serverConfig.companionUrl);
-  const companionConnected = useEmifyStore((s) => s.companionConnected);
 
   const togglePlay = useEmifyStore((s) => s.togglePlay);
   const nextTrack = useEmifyStore((s) => s.nextTrack);
@@ -63,7 +59,6 @@ export function CarModeOverlay() {
   const openPlaylist = useEmifyStore((s) => s.openPlaylist);
 
   const [tab, setTab] = useState<CarTab>("now_playing");
-  const [radioBusy, setRadioBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -99,24 +94,11 @@ export function CarModeOverlay() {
   const palette0 = track?.palette?.[0] || "#7c3aed";
   const palette1 = track?.palette?.[1] || "#4c1d95";
 
-  const handleStartRadio = async () => {
-    if (!track || radioBusy) return;
-    setRadioBusy(true);
-    try {
-      const res = await generateTunableRadio(
-        track,
-        "Blend",
-        tracks,
-        companionUrl,
-        companionConnected
-      );
-      if (res.tracks.length > 0) {
-        playTrack(res.tracks[0], res.tracks, 0);
-        notify(`MuseAI Radio started (${res.tracks.length} tracks)`);
-      }
-    } finally {
-      setRadioBusy(false);
-    }
+  const handleStartRadio = () => {
+    if (!track) return;
+    useEmifyStore.getState().startRadio(track, "Blend", {
+      fallbackTracks: tracks,
+    });
   };
 
   const handlePlayAlbum = (album: Album) => {
@@ -433,12 +415,12 @@ export function CarModeOverlay() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={!track || radioBusy}
+                disabled={!track}
                 onClick={() => void handleStartRadio()}
                 className="inline-flex min-h-[48px] items-center gap-1.5 rounded-full border border-violet-400/35 bg-violet-500/15 px-4 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25 active:scale-95 disabled:opacity-40"
               >
                 <Sparkles className="h-4 w-4" />
-                <span>{radioBusy ? "Starting…" : "Radio"}</span>
+                <span>Endless Queue</span>
               </button>
               <button
                 type="button"

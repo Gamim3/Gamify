@@ -41,22 +41,22 @@ describe("v2.6.0 Modular Plugin Architecture (plugin-core)", () => {
       });
 
       const ok = registry.registerPlugin({
-        id: "yubal-ingest",
-        name: "Yubal Music Ingest",
+        id: "sample-tagger",
+        name: "Sample Metadata Tagger",
         version: "2.6.0",
-        description: "Download & tag tracks from YouTube",
+        description: "Tag local tracks with metadata",
         builtin: true,
         defaultEnabled: false,
         permissions: ["ui-slots", "companion-proxy"],
-        navTabId: "ingest",
-        iconName: "download",
+        navTabId: "tagger",
+        iconName: "tag",
         onActivate: (api) => {
           activations += 1;
           api.registerUiSlot({
-            id: "yubal-nav",
+            id: "sample-tagger-nav",
             slot: "sidebar-nav",
-            label: "Yubal Ingest",
-            navTabId: "ingest",
+            label: "Tag Studio",
+            navTabId: "tagger",
             order: 50,
           });
         },
@@ -67,45 +67,45 @@ describe("v2.6.0 Modular Plugin Architecture (plugin-core)", () => {
 
       expect(ok).toBe(true);
       expect(registry.listPlugins()).toHaveLength(1);
-      expect(registry.isPluginEnabled("yubal-ingest")).toBe(false);
+      expect(registry.isPluginEnabled("sample-tagger")).toBe(false);
       expect(activations).toBe(0);
       expect(registry.getUiSlots("sidebar-nav")).toHaveLength(0);
 
       // Enable plugin -> activates, exposes sidebar-nav slot, persists to localStorage
-      registry.setPluginEnabled("yubal-ingest", true);
-      expect(registry.isPluginEnabled("yubal-ingest")).toBe(true);
+      registry.setPluginEnabled("sample-tagger", true);
+      expect(registry.isPluginEnabled("sample-tagger")).toBe(true);
       expect(activations).toBe(1);
-      expect(registry.getUiSlots("sidebar-nav").map((s) => s.navTabId)).toEqual(["ingest"]);
+      expect(registry.getUiSlots("sidebar-nav").map((s) => s.navTabId)).toEqual(["tagger"]);
       expect(JSON.parse(localStorage.getItem(ENABLED_PLUGINS_STORAGE_KEY) || "{}")).toEqual({
-        "yubal-ingest": true,
+        "sample-tagger": true,
       });
 
       // Reload a fresh registry instance -> persisted enabled state is restored
       const restored = new GamifyPluginRegistry();
       let restoredActivations = 0;
       restored.registerPlugin({
-        id: "yubal-ingest",
-        name: "Yubal Music Ingest",
+        id: "sample-tagger",
+        name: "Sample Metadata Tagger",
         version: "2.6.0",
         builtin: true,
         defaultEnabled: false,
         onActivate: (api) => {
           restoredActivations += 1;
           api.registerUiSlot({
-            id: "yubal-nav",
+            id: "sample-tagger-nav",
             slot: "sidebar-nav",
-            label: "Yubal Ingest",
-            navTabId: "ingest",
+            label: "Tag Studio",
+            navTabId: "tagger",
           });
         },
       });
-      expect(restored.isPluginEnabled("yubal-ingest")).toBe(true);
+      expect(restored.isPluginEnabled("sample-tagger")).toBe(true);
       expect(restoredActivations).toBe(1);
       expect(restored.getUiSlots("sidebar-nav")).toHaveLength(1);
 
       // Disable plugin -> deactivates cleanly and removes UI slots
-      registry.setPluginEnabled("yubal-ingest", false);
-      expect(registry.isPluginEnabled("yubal-ingest")).toBe(false);
+      registry.setPluginEnabled("sample-tagger", false);
+      expect(registry.isPluginEnabled("sample-tagger")).toBe(false);
       expect(deactivations).toBe(1);
       expect(registry.getUiSlots("sidebar-nav")).toHaveLength(0);
       expect(subscriberCalls).toBeGreaterThanOrEqual(3);
@@ -224,20 +224,20 @@ describe("v2.6.0 Modular Plugin Architecture (plugin-core)", () => {
       const registry = new GamifyPluginRegistry();
       let builtinSlotRegistered = false;
 
-      // Register builtin yubal-ingest first; Companion discovery should enrich it without wiping builtin hooks
+      // Register builtin picard-tagger first; Companion discovery should enrich it without wiping builtin hooks
       registry.registerPlugin({
-        id: "yubal-ingest",
-        name: "Yubal Music Ingest",
+        id: "picard-tagger",
+        name: "Tag Studio (Picard)",
         version: "2.6.0",
         builtin: true,
         defaultEnabled: false,
         onActivate: (api) => {
           builtinSlotRegistered = true;
           api.registerUiSlot({
-            id: "yubal-nav",
+            id: "picard-nav",
             slot: "sidebar-nav",
-            label: "Ingest",
-            navTabId: "ingest",
+            label: "Tag Studio",
+            navTabId: "tagger",
           });
         },
       });
@@ -248,13 +248,13 @@ describe("v2.6.0 Modular Plugin Architecture (plugin-core)", () => {
           JSON.stringify({
             plugins: [
               {
-                id: "yubal-ingest",
-                name: "Yubal Ingest",
+                id: "picard-tagger",
+                name: "Tag Studio",
                 version: "2.6.0",
-                description: "YouTube audio ingest via yt-dlp",
+                description: "MusicBrainz metadata tagging",
                 enabled: true,
-                capabilities: ["yt-dlp", "ffmpeg"],
-                endpoints: ["/api/v1/ingest/youtube"],
+                capabilities: ["musicbrainz", "metadata"],
+                endpoints: ["/api/v1/library/tag"],
               },
               {
                 id: "cast-dlna",
@@ -279,15 +279,15 @@ describe("v2.6.0 Modular Plugin Architecture (plugin-core)", () => {
       expect(discovered).toHaveLength(2);
 
       const all = registry.listPlugins();
-      expect(all.map((p) => p.id)).toEqual(["yubal-ingest", "cast-dlna"]);
+      expect(all.map((p) => p.id)).toEqual(["picard-tagger", "cast-dlna"]);
 
-      const yubal = all.find((p) => p.id === "yubal-ingest")!;
-      expect(yubal.source).toBe("builtin");
-      expect(yubal.capabilities).toEqual(["yt-dlp", "ffmpeg"]);
-      expect(registry.isPluginEnabled("yubal-ingest")).toBe(false);
+      const picard = all.find((p) => p.id === "picard-tagger")!;
+      expect(picard.source).toBe("builtin");
+      expect(picard.capabilities).toEqual(["musicbrainz", "metadata"]);
+      expect(registry.isPluginEnabled("picard-tagger")).toBe(false);
 
-      // Enabling builtin yubal-ingest still runs its builtin onActivate
-      registry.setPluginEnabled("yubal-ingest", true);
+      // Enabling builtin picard-tagger still runs its builtin onActivate
+      registry.setPluginEnabled("picard-tagger", true);
       expect(builtinSlotRegistered).toBe(true);
       expect(registry.getUiSlots("sidebar-nav")).toHaveLength(1);
 

@@ -77,6 +77,13 @@ function emitChange(): void {
   }
 }
 
+export function subscribeLocalizationCache(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 export function makeMetadataCacheKey(kind: LocalizeKind, targetLang: string, text: string): string {
   const normLang = (targetLang || "en").trim().toLowerCase() || "en";
   return `${kind}:${normLang}:${text.trim().toLowerCase()}`;

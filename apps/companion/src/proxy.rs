@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use axum::{
@@ -229,22 +229,31 @@ fn resolve_plex_base_url(
     Ok((validated, false))
 }
 
-/// Verify DNS-resolved IP addresses for a hostname target against the SSRF IP blocklist.
+/// Verify DNS-resolved IP addresses for a hostname target against the SSRF IP blocklist,
+/// returning the validated `(domain, SocketAddr list)` so the HTTP client can pin them
+/// via `.resolve_to_addrs()` and prevent DNS-rebinding TOCTOU.
 async fn verify_resolved_host_ips(
     url: &Url,
     allow_private_lan: bool,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<Option<(String, Vec<SocketAddr>)>, (StatusCode, String)> {
     if let Some(Host::Domain(domain)) = url.host() {
         let port = url.port_or_known_default().unwrap_or(80);
-        let addrs = tokio::net::lookup_host((domain, port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
             .await
             .map_err(|e| {
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Failed to resolve Plex target host '{domain}': {e}"),
                 )
-            })?;
-        for addr in addrs {
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Plex target host '{domain}' resolved to no addresses"),
+            ));
+        }
+        for addr in &addrs {
             if is_blocked_ip(addr.ip(), allow_private_lan) {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -255,21 +264,26 @@ async fn verify_resolved_host_ips(
                 ));
             }
         }
+        return Ok(Some((domain.to_string(), addrs)));
     }
-    Ok(())
+    Ok(None)
 }
 
-fn build_no_redirect_proxy_client() -> Result<Client, (StatusCode, String)> {
-    Client::builder()
+fn build_no_redirect_proxy_client(
+    pinned: Option<(&str, &[SocketAddr])>,
+) -> Result<Client, (StatusCode, String)> {
+    let mut builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to build proxy HTTP client: {e}"),
-            )
-        })
+        .connect_timeout(Duration::from_secs(10));
+    if let Some((domain, addrs)) = pinned {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+    builder.build().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to build proxy HTTP client: {e}"),
+        )
+    })
 }
 
 /// `GET` (and `POST`/`PUT`/`DELETE`/`HEAD`) `/api/v1/proxy/plex/{*path}`
@@ -294,21 +308,14 @@ pub async fn proxy_plex(
         ));
     }
 
-    if state
-        .plex_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        state.auth.verify_navidrome_user(&headers).await?;
-    }
+    // H3: Always require Companion user authentication on the Plex proxy, even when PLEX_URL is set.
+    state.auth.verify_navidrome_user(&headers).await?;
 
     let safe_path = validate_proxy_path(&raw_path).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let (base_url, allow_private_lan) =
         resolve_plex_base_url(state.plex_url.as_deref(), &headers)?;
 
-    verify_resolved_host_ips(&base_url, allow_private_lan).await?;
+    let pinned_addrs = verify_resolved_host_ips(&base_url, allow_private_lan).await?;
 
     let base_trimmed = base_url.as_str().trim_end_matches('/');
     let mut upstream_url = format!("{base_trimmed}/{safe_path}");
@@ -327,7 +334,11 @@ pub async fn proxy_plex(
         ));
     }
 
-    let client = build_no_redirect_proxy_client()?;
+    let client = build_no_redirect_proxy_client(
+        pinned_addrs
+            .as_ref()
+            .map(|(domain, addrs)| (domain.as_str(), addrs.as_slice())),
+    )?;
     let mut upstream_req = client.request(method, parsed_final);
 
     // Forward Accept (defaulting to application/json for Plex JSON API)
@@ -496,6 +507,24 @@ mod tests {
         let mut state = init_state(cfg).await.unwrap();
         state.plex_url = Some(mock_plex.clone());
 
+        // 0. H3: Unauthenticated request MUST be rejected with 401 even when PLEX_URL is set.
+        let unauth_app = build_router(state.clone());
+        let unauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unauth_addr = unauth_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(unauth_listener, unauth_app).await;
+        });
+        let client = Client::new();
+        let unauth_resp = client
+            .get(format!("http://{unauth_addr}/api/v1/proxy/plex/identity"))
+            .header("X-Plex-Token", "secret-plex-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Authenticated / local GCI mode: allowlisted PLEX_URL works and mismatched target is 403.
+        state.auth = state.auth.with_local_gci_mode(true);
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -503,7 +532,6 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = Client::new();
         let base = format!("http://{addr}");
 
         // 1. Valid request to allowlisted PLEX_URL forwards X-Plex-Token and returns 200

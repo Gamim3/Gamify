@@ -81,6 +81,9 @@ useEmifyStore.subscribe((state, prev) => {
 });
 
 audioEngine.subscribe((eng) => {
+  const prevState = useEmifyStore.getState();
+  const clearFinishedSmartSkip =
+    prevState.isTransitioning && !eng.isTransitioning && prevState.smartSkipTarget !== null;
   useEmifyStore.setState({
     currentTime: eng.currentTime,
     duration: eng.duration,
@@ -88,6 +91,8 @@ audioEngine.subscribe((eng) => {
     isTransitioning: eng.isTransitioning,
     activeDeck: eng.activeDeck,
     autoMixStatus: eng.autoMixStatus,
+    nextMyxerPreview: eng.nextMyxerPreview ?? null,
+    ...(clearFinishedSmartSkip ? { smartSkipTarget: null, smartSkipInstantArmed: false } : {}),
   });
   maybeSubmitScrobble(
     useEmifyStore.getState,
@@ -203,6 +208,41 @@ if (typeof window !== "undefined") {
   };
   window.addEventListener("pagehide", flushPlaybackState);
   window.addEventListener("beforeunload", flushPlaybackState);
+
+  // Auto-reconcile linked local folders when files are deleted, moved, or added on disk
+  let lastLocalFocusRefreshAt = 0;
+  const triggerLocalRefresh = () => {
+    const s = useEmifyStore.getState();
+    if (s.sessionStatus === "authenticated" || s.serverConfig.localOnlyMode) {
+      void s.refreshLocalLibrary();
+    }
+  };
+  try {
+    const nativeLocalFolders = (
+      window as unknown as {
+        __GAMIFY_NATIVE__?: {
+          localFolders?: {
+            available?: boolean;
+            onChanged?: (cb: () => void) => () => void;
+          };
+        };
+      }
+    ).__GAMIFY_NATIVE__?.localFolders;
+    if (nativeLocalFolders?.available) {
+      nativeLocalFolders.onChanged?.(() => {
+        triggerLocalRefresh();
+      });
+      window.addEventListener("focus", () => {
+        const now = Date.now();
+        if (now - lastLocalFocusRefreshAt >= 10_000) {
+          lastLocalFocusRefreshAt = now;
+          triggerLocalRefresh();
+        }
+      });
+    }
+  } catch {
+    // ignore in non-Electron environments
+  }
 
   queueMicrotask(() => {
     void useEmifyStore.getState().hydrateSession();

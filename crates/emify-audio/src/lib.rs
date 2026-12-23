@@ -37,6 +37,22 @@ pub struct TrackSonicProfile {
     pub energy: Option<f32>,
 }
 
+impl TrackSonicProfile {
+    /// Build a `TrackSonicProfile` populated with real Sweet Fades intro/outro knees.
+    pub fn from_sweet_fade(
+        bpm: Option<f32>,
+        energy: Option<f32>,
+        envelope: &dsp::SweetFadeEnvelope,
+    ) -> Self {
+        Self {
+            bpm,
+            intro_secs: Some(envelope.recommended_cue_in_sec),
+            outro_secs: Some(envelope.recommended_outro_start_sec),
+            energy,
+        }
+    }
+}
+
 /// AutoMix transition plan computed between outgoing & incoming tracks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +158,17 @@ impl TransitionPlan {
                     compatibility_score,
                 }
             }
+        }
+    }
+
+    /// Computes safe cue-in offset for the incoming track, enforcing the Sweet Fades
+    /// `< 0.35s` cold-open guard so immediate vocals/downbeats are never clipped.
+    pub fn compute_cue_in_sec(&self, incoming: &TrackSonicProfile) -> f32 {
+        match incoming.intro_secs {
+            Some(intro) if intro.is_finite() && intro >= dsp::SWEET_FADE_COLD_OPEN_GUARD_SEC => {
+                intro.min(dsp::SWEET_FADE_HEAD_SCAN_SEC)
+            }
+            _ => 0.0,
         }
     }
 }

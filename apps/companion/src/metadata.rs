@@ -630,7 +630,7 @@ async fn download_cover_bytes(http: &Client, url: &str) -> Option<Vec<u8>> {
 }
 
 const MUTAGEN_EMBED_SCRIPT: &str = r#"
-import base64, json, os, sys
+import base64, json, os, sys, time
 from mutagen import File
 from mutagen.flac import FLAC, Picture
 from mutagen.oggopus import OggOpus
@@ -638,6 +638,12 @@ from mutagen.oggvorbis import OggVorbis
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TCON, TMOO, TBPM, TDRC, TXXX, APIC
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
+
+COVER_NAMES = {
+    "cover.jpg", "cover.jpeg", "cover.png",
+    "folder.jpg", "folder.jpeg", "folder.png",
+    "front.jpg", "front.jpeg", "front.png",
+}
 
 payload = json.loads(sys.stdin.read())
 path = payload["path"]
@@ -650,11 +656,19 @@ cover_path = payload.get("coverPath")
 
 cover_bytes = None
 cover_mime = "image/jpeg"
+cover_ext = "jpg"
 if cover_path and os.path.exists(cover_path):
     with open(cover_path, "rb") as f:
         cover_bytes = f.read()
-    if cover_bytes.startswith(b"\x89PNG"):
+    if cover_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         cover_mime = "image/png"
+        cover_ext = "png"
+    elif cover_bytes.startswith(b"\xff\xd8\xff"):
+        cover_mime = "image/jpeg"
+        cover_ext = "jpg"
+    elif cover_bytes.startswith(b"\x89PNG"):
+        cover_mime = "image/png"
+        cover_ext = "png"
 
 audio = File(path)
 if audio is None:
@@ -673,7 +687,7 @@ if isinstance(audio, (OggOpus, OggVorbis, FLAC)):
         audio["musicbrainz_trackid"] = [mbid]
     if cover_bytes:
         pic = Picture()
-        pic.type = 3
+        pic.type = 3  # COVER_FRONT (required by Navidrome/TagLib)
         pic.mime = cover_mime
         pic.desc = "Cover"
         pic.data = cover_bytes
@@ -721,16 +735,84 @@ elif isinstance(audio, MP4):
         audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
     audio.save()
 
-try:
-    os.utime(path, None)
-except OSError:
-    pass
-try:
-    parent_dir = os.path.dirname(path)
-    if parent_dir:
-        os.utime(parent_dir, None)
-except OSError:
-    pass
+SHARED_FOLDER_NAMES = {
+    "_unmatched", "_unofficial", "unmatched", "unofficial",
+    "singles", "uploads", "downloads", "unsorted", "misc", "music",
+}
+ALL_AUDIO_EXTS = (".opus", ".flac", ".ogg", ".mp3", ".m4a", ".wav", ".aac")
+
+def is_shared_multi_album_dir(d):
+    base = os.path.basename(os.path.normpath(d)).lower()
+    if base in SHARED_FOLDER_NAMES:
+        return True
+    try:
+        entries = os.listdir(d)
+    except OSError:
+        return False
+    # Artist-level folder containing album subdirectories + loose singles
+    for entry in entries:
+        if entry.startswith("."):
+            continue
+        if os.path.isdir(os.path.join(d, entry)):
+            return True
+    # Flat folder containing tracks from multiple distinct albums
+    audio_files = [e for e in entries if e.lower().endswith(ALL_AUDIO_EXTS)]
+    if len(audio_files) > 1:
+        albums = set()
+        for af in audio_files[:16]:
+            try:
+                f = File(os.path.join(d, af), easy=True)
+                if f is None:
+                    continue
+                alb = f.get("album")
+                alb_name = (alb[0].strip().lower() if alb and alb[0] else "")
+                if alb_name:
+                    albums.add(alb_name)
+                    if len(albums) > 1:
+                        return True
+            except Exception:
+                continue
+    return False
+
+parent_dir = os.path.dirname(path)
+if cover_bytes and parent_dir and os.path.isdir(parent_dir) and not is_shared_multi_album_dir(parent_dir):
+    existing_max_size = 0
+    try:
+        for entry in os.listdir(parent_dir):
+            if entry.lower() in COVER_NAMES:
+                try:
+                    sz = os.path.getsize(os.path.join(parent_dir, entry))
+                    if sz > existing_max_size:
+                        existing_max_size = sz
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    if existing_max_size == 0 or len(cover_bytes) > existing_max_size:
+        dest_cover = os.path.join(parent_dir, f"cover.{cover_ext}")
+        # Content-only write (no fchmod) so NFSv4 ACLs stay intact
+        if not (cover_path and os.path.abspath(cover_path) == os.path.abspath(dest_cover)):
+            try:
+                with open(dest_cover, "wb") as f:
+                    f.write(cover_bytes)
+            except OSError:
+                pass
+
+def bump_mtime(target_path):
+    try:
+        st = os.stat(target_path)
+        now = time.time()
+        new_ts = max(now, st.st_mtime + 2.0)
+        os.utime(target_path, (new_ts, new_ts))
+    except OSError:
+        pass
+
+bump_mtime(path)
+if parent_dir:
+    bump_mtime(parent_dir)
+    grandparent_dir = os.path.dirname(parent_dir)
+    if grandparent_dir and grandparent_dir != parent_dir:
+        bump_mtime(grandparent_dir)
 "#;
 
 fn is_missing_album_label(raw: &str) -> bool {
@@ -842,18 +924,59 @@ pub async fn enrich_track_metadata_and_cover(
         meta.bpm = analyze_audio_bpm_ffmpeg(audio_path).await;
     }
 
+    let is_shared_dir = |dir: &Path| -> bool {
+        let base = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "_unmatched"
+                | "_unofficial"
+                | "unmatched"
+                | "unofficial"
+                | "singles"
+                | "uploads"
+                | "downloads"
+                | "unsorted"
+                | "misc"
+                | "music"
+        ) {
+            return true;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     let mut cover_path_str: Option<String> = None;
     if let Some(cover_url) = &meta.cover_url {
         if let Some(bytes) = download_cover_bytes(http, cover_url).await {
             if let Some(parent) = audio_path.parent() {
-                let ext = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-                    "png"
-                } else {
-                    "jpg"
-                };
-                let cover_path = parent.join(format!("cover.{ext}"));
-                if tokio::fs::write(&cover_path, &bytes).await.is_ok() {
-                    cover_path_str = cover_path.to_str().map(ToString::to_string);
+                if !is_shared_dir(parent) {
+                    let ext = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
+                    let cover_path = parent.join(format!("cover.{ext}"));
+                    let is_symlink = tokio::fs::symlink_metadata(&cover_path)
+                        .await
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_symlink && tokio::fs::write(&cover_path, &bytes).await.is_ok() {
+                        cover_path_str = cover_path.to_str().map(ToString::to_string);
+                    }
                 }
             }
         }
@@ -1026,249 +1149,605 @@ pub async fn analyze_audio_bpm_ffmpeg(audio_path: &Path) -> Option<u32> {
 }
 
 const MUTAGEN_CUSTOM_TAG_SCRIPT: &str = r#"
-import os, sys, json
+import os, sys, json, time
 from mutagen import File
-from mutagen.id3 import TBPM, TALB, TPE1, TPE2, TSO2, TSOP, TIT2, TCON, TMOO, TDRC, TCMP
+from mutagen.id3 import TBPM, TALB, TPE1, TPE2, TSO2, TSOP, TIT2, TCON, TMOO, TDRC, TCMP, TXXX, TCOM
 from mutagen.mp4 import MP4FreeForm
 
-data = json.loads(sys.stdin.read())
-path = data["path"]
-audio = File(path)
-if audio is None:
-    sys.exit(2)
+def bump_mtime(target_path):
+    try:
+        st = os.stat(target_path)
+        now = time.time()
+        new_ts = max(now, st.st_mtime + 2.0)
+        os.utime(target_path, (new_ts, new_ts))
+    except OSError:
+        pass
 
-ext = path.lower().rsplit(".", 1)[-1] if "." in path else ""
-title = data.get("title")
-artist = data.get("artist")
-bpm = data.get("bpm")
-album = data.get("album")
-album_artist = data.get("albumArtist")
-artists_list = [str(a).strip() for a in (data.get("artistsList") or []) if str(a).strip()]
-genre = data.get("genre")
-mood = data.get("mood")
-year = data.get("year")
-compilation = data.get("compilation")
-clear_album_mbid = bool(data.get("clearAlbumMbid"))
-clear_artist_mbid = bool(data.get("clearArtistMbid"))
+def apply_item(data):
+    path = data["path"]
+    audio = File(path)
+    if audio is None:
+        raise RuntimeError("Unsupported or unreadable audio container")
 
-if ext == "mp3":
-    if audio.tags is None:
-        audio.add_tags()
-    if title:
-        audio.tags.delall("TIT2")
-        audio.tags.add(TIT2(encoding=3, text=title))
-    if artist or artists_list:
-        display_artist = artist or "; ".join(artists_list)
-        audio.tags.delall("TPE1")
-        audio.tags.add(TPE1(encoding=3, text=display_artist))
-        audio.tags.delall("TSOP")
-        audio.tags.add(TSOP(encoding=3, text=artists_list[0] if artists_list else display_artist))
-        for key in list(audio.tags.keys()):
-            if key.startswith("TXXX:"):
-                frame = audio.tags.get(key)
-                desc = getattr(frame, "desc", "") or key[5:]
-                if desc.strip().lower() in ("artists", "artist_credit"):
-                    del audio.tags[key]
-        if artists_list:
-            audio.tags.add(TXXX(encoding=3, desc="ARTISTS", text=artists_list))
-    if bpm:
-        audio.tags.delall("TBPM")
-        audio.tags.add(TBPM(encoding=3, text=str(bpm)))
-    if album:
-        audio.tags.delall("TALB")
-        audio.tags.add(TALB(encoding=3, text=album))
-    if album_artist:
-        audio.tags.delall("TPE2")
-        audio.tags.add(TPE2(encoding=3, text=album_artist))
-        audio.tags.delall("TSO2")
-        audio.tags.add(TSO2(encoding=3, text=album_artist))
-        for key in list(audio.tags.keys()):
-            if key.startswith("TXXX:"):
-                frame = audio.tags.get(key)
-                desc = getattr(frame, "desc", "") or key[5:]
-                if desc.strip().lower() in (
-                    "albumartists",
-                    "album artist",
-                    "album_artist",
-                    "album_artists",
-                    "albumartist_credit",
-                ):
-                    del audio.tags[key]
-    if genre:
-        audio.tags.delall("TCON")
-        audio.tags.add(TCON(encoding=3, text=genre))
-    if mood:
-        audio.tags.delall("TMOO")
-        audio.tags.add(TMOO(encoding=3, text=mood))
-    if year:
-        audio.tags.delall("TDRC")
-        audio.tags.add(TDRC(encoding=3, text=str(year)))
-    if compilation is not None:
-        audio.tags.delall("TCMP")
-        audio.tags.add(TCMP(encoding=3, text="1" if compilation else "0"))
-    if clear_album_mbid:
-        for key in list(audio.tags.keys()):
-            if key.startswith("TXXX:"):
-                frame = audio.tags.get(key)
-                desc = getattr(frame, "desc", "") or key[5:]
-                if desc.strip().lower() in (
-                    "musicbrainz album id",
-                    "musicbrainz_albumid",
-                    "musicbrainz album artist id",
-                    "musicbrainz_albumartistid",
-                ):
-                    del audio.tags[key]
-    if clear_artist_mbid:
-        for key in list(audio.tags.keys()):
-            if key.startswith("TXXX:"):
-                frame = audio.tags.get(key)
-                desc = getattr(frame, "desc", "") or key[5:]
-                if desc.strip().lower() in (
-                    "musicbrainz artist id",
-                    "musicbrainz_artistid",
-                    "musicbrainz album artist id",
-                    "musicbrainz_albumartistid",
-                ):
-                    del audio.tags[key]
-    audio.save()
-elif ext in ("m4a", "mp4", "aac"):
-    if audio.tags is None:
-        audio.add_tags()
-    if title:
-        audio.tags["\xa9nam"] = [title]
-    if artist or artists_list:
-        display_artist = artist or "; ".join(artists_list)
-        audio.tags["\xa9ART"] = [display_artist]
-        audio.tags["soar"] = [artists_list[0] if artists_list else display_artist]
-        for key in list(audio.tags.keys()):
-            if key.lower() in (
-                "----:com.apple.itunes:artists",
-                "----:com.apple.itunes:artist_credit",
-            ):
-                del audio.tags[key]
-        if artists_list:
-            from mutagen.mp4 import MP4FreeForm
-            audio.tags["----:com.apple.iTunes:ARTISTS"] = [
-                MP4FreeForm(a.encode("utf-8")) for a in artists_list
-            ]
-    if bpm:
-        audio.tags["tmpo"] = [int(bpm)]
-    if album:
-        audio.tags["\xa9alb"] = [album]
-    if album_artist:
-        audio.tags["aART"] = [album_artist]
-        audio.tags["soaa"] = [album_artist]
-        mp4_albumartist_aliases = {
-            "----:com.apple.iTunes:ALBUMARTISTS".lower(),
-            "----:com.apple.iTunes:ALBUM ARTIST".lower(),
-            "----:com.apple.iTunes:ALBUM_ARTIST".lower(),
-            "----:com.apple.iTunes:ALBUM_ARTISTS".lower(),
-            "----:com.apple.iTunes:ALBUMARTIST_CREDIT".lower(),
-        }
-        for key in list(audio.tags.keys()):
-            if key.lower() in mp4_albumartist_aliases:
-                del audio.tags[key]
-    if genre:
-        audio.tags["\xa9gen"] = [genre]
-    if mood:
-        audio.tags["----:com.apple.iTunes:MOOD"] = [MP4FreeForm(mood.encode("utf-8"))]
-    if year:
-        audio.tags["\xa9day"] = [str(year)]
-    if compilation is not None:
-        audio.tags["cpil"] = bool(compilation)
-    if clear_album_mbid:
-        mp4_mbid_keys = {
-            "----:com.apple.iTunes:MusicBrainz Album Id".lower(),
-            "----:com.apple.iTunes:musicbrainz_albumid".lower(),
-            "----:com.apple.iTunes:MUSICBRAINZ_ALBUMID".lower(),
-            "----:com.apple.iTunes:MusicBrainz Album Artist Id".lower(),
-            "----:com.apple.iTunes:musicbrainz_albumartistid".lower(),
-            "----:com.apple.iTunes:MUSICBRAINZ_ALBUMARTISTID".lower(),
-        }
-        for key in list(audio.tags.keys()):
-            if key.lower() in mp4_mbid_keys:
-                del audio.tags[key]
-    if clear_artist_mbid:
-        mp4_artist_mbid_keys = {
-            "----:com.apple.iTunes:MusicBrainz Artist Id".lower(),
-            "----:com.apple.iTunes:musicbrainz_artistid".lower(),
-            "----:com.apple.iTunes:MUSICBRAINZ_ARTISTID".lower(),
-            "----:com.apple.iTunes:MusicBrainz Album Artist Id".lower(),
-            "----:com.apple.iTunes:musicbrainz_albumartistid".lower(),
-            "----:com.apple.iTunes:MUSICBRAINZ_ALBUMARTISTID".lower(),
-        }
-        for key in list(audio.tags.keys()):
-            if key.lower() in mp4_artist_mbid_keys:
-                del audio.tags[key]
-    audio.save()
-else:
-    if audio.tags is None:
-        audio.add_tags()
-    if title:
-        audio["title"] = [title]
-    if artist or artists_list:
-        display_artist = artist or "; ".join(artists_list)
-        for key in list(audio.keys()):
-            if key.strip().lower() in ("artist_credit", "artist_sort"):
-                del audio[key]
-        audio["artist"] = [display_artist]
-        audio["artists"] = artists_list if artists_list else [display_artist]
-        audio["artistsort"] = [artists_list[0] if artists_list else display_artist]
-    if bpm:
-        audio["bpm"] = [str(bpm)]
-    if album:
-        audio["album"] = [album]
-    if album_artist:
-        for key in list(audio.keys()):
-            if key.strip().lower() in (
+    ext = path.lower().rsplit(".", 1)[-1] if "." in path else ""
+    title = data.get("title")
+    artist = data.get("artist")
+    bpm = data.get("bpm")
+    album = data.get("album")
+    album_artist = data.get("albumArtist")
+    artists_list = [str(a).strip() for a in (data.get("artistsList") or []) if str(a).strip()]
+    album_artists_list = [str(a).strip() for a in (data.get("albumArtistsList") or []) if str(a).strip()]
+    composer = data.get("composer")
+    genre = data.get("genre")
+    mood = data.get("mood")
+    year = data.get("year")
+    compilation = data.get("compilation")
+    mb_track_id = data.get("musicbrainzTrackId")
+    mb_album_id = data.get("musicbrainzAlbumId")
+    mb_artist_id = [str(a).strip() for a in (data.get("musicbrainzArtistId") or []) if str(a).strip()]
+    mb_album_artist_id = [str(a).strip() for a in (data.get("musicbrainzAlbumArtistId") or []) if str(a).strip()]
+    mb_rg_id = data.get("musicbrainzReleaseGroupId")
+    exact_restore = bool(data.get("exactRestore"))
+    clear_album_mbid = bool(data.get("clearAlbumMbid"))
+    clear_artist_mbid = bool(data.get("clearArtistMbid"))
+    replace_aliases = {str(a).strip().lower() for a in (data.get("replaceAliases") or []) if str(a).strip()}
+
+    if exact_restore:
+        if ext == "mp3":
+            if audio.tags is None:
+                audio.add_tags()
+            audio.tags.delall("TIT2")
+            if title:
+                audio.tags.add(TIT2(encoding=3, text=title))
+
+            audio.tags.delall("TPE1")
+            audio.tags.delall("TSOP")
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = (getattr(frame, "desc", "") or key[5:]).strip().lower()
+                    if desc in ("artists", "artist_credit"):
+                        del audio.tags[key]
+            if artist or artists_list:
+                display_artist = artist or "; ".join(artists_list)
+                audio.tags.add(TPE1(encoding=3, text=display_artist))
+                audio.tags.add(TSOP(encoding=3, text=artists_list[0] if artists_list else display_artist))
+            if artists_list:
+                audio.tags.add(TXXX(encoding=3, desc="ARTISTS", text=artists_list))
+
+            audio.tags.delall("TALB")
+            if album:
+                audio.tags.add(TALB(encoding=3, text=album))
+
+            audio.tags.delall("TPE2")
+            audio.tags.delall("TSO2")
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = (getattr(frame, "desc", "") or key[5:]).strip().lower()
+                    if desc in ("albumartists", "album artist", "album_artist", "album_artists", "albumartist_credit"):
+                        del audio.tags[key]
+            if album_artist:
+                audio.tags.add(TPE2(encoding=3, text=album_artist))
+                audio.tags.add(TSO2(encoding=3, text=album_artist))
+            if album_artists_list:
+                audio.tags.add(TXXX(encoding=3, desc="ALBUMARTISTS", text=album_artists_list))
+
+            audio.tags.delall("TCOM")
+            if composer:
+                audio.tags.add(TCOM(encoding=3, text=composer))
+
+            audio.tags.delall("TCON")
+            if genre:
+                audio.tags.add(TCON(encoding=3, text=genre))
+
+            audio.tags.delall("TMOO")
+            if mood:
+                audio.tags.add(TMOO(encoding=3, text=mood))
+
+            audio.tags.delall("TBPM")
+            if bpm is not None:
+                audio.tags.add(TBPM(encoding=3, text=str(bpm)))
+
+            audio.tags.delall("TDRC")
+            audio.tags.delall("TYER")
+            if year is not None:
+                audio.tags.add(TDRC(encoding=3, text=str(year)))
+
+            audio.tags.delall("TCMP")
+            if compilation is not None:
+                audio.tags.add(TCMP(encoding=3, text="1" if compilation else "0"))
+
+            mb_txxx_descs = {
+                "musicbrainz track id", "musicbrainz_trackid",
+                "musicbrainz release track id", "musicbrainz_releasetrackid",
+                "musicbrainz album id", "musicbrainz_albumid",
+                "musicbrainz artist id", "musicbrainz_artistid",
+                "musicbrainz album artist id", "musicbrainz_albumartistid",
+                "musicbrainz release group id", "musicbrainz_releasegroupid",
+            }
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = (getattr(frame, "desc", "") or key[5:]).strip().lower()
+                    if desc in mb_txxx_descs:
+                        del audio.tags[key]
+            if mb_track_id:
+                audio.tags.add(TXXX(encoding=3, desc="MusicBrainz Track Id", text=mb_track_id))
+            if mb_album_id:
+                audio.tags.add(TXXX(encoding=3, desc="MusicBrainz Album Id", text=mb_album_id))
+            if mb_artist_id:
+                audio.tags.add(TXXX(encoding=3, desc="MusicBrainz Artist Id", text=mb_artist_id))
+            if mb_album_artist_id:
+                audio.tags.add(TXXX(encoding=3, desc="MusicBrainz Album Artist Id", text=mb_album_artist_id))
+            if mb_rg_id:
+                audio.tags.add(TXXX(encoding=3, desc="MusicBrainz Release Group Id", text=mb_rg_id))
+            audio.save()
+        elif ext in ("m4a", "mp4", "aac"):
+            if audio.tags is None:
+                audio.add_tags()
+            def mp4_del_ci(*names):
+                targets = {n.lower() for n in names}
+                for k in list(audio.tags.keys()):
+                    if k.lower() in targets:
+                        del audio.tags[k]
+
+            if title:
+                audio.tags["\xa9nam"] = [title]
+            else:
+                audio.tags.pop("\xa9nam", None)
+
+            audio.tags.pop("\xa9ART", None)
+            audio.tags.pop("soar", None)
+            mp4_del_ci("----:com.apple.iTunes:ARTISTS", "----:com.apple.iTunes:ARTIST_CREDIT")
+            if artist or artists_list:
+                display_artist = artist or "; ".join(artists_list)
+                audio.tags["\xa9ART"] = [display_artist]
+                audio.tags["soar"] = [artists_list[0] if artists_list else display_artist]
+            if artists_list:
+                audio.tags["----:com.apple.iTunes:ARTISTS"] = [
+                    MP4FreeForm(a.encode("utf-8")) for a in artists_list
+                ]
+
+            if album:
+                audio.tags["\xa9alb"] = [album]
+            else:
+                audio.tags.pop("\xa9alb", None)
+
+            audio.tags.pop("aART", None)
+            audio.tags.pop("soaa", None)
+            mp4_del_ci(
+                "----:com.apple.iTunes:ALBUMARTISTS",
+                "----:com.apple.iTunes:ALBUM ARTIST",
+                "----:com.apple.iTunes:ALBUM_ARTIST",
+                "----:com.apple.iTunes:ALBUM_ARTISTS",
+                "----:com.apple.iTunes:ALBUMARTIST_CREDIT",
+            )
+            if album_artist:
+                audio.tags["aART"] = [album_artist]
+                audio.tags["soaa"] = [album_artist]
+            if album_artists_list:
+                audio.tags["----:com.apple.iTunes:ALBUMARTISTS"] = [
+                    MP4FreeForm(a.encode("utf-8")) for a in album_artists_list
+                ]
+
+            if composer:
+                audio.tags["\xa9wrt"] = [composer]
+            else:
+                audio.tags.pop("\xa9wrt", None)
+
+            if genre:
+                audio.tags["\xa9gen"] = [genre]
+            else:
+                audio.tags.pop("\xa9gen", None)
+
+            mp4_del_ci("----:com.apple.iTunes:MOOD")
+            if mood:
+                audio.tags["----:com.apple.iTunes:MOOD"] = [MP4FreeForm(mood.encode("utf-8"))]
+
+            if bpm is not None:
+                audio.tags["tmpo"] = [int(bpm)]
+            else:
+                audio.tags.pop("tmpo", None)
+
+            if year is not None:
+                audio.tags["\xa9day"] = [str(year)]
+            else:
+                audio.tags.pop("\xa9day", None)
+
+            if compilation is not None:
+                audio.tags["cpil"] = bool(compilation)
+            else:
+                audio.tags.pop("cpil", None)
+
+            mp4_del_ci(
+                "----:com.apple.iTunes:MusicBrainz Track Id",
+                "----:com.apple.iTunes:musicbrainz_trackid",
+                "----:com.apple.iTunes:MusicBrainz Release Track Id",
+                "----:com.apple.iTunes:musicbrainz_releasetrackid",
+                "----:com.apple.iTunes:MusicBrainz Album Id",
+                "----:com.apple.iTunes:musicbrainz_albumid",
+                "----:com.apple.iTunes:MusicBrainz Artist Id",
+                "----:com.apple.iTunes:musicbrainz_artistid",
+                "----:com.apple.iTunes:MusicBrainz Album Artist Id",
+                "----:com.apple.iTunes:musicbrainz_albumartistid",
+                "----:com.apple.iTunes:MusicBrainz Release Group Id",
+                "----:com.apple.iTunes:musicbrainz_releasegroupid",
+            )
+            if mb_track_id:
+                audio.tags["----:com.apple.iTunes:MusicBrainz Track Id"] = [MP4FreeForm(mb_track_id.encode("utf-8"))]
+            if mb_album_id:
+                audio.tags["----:com.apple.iTunes:MusicBrainz Album Id"] = [MP4FreeForm(mb_album_id.encode("utf-8"))]
+            if mb_artist_id:
+                audio.tags["----:com.apple.iTunes:MusicBrainz Artist Id"] = [MP4FreeForm(a.encode("utf-8")) for a in mb_artist_id]
+            if mb_album_artist_id:
+                audio.tags["----:com.apple.iTunes:MusicBrainz Album Artist Id"] = [MP4FreeForm(a.encode("utf-8")) for a in mb_album_artist_id]
+            if mb_rg_id:
+                audio.tags["----:com.apple.iTunes:MusicBrainz Release Group Id"] = [MP4FreeForm(mb_rg_id.encode("utf-8"))]
+            audio.save()
+        else:
+            if audio.tags is None:
+                audio.add_tags()
+            def vorbis_del(*names):
+                targets = {n.lower() for n in names}
+                for k in list(audio.keys()):
+                    if k.strip().lower() in targets:
+                        del audio[k]
+
+            vorbis_del("title")
+            if title:
+                audio["title"] = [title]
+
+            vorbis_del("artist", "artists", "artistsort", "artist_credit", "artist_sort")
+            if artist or artists_list:
+                display_artist = artist or "; ".join(artists_list)
+                audio["artist"] = [display_artist]
+                audio["artistsort"] = [artists_list[0] if artists_list else display_artist]
+            if artists_list:
+                audio["artists"] = artists_list
+
+            vorbis_del("album")
+            if album:
+                audio["album"] = [album]
+
+            vorbis_del(
+                "albumartist",
+                "albumartists",
+                "albumartistsort",
                 "album artist",
                 "album_artist",
                 "album_artists",
                 "albumartist_credit",
                 "album_artist_sort",
-            ):
-                del audio[key]
-        audio["albumartist"] = [album_artist]
-        audio["albumartists"] = [album_artist]
-        audio["albumartistsort"] = [album_artist]
-    if genre:
-        audio["genre"] = [genre]
-    if mood:
-        audio["mood"] = [mood]
-    if year:
-        audio["date"] = [str(year)]
-    if compilation is not None:
-        audio["compilation"] = ["1" if compilation else "0"]
-    if clear_album_mbid:
-        for key in list(audio.keys()):
-            if key.strip().lower() in (
+            )
+            if album_artist:
+                audio["albumartist"] = [album_artist]
+                audio["albumartistsort"] = [album_artist]
+            if album_artists_list:
+                audio["albumartists"] = album_artists_list
+
+            vorbis_del("composer")
+            if composer:
+                audio["composer"] = [composer]
+
+            vorbis_del("genre")
+            if genre:
+                audio["genre"] = [genre]
+
+            vorbis_del("mood")
+            if mood:
+                audio["mood"] = [mood]
+
+            vorbis_del("bpm")
+            if bpm is not None:
+                audio["bpm"] = [str(bpm)]
+
+            vorbis_del("date", "year")
+            if year is not None:
+                audio["date"] = [str(year)]
+
+            vorbis_del("compilation")
+            if compilation is not None:
+                audio["compilation"] = ["1" if compilation else "0"]
+
+            vorbis_del(
+                "musicbrainz_trackid",
+                "musicbrainz track id",
+                "musicbrainz_releasetrackid",
+                "musicbrainz release track id",
                 "musicbrainz_albumid",
                 "musicbrainz album id",
-                "musicbrainz_albumartistid",
-                "musicbrainz album artist id",
-            ):
-                del audio[key]
-    if clear_artist_mbid:
-        for key in list(audio.keys()):
-            if key.strip().lower() in (
                 "musicbrainz_artistid",
                 "musicbrainz artist id",
                 "musicbrainz_albumartistid",
                 "musicbrainz album artist id",
-            ):
-                del audio[key]
-    audio.save()
+                "musicbrainz_releasegroupid",
+                "musicbrainz release group id",
+            )
+            if mb_track_id:
+                audio["musicbrainz_trackid"] = [mb_track_id]
+            if mb_album_id:
+                audio["musicbrainz_albumid"] = [mb_album_id]
+            if mb_artist_id:
+                audio["musicbrainz_artistid"] = mb_artist_id
+            if mb_album_artist_id:
+                audio["musicbrainz_albumartistid"] = mb_album_artist_id
+            if mb_rg_id:
+                audio["musicbrainz_releasegroupid"] = [mb_rg_id]
+            audio.save()
 
-try:
-    os.utime(path, None)
-except OSError:
-    pass
-try:
-    parent_dir = os.path.dirname(path)
+        bump_mtime(path)
+        return os.path.dirname(path)
+
+    if ext == "mp3":
+        if audio.tags is None:
+            audio.add_tags()
+        if title:
+            audio.tags.delall("TIT2")
+            audio.tags.add(TIT2(encoding=3, text=title))
+        if artist or artists_list:
+            display_artist = artist or "; ".join(artists_list)
+            audio.tags.delall("TPE1")
+            audio.tags.add(TPE1(encoding=3, text=display_artist))
+            audio.tags.delall("TSOP")
+            audio.tags.add(TSOP(encoding=3, text=artists_list[0] if artists_list else display_artist))
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = getattr(frame, "desc", "") or key[5:]
+                    if desc.strip().lower() in ("artists", "artist_credit"):
+                        del audio.tags[key]
+            if artists_list:
+                audio.tags.add(TXXX(encoding=3, desc="ARTISTS", text=artists_list))
+            if replace_aliases and artist:
+                tcom = audio.tags.get("TCOM")
+                if tcom and any(str(v).strip().lower() in replace_aliases for v in getattr(tcom, "text", [])):
+                    audio.tags.delall("TCOM")
+                    audio.tags.add(TCOM(encoding=3, text=artist))
+        if bpm:
+            audio.tags.delall("TBPM")
+            audio.tags.add(TBPM(encoding=3, text=str(bpm)))
+        if album:
+            audio.tags.delall("TALB")
+            audio.tags.add(TALB(encoding=3, text=album))
+        if album_artist:
+            audio.tags.delall("TPE2")
+            audio.tags.add(TPE2(encoding=3, text=album_artist))
+            audio.tags.delall("TSO2")
+            audio.tags.add(TSO2(encoding=3, text=album_artist))
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = getattr(frame, "desc", "") or key[5:]
+                    if desc.strip().lower() in (
+                        "albumartists",
+                        "album artist",
+                        "album_artist",
+                        "album_artists",
+                        "albumartist_credit",
+                    ):
+                        del audio.tags[key]
+        if genre:
+            audio.tags.delall("TCON")
+            audio.tags.add(TCON(encoding=3, text=genre))
+        if mood:
+            audio.tags.delall("TMOO")
+            audio.tags.add(TMOO(encoding=3, text=mood))
+        if year:
+            audio.tags.delall("TDRC")
+            audio.tags.add(TDRC(encoding=3, text=str(year)))
+        if compilation is not None:
+            audio.tags.delall("TCMP")
+            audio.tags.add(TCMP(encoding=3, text="1" if compilation else "0"))
+        if clear_album_mbid:
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = getattr(frame, "desc", "") or key[5:]
+                    if desc.strip().lower() in (
+                        "musicbrainz album id",
+                        "musicbrainz_albumid",
+                        "musicbrainz album artist id",
+                        "musicbrainz_albumartistid",
+                        "musicbrainz release group id",
+                        "musicbrainz_releasegroupid",
+                    ):
+                        del audio.tags[key]
+        if clear_artist_mbid:
+            for key in list(audio.tags.keys()):
+                if key.startswith("TXXX:"):
+                    frame = audio.tags.get(key)
+                    desc = getattr(frame, "desc", "") or key[5:]
+                    if desc.strip().lower() in (
+                        "musicbrainz artist id",
+                        "musicbrainz_artistid",
+                        "musicbrainz album artist id",
+                        "musicbrainz_albumartistid",
+                    ):
+                        del audio.tags[key]
+        audio.save()
+    elif ext in ("m4a", "mp4", "aac"):
+        if audio.tags is None:
+            audio.add_tags()
+        if title:
+            audio.tags["\xa9nam"] = [title]
+        if artist or artists_list:
+            display_artist = artist or "; ".join(artists_list)
+            audio.tags["\xa9ART"] = [display_artist]
+            audio.tags["soar"] = [artists_list[0] if artists_list else display_artist]
+            for key in list(audio.tags.keys()):
+                if key.lower() in (
+                    "----:com.apple.itunes:artists",
+                    "----:com.apple.itunes:artist_credit",
+                ):
+                    del audio.tags[key]
+            if artists_list:
+                audio.tags["----:com.apple.iTunes:ARTISTS"] = [
+                    MP4FreeForm(a.encode("utf-8")) for a in artists_list
+                ]
+            if replace_aliases and artist:
+                wrt = audio.tags.get("\xa9wrt")
+                if wrt and any(str(v).strip().lower() in replace_aliases for v in wrt):
+                    audio.tags["\xa9wrt"] = [artist]
+        if bpm:
+            audio.tags["tmpo"] = [int(bpm)]
+        if album:
+            audio.tags["\xa9alb"] = [album]
+        if album_artist:
+            audio.tags["aART"] = [album_artist]
+            audio.tags["soaa"] = [album_artist]
+            mp4_albumartist_aliases = {
+                "----:com.apple.iTunes:ALBUMARTISTS".lower(),
+                "----:com.apple.iTunes:ALBUM ARTIST".lower(),
+                "----:com.apple.iTunes:ALBUM_ARTIST".lower(),
+                "----:com.apple.iTunes:ALBUM_ARTISTS".lower(),
+                "----:com.apple.iTunes:ALBUMARTIST_CREDIT".lower(),
+            }
+            for key in list(audio.tags.keys()):
+                if key.lower() in mp4_albumartist_aliases:
+                    del audio.tags[key]
+        if genre:
+            audio.tags["\xa9gen"] = [genre]
+        if mood:
+            audio.tags["----:com.apple.iTunes:MOOD"] = [MP4FreeForm(mood.encode("utf-8"))]
+        if year:
+            audio.tags["\xa9day"] = [str(year)]
+        if compilation is not None:
+            audio.tags["cpil"] = bool(compilation)
+        if clear_album_mbid:
+            mp4_mbid_keys = {
+                "----:com.apple.iTunes:MusicBrainz Album Id".lower(),
+                "----:com.apple.iTunes:musicbrainz_albumid".lower(),
+                "----:com.apple.iTunes:MUSICBRAINZ_ALBUMID".lower(),
+                "----:com.apple.iTunes:MusicBrainz Album Artist Id".lower(),
+                "----:com.apple.iTunes:musicbrainz_albumartistid".lower(),
+                "----:com.apple.iTunes:MUSICBRAINZ_ALBUMARTISTID".lower(),
+                "----:com.apple.iTunes:MusicBrainz Release Group Id".lower(),
+                "----:com.apple.iTunes:musicbrainz_releasegroupid".lower(),
+                "----:com.apple.iTunes:MUSICBRAINZ_RELEASEGROUPID".lower(),
+            }
+            for key in list(audio.tags.keys()):
+                if key.lower() in mp4_mbid_keys:
+                    del audio.tags[key]
+        if clear_artist_mbid:
+            mp4_artist_mbid_keys = {
+                "----:com.apple.iTunes:MusicBrainz Artist Id".lower(),
+                "----:com.apple.iTunes:musicbrainz_artistid".lower(),
+                "----:com.apple.iTunes:MUSICBRAINZ_ARTISTID".lower(),
+                "----:com.apple.iTunes:MusicBrainz Album Artist Id".lower(),
+                "----:com.apple.iTunes:musicbrainz_albumartistid".lower(),
+                "----:com.apple.iTunes:MUSICBRAINZ_ALBUMARTISTID".lower(),
+            }
+            for key in list(audio.tags.keys()):
+                if key.lower() in mp4_artist_mbid_keys:
+                    del audio.tags[key]
+        audio.save()
+    else:
+        if audio.tags is None:
+            audio.add_tags()
+        if title:
+            audio["title"] = [title]
+        if artist or artists_list:
+            display_artist = artist or "; ".join(artists_list)
+            for key in list(audio.keys()):
+                if key.strip().lower() in ("artist_credit", "artist_sort"):
+                    del audio[key]
+            audio["artist"] = [display_artist]
+            audio["artists"] = artists_list if artists_list else [display_artist]
+            audio["artistsort"] = [artists_list[0] if artists_list else display_artist]
+            if replace_aliases and artist:
+                comp_vals = audio.get("composer")
+                if comp_vals and any(str(v).strip().lower() in replace_aliases for v in comp_vals):
+                    audio["composer"] = [artist]
+            # If album_artist was not passed explicitly, clean diverging legacy albumartist vs albumartists
+            if not album_artist and "albumartists" in audio and len(audio["albumartists"]) == 1:
+                clean_aa = str(audio["albumartists"][0]).strip()
+                cur_aa = str((audio.get("albumartist") or [""])[0]).strip()
+                if clean_aa and cur_aa and cur_aa != clean_aa:
+                    for key in list(audio.keys()):
+                        if key.strip().lower() in ("album artist", "album_artist", "album_artists", "albumartist_credit", "album_artist_sort"):
+                            del audio[key]
+                    audio["albumartist"] = [clean_aa]
+        if bpm:
+            audio["bpm"] = [str(bpm)]
+        if album:
+            audio["album"] = [album]
+        if album_artist:
+            for key in list(audio.keys()):
+                if key.strip().lower() in (
+                    "album artist",
+                    "album_artist",
+                    "album_artists",
+                    "albumartist_credit",
+                    "album_artist_sort",
+                ):
+                    del audio[key]
+            audio["albumartist"] = [album_artist]
+            audio["albumartists"] = [album_artist]
+            audio["albumartistsort"] = [album_artist]
+        if genre:
+            audio["genre"] = [genre]
+        if mood:
+            audio["mood"] = [mood]
+        if year:
+            audio["date"] = [str(year)]
+        if compilation is not None:
+            audio["compilation"] = ["1" if compilation else "0"]
+        if clear_album_mbid:
+            for key in list(audio.keys()):
+                if key.strip().lower() in (
+                    "musicbrainz_albumid",
+                    "musicbrainz album id",
+                    "musicbrainz_albumartistid",
+                    "musicbrainz album artist id",
+                    "musicbrainz_releasegroupid",
+                    "musicbrainz release group id",
+                ):
+                    del audio[key]
+        if clear_artist_mbid:
+            for key in list(audio.keys()):
+                if key.strip().lower() in (
+                    "musicbrainz_artistid",
+                    "musicbrainz artist id",
+                    "musicbrainz_albumartistid",
+                    "musicbrainz album artist id",
+                ):
+                    del audio[key]
+        audio.save()
+
+    bump_mtime(path)
+    return os.path.dirname(path)
+
+payload = json.loads(sys.stdin.read())
+if isinstance(payload, dict) and "items" in payload and isinstance(payload["items"], list):
+    updated = 0
+    errors = []
+    touched_dirs = set()
+    for entry in payload["items"]:
+        label = entry.get("rawPath") or entry.get("path") or "<unknown>"
+        try:
+            parent_dir = apply_item(entry)
+            updated += 1
+            if parent_dir:
+                touched_dirs.add(parent_dir)
+                gp = os.path.dirname(parent_dir)
+                if gp and gp != parent_dir:
+                    touched_dirs.add(gp)
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+    for d in touched_dirs:
+        bump_mtime(d)
+    sys.stdout.write(json.dumps({"updated": updated, "errors": errors}))
+else:
+    try:
+        parent_dir = apply_item(payload)
+    except RuntimeError:
+        sys.exit(2)
     if parent_dir:
-        os.utime(parent_dir, None)
-except OSError:
-    pass
+        bump_mtime(parent_dir)
+        grandparent_dir = os.path.dirname(parent_dir)
+        if grandparent_dir and grandparent_dir != parent_dir:
+            bump_mtime(grandparent_dir)
 "#;
 
 #[derive(Debug, Default, Clone)]
@@ -1285,6 +1764,7 @@ pub struct CustomTagPatch<'a> {
     pub compilation: Option<bool>,
     pub clear_album_mbid: bool,
     pub clear_artist_mbid: bool,
+    pub replace_aliases: Option<&'a [String]>,
 }
 
 pub fn split_multi_artists(raw: &str) -> Vec<String> {
@@ -1368,7 +1848,68 @@ pub fn build_custom_tag_payload(path_str: &str, patch: &CustomTagPatch<'_>) -> s
         "compilation": patch.compilation,
         "clearAlbumMbid": patch.clear_album_mbid,
         "clearArtistMbid": patch.clear_artist_mbid,
+        "replaceAliases": patch.replace_aliases,
     })
+}
+
+/// Write a batch of custom tag patches in a single Python/Mutagen invocation (20-30x faster than spawning per track).
+pub async fn write_custom_tag_patches_batch(
+    items: &[(PathBuf, String, CustomTagPatch<'_>)],
+) -> Result<(usize, Vec<String>), String> {
+    if items.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut payload_items = Vec::with_capacity(items.len());
+    let mut pre_errors = Vec::new();
+    for (canon, raw_label, patch) in items {
+        let Some(path_str) = canon.to_str() else {
+            pre_errors.push(format!("{raw_label}: Non-UTF8 audio path"));
+            continue;
+        };
+        let mut obj = build_custom_tag_payload(path_str, patch);
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("rawPath".to_string(), serde_json::Value::String(raw_label.clone()));
+        }
+        payload_items.push(obj);
+    }
+    if payload_items.is_empty() {
+        return Ok((0, pre_errors));
+    }
+
+    let batch_payload = serde_json::json!({ "items": payload_items });
+    let mut cmd = Command::new("python3");
+    cmd.kill_on_drop(true)
+        .args(["-c", MUTAGEN_CUSTOM_TAG_SCRIPT])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn python3 mutagen batch tagger: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(batch_payload.to_string().as_bytes()).await;
+    }
+    let timeout_secs = (15u64).max((payload_items.len() as u64) * 2);
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| "Mutagen batch tagger timed out".to_string())?
+        .map_err(|e| format!("Mutagen batch tagger wait failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Mutagen batch tagger failed: {}", err.trim()));
+    }
+    #[derive(Deserialize)]
+    struct BatchResult {
+        #[serde(default)]
+        updated: usize,
+        #[serde(default)]
+        errors: Vec<String>,
+    }
+    let parsed: BatchResult = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid mutagen batch JSON output: {e}"))?;
+    pre_errors.extend(parsed.errors);
+    Ok((parsed.updated, pre_errors))
 }
 
 /// Write a full patch of custom tags into an audio file via mutagen.
@@ -1425,6 +1966,443 @@ pub async fn write_custom_tags(
         },
     )
     .await
+}
+
+/// Snapshot of editable audio tags captured before/after a Tag Studio mutation
+/// for dry-run diff previews and SQLite rollback journals.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artists_list: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artists_list: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mood: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compilation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_album_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_artist_id: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_album_artist_id: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_release_group_id: Option<String>,
+}
+
+/// Computes the deterministic post-patch `TagSnapshot` from a pre-patch snapshot.
+pub fn apply_patch_to_snapshot(before: &TagSnapshot, patch: &CustomTagPatch<'_>) -> TagSnapshot {
+    let mut after = before.clone();
+    if let Some(v) = patch.title {
+        after.title = Some(v.to_string());
+    }
+    if let Some(list) = patch.artists_list {
+        let cleaned: Vec<String> = list
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            after.artists_list = Some(cleaned.clone());
+            after.artist = Some(
+                patch
+                    .artist
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| cleaned.join("; ")),
+            );
+        }
+    } else if let Some(v) = patch.artist {
+        after.artist = Some(v.to_string());
+    }
+    if let (Some(aliases), Some(new_artist)) = (patch.replace_aliases, patch.artist) {
+        if let Some(existing_comp) = after.composer.as_deref() {
+            if aliases
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(existing_comp.trim()))
+            {
+                after.composer = Some(new_artist.to_string());
+            }
+        }
+    }
+    if let Some(v) = patch.album {
+        after.album = Some(v.to_string());
+    }
+    if let Some(v) = patch.album_artist {
+        after.album_artist = Some(v.to_string());
+        after.album_artists_list = Some(vec![v.to_string()]);
+    }
+    if let Some(v) = patch.genre {
+        after.genre = Some(v.to_string());
+    }
+    if let Some(v) = patch.mood {
+        after.mood = Some(v.to_string());
+    }
+    if let Some(v) = patch.bpm {
+        after.bpm = Some(v);
+    }
+    if let Some(v) = patch.year {
+        after.year = Some(v);
+    }
+    if let Some(v) = patch.compilation {
+        after.compilation = Some(v);
+    }
+    if patch.clear_album_mbid {
+        after.musicbrainz_album_id = None;
+        after.musicbrainz_album_artist_id = None;
+        after.musicbrainz_release_group_id = None;
+    }
+    if patch.clear_artist_mbid {
+        after.musicbrainz_artist_id = None;
+        after.musicbrainz_album_artist_id = None;
+    }
+    after
+}
+
+/// Restores a batch of exact pre-write `TagSnapshot` states on disk in a single Python/Mutagen
+/// invocation, explicitly deleting any tag frame/atom/Vorbis field that was absent (`None`)
+/// before the original write.
+pub async fn restore_tag_snapshots_batch(
+    items: &[(PathBuf, String, TagSnapshot)],
+) -> Result<(usize, Vec<String>), String> {
+    if items.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut payload_items = Vec::with_capacity(items.len());
+    let mut pre_errors = Vec::new();
+    for (canon, raw_label, snap) in items {
+        let Some(path_str) = canon.to_str() else {
+            pre_errors.push(format!("{raw_label}: Non-UTF8 audio path"));
+            continue;
+        };
+        payload_items.push(serde_json::json!({
+            "path": path_str,
+            "rawPath": raw_label,
+            "exactRestore": true,
+            "title": snap.title,
+            "artist": snap.artist,
+            "artistsList": snap.artists_list,
+            "album": snap.album,
+            "albumArtist": snap.album_artist,
+            "albumArtistsList": snap.album_artists_list,
+            "composer": snap.composer,
+            "genre": snap.genre,
+            "mood": snap.mood,
+            "bpm": snap.bpm,
+            "year": snap.year,
+            "compilation": snap.compilation,
+            "musicbrainzTrackId": snap.musicbrainz_track_id,
+            "musicbrainzAlbumId": snap.musicbrainz_album_id,
+            "musicbrainzArtistId": snap.musicbrainz_artist_id,
+            "musicbrainzAlbumArtistId": snap.musicbrainz_album_artist_id,
+            "musicbrainzReleaseGroupId": snap.musicbrainz_release_group_id,
+        }));
+    }
+    if payload_items.is_empty() {
+        return Ok((0, pre_errors));
+    }
+
+    let batch_payload = serde_json::json!({ "items": payload_items });
+    let mut cmd = Command::new("python3");
+    cmd.kill_on_drop(true)
+        .args(["-c", MUTAGEN_CUSTOM_TAG_SCRIPT])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn python3 mutagen rollback tagger: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(batch_payload.to_string().as_bytes()).await;
+    }
+    let timeout_secs = (15u64).max((payload_items.len() as u64) * 2);
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| "Mutagen rollback tagger timed out".to_string())?
+        .map_err(|e| format!("Mutagen rollback tagger wait failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Mutagen rollback tagger failed: {}", err.trim()));
+    }
+    #[derive(Deserialize)]
+    struct BatchResult {
+        #[serde(default)]
+        updated: usize,
+        #[serde(default)]
+        errors: Vec<String>,
+    }
+    let parsed: BatchResult = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid mutagen rollback JSON output: {e}"))?;
+    pre_errors.extend(parsed.errors);
+    Ok((parsed.updated, pre_errors))
+}
+
+const MUTAGEN_READ_TAGS_SCRIPT: &str = r#"
+import json, os, sys
+from mutagen import File
+
+def decode_val(v):
+    if isinstance(v, (bytes, bytearray)):
+        try:
+            v = v.decode("utf-8", errors="replace")
+        except Exception:
+            v = str(v)
+    s = str(v).strip()
+    return s if s else None
+
+def first_str(vals):
+    if not vals:
+        return None
+    for v in vals:
+        s = decode_val(v)
+        if s:
+            return s
+    return None
+
+def list_strs(vals):
+    if not vals:
+        return None
+    out = []
+    for v in vals:
+        s = decode_val(v)
+        if s:
+            out.append(s)
+    return out if out else None
+
+def parse_int(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if len(s) >= 4 and s[:4].isdigit():
+        try:
+            return int(s[:4])
+        except Exception:
+            pass
+    try:
+        return int(round(float(s)))
+    except Exception:
+        return None
+
+def read_one(path):
+    snap = {}
+    audio = File(path)
+    if audio is None or audio.tags is None:
+        return snap
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    tags = audio.tags
+    if ext == "mp3":
+        def id3_text(frame):
+            f = tags.get(frame)
+            if f and getattr(f, "text", None):
+                return first_str(f.text)
+            return None
+        title = id3_text("TIT2")
+        artist = id3_text("TPE1")
+        album = id3_text("TALB")
+        album_artist = id3_text("TPE2")
+        composer = id3_text("TCOM")
+        genre = id3_text("TCON")
+        mood = id3_text("TMOO")
+        bpm = parse_int(id3_text("TBPM"))
+        year = parse_int(id3_text("TDRC") or id3_text("TYER"))
+        comp_raw = id3_text("TCMP")
+        comp = True if comp_raw == "1" else (False if comp_raw == "0" else None)
+        artists_list = None
+        album_artists_list = None
+        mb_track_id = None
+        mb_album_id = None
+        mb_artist_id = None
+        mb_album_artist_id = None
+        mb_rg_id = None
+        for k in list(tags.keys()):
+            if k.startswith("TXXX:"):
+                f = tags.get(k)
+                if not f or not getattr(f, "text", None):
+                    continue
+                desc = (getattr(f, "desc", "") or k[5:]).strip().lower()
+                vals = list_strs(f.text)
+                if not vals:
+                    continue
+                if desc == "artists":
+                    artists_list = vals
+                elif desc == "albumartists":
+                    album_artists_list = vals
+                elif desc in ("musicbrainz track id", "musicbrainz_trackid", "musicbrainz release track id", "musicbrainz_releasetrackid"):
+                    mb_track_id = vals[0]
+                elif desc in ("musicbrainz album id", "musicbrainz_albumid"):
+                    mb_album_id = vals[0]
+                elif desc in ("musicbrainz artist id", "musicbrainz_artistid"):
+                    mb_artist_id = vals
+                elif desc in ("musicbrainz album artist id", "musicbrainz_albumartistid"):
+                    mb_album_artist_id = vals
+                elif desc in ("musicbrainz release group id", "musicbrainz_releasegroupid"):
+                    mb_rg_id = vals[0]
+    elif ext in ("m4a", "mp4", "aac"):
+        ci_map = {k.lower(): tags.get(k) for k in list(tags.keys())}
+        def mp4_first(*names):
+            for n in names:
+                vals = ci_map.get(n.lower())
+                s = first_str(vals)
+                if s:
+                    return s
+            return None
+        def mp4_list(*names):
+            for n in names:
+                vals = ci_map.get(n.lower())
+                lst = list_strs(vals)
+                if lst:
+                    return lst
+            return None
+        title = first_str(tags.get("\xa9nam"))
+        artist = first_str(tags.get("\xa9ART"))
+        artists_list = mp4_list("----:com.apple.iTunes:ARTISTS")
+        album = first_str(tags.get("\xa9alb"))
+        album_artist = first_str(tags.get("aART"))
+        album_artists_list = mp4_list("----:com.apple.iTunes:ALBUMARTISTS")
+        composer = first_str(tags.get("\xa9wrt"))
+        genre = first_str(tags.get("\xa9gen"))
+        mood = mp4_first("----:com.apple.iTunes:MOOD")
+        bpm_vals = tags.get("tmpo")
+        bpm = parse_int(bpm_vals[0]) if bpm_vals else None
+        year = parse_int(first_str(tags.get("\xa9day")))
+        comp = bool(tags.get("cpil")) if "cpil" in tags else None
+        mb_track_id = mp4_first(
+            "----:com.apple.iTunes:MusicBrainz Track Id",
+            "----:com.apple.iTunes:musicbrainz_trackid",
+            "----:com.apple.iTunes:MusicBrainz Release Track Id",
+            "----:com.apple.iTunes:musicbrainz_releasetrackid",
+        )
+        mb_album_id = mp4_first(
+            "----:com.apple.iTunes:MusicBrainz Album Id",
+            "----:com.apple.iTunes:musicbrainz_albumid",
+        )
+        mb_artist_id = mp4_list(
+            "----:com.apple.iTunes:MusicBrainz Artist Id",
+            "----:com.apple.iTunes:musicbrainz_artistid",
+        )
+        mb_album_artist_id = mp4_list(
+            "----:com.apple.iTunes:MusicBrainz Album Artist Id",
+            "----:com.apple.iTunes:musicbrainz_albumartistid",
+        )
+        mb_rg_id = mp4_first(
+            "----:com.apple.iTunes:MusicBrainz Release Group Id",
+            "----:com.apple.iTunes:musicbrainz_releasegroupid",
+        )
+    else:
+        title = first_str(audio.get("title"))
+        artist = first_str(audio.get("artist"))
+        artists_list = list_strs(audio.get("artists"))
+        album = first_str(audio.get("album"))
+        album_artist = first_str(audio.get("albumartist"))
+        album_artists_list = list_strs(audio.get("albumartists"))
+        composer = first_str(audio.get("composer"))
+        genre = first_str(audio.get("genre"))
+        mood = first_str(audio.get("mood"))
+        bpm = parse_int(first_str(audio.get("bpm")))
+        year = parse_int(first_str(audio.get("date") or audio.get("year")))
+        comp_raw = first_str(audio.get("compilation"))
+        comp = True if comp_raw in ("1", "true", "True") else (False if comp_raw in ("0", "false", "False") else None)
+        mb_track_id = first_str(audio.get("musicbrainz_trackid") or audio.get("musicbrainz_releasetrackid") or audio.get("musicbrainz track id"))
+        mb_album_id = first_str(audio.get("musicbrainz_albumid") or audio.get("musicbrainz album id"))
+        mb_artist_id = list_strs(audio.get("musicbrainz_artistid") or audio.get("musicbrainz artist id"))
+        mb_album_artist_id = list_strs(audio.get("musicbrainz_albumartistid") or audio.get("musicbrainz album artist id"))
+        mb_rg_id = first_str(audio.get("musicbrainz_releasegroupid") or audio.get("musicbrainz release group id"))
+
+    if title: snap["title"] = title
+    if artist: snap["artist"] = artist
+    if artists_list: snap["artistsList"] = artists_list
+    if album: snap["album"] = album
+    if album_artist: snap["albumArtist"] = album_artist
+    if album_artists_list: snap["albumArtistsList"] = album_artists_list
+    if composer: snap["composer"] = composer
+    if genre: snap["genre"] = genre
+    if mood: snap["mood"] = mood
+    if bpm is not None: snap["bpm"] = bpm
+    if year is not None: snap["year"] = year
+    if comp is not None: snap["compilation"] = comp
+    if mb_track_id: snap["musicbrainzTrackId"] = mb_track_id
+    if mb_album_id: snap["musicbrainzAlbumId"] = mb_album_id
+    if mb_artist_id: snap["musicbrainzArtistId"] = mb_artist_id
+    if mb_album_artist_id: snap["musicbrainzAlbumArtistId"] = mb_album_artist_id
+    if mb_rg_id: snap["musicbrainzReleaseGroupId"] = mb_rg_id
+    return snap
+
+payload = json.loads(sys.stdin.read())
+paths = payload.get("paths") or []
+result = {}
+for p in paths:
+    try:
+        result[p] = read_one(p)
+    except Exception:
+        result[p] = {}
+sys.stdout.write(json.dumps({"snapshots": result}))
+"#;
+
+/// Reads existing editable tags from a batch of audio files in a single Python/Mutagen invocation.
+pub async fn read_custom_tags_batch(
+    paths: &[PathBuf],
+) -> Result<HashMap<String, TagSnapshot>, String> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let path_strs: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.to_str().map(ToString::to_string))
+        .collect();
+    if path_strs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let payload = serde_json::json!({ "paths": path_strs });
+    let mut cmd = Command::new("python3");
+    cmd.kill_on_drop(true)
+        .args(["-c", MUTAGEN_READ_TAGS_SCRIPT])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn python3 mutagen reader: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+    }
+    let timeout_secs = (15u64).max((path_strs.len() as u64) * 2);
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| "Mutagen batch reader timed out".to_string())?
+        .map_err(|e| format!("Mutagen batch reader wait failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Mutagen batch reader failed: {}", err.trim()));
+    }
+    #[derive(Deserialize)]
+    struct ReadBatchResult {
+        #[serde(default)]
+        snapshots: HashMap<String, TagSnapshot>,
+    }
+    let parsed: ReadBatchResult = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid mutagen reader JSON output: {e}"))?;
+    Ok(parsed.snapshots)
 }
 
 // ---------------------------------------------------------------------------
@@ -2616,7 +3594,7 @@ mutagen_mod = types.ModuleType("mutagen")
 id3_mod = types.ModuleType("mutagen.id3")
 mp4_mod = types.ModuleType("mutagen.mp4")
 
-for cls_name in ("TBPM", "TALB", "TPE1", "TPE2", "TSO2", "TSOP", "TIT2", "TCON", "TMOO", "TDRC", "TCMP"):
+for cls_name in ("TBPM", "TALB", "TPE1", "TPE2", "TSO2", "TSOP", "TIT2", "TCON", "TMOO", "TDRC", "TCMP", "TXXX", "TCOM"):
     setattr(id3_mod, cls_name, type(cls_name, (DummyFrame,), {}))
 mp4_mod.MP4FreeForm = lambda b: b
 
@@ -2644,6 +3622,7 @@ vorbis["Album_Artist_Sort"] = ["Stale E"]
 vorbis["albumartists"] = ["Stale Multi 1", "Stale Multi 2"]
 vorbis["musicbrainz_albumid"] = ["mb-alb-1"]
 vorbis["musicbrainz_albumartistid"] = ["mb-aa-1"]
+vorbis["musicbrainz_releasegroupid"] = ["mb-rg-1"]
 run_case("track.opus", vorbis, {
     "path": "track.opus",
     "albumArtist": "Unified Artist",
@@ -2652,8 +3631,31 @@ run_case("track.opus", vorbis, {
 assert vorbis["albumartist"] == ["Unified Artist"]
 assert vorbis["albumartists"] == ["Unified Artist"]
 assert vorbis["albumartistsort"] == ["Unified Artist"]
-for stale in ("ALBUM ARTIST", "album_artist", "ALBUM_ARTISTS", "albumartist_credit", "Album_Artist_Sort", "musicbrainz_albumid", "musicbrainz_albumartistid"):
+for stale in ("ALBUM ARTIST", "album_artist", "ALBUM_ARTISTS", "albumartist_credit", "Album_Artist_Sort", "musicbrainz_albumid", "musicbrainz_albumartistid", "musicbrainz_releasegroupid"):
     assert stale not in vorbis, f"stale vorbis key remained: {stale}"
+
+# 1b. Batch mode test
+batch_a = FakeAudio()
+batch_b = FakeAudio()
+mutagen_mod.File = lambda p: batch_a if p == "a.opus" else batch_b
+old_stdin, old_stdout = sys.stdin, sys.stdout
+buf_out = io.StringIO()
+try:
+    sys.stdin = io.StringIO(json.dumps({
+        "items": [
+            {"path": "a.opus", "rawPath": "a.opus", "artist": "Jeff Williams; Casey Lee Williams", "artistsList": ["Jeff Williams", "Casey Lee Williams"]},
+            {"path": "b.opus", "rawPath": "b.opus", "albumArtist": "Masaru Yokoyama", "clearAlbumMbid": True},
+        ]
+    }))
+    sys.stdout = buf_out
+    exec(compile(script, "<MUTAGEN_CUSTOM_TAG_SCRIPT>", "exec"), {})
+finally:
+    sys.stdin, sys.stdout = old_stdin, old_stdout
+batch_res = json.loads(buf_out.getvalue())
+assert batch_res["updated"] == 2
+assert batch_res["errors"] == []
+assert batch_a["artists"] == ["Jeff Williams", "Casey Lee Williams"]
+assert batch_b["albumartist"] == ["Masaru Yokoyama"]
 
 # 2. MP3 / ID3 case
 mp3 = FakeAudio(tags=FakeID3())
@@ -2667,9 +3669,14 @@ mp3.tags["TXXX:MusicBrainz Album Artist Id"] = DummyFrame(desc="MusicBrainz Albu
 mp3.tags["TXXX:KEEP_ME"] = DummyFrame(desc="KEEP_ME", text=["ok"])
 run_case("track.mp3", mp3, {
     "path": "track.mp3",
+    "artist": "Hatsune Miku",
+    "artistsList": ["Hatsune Miku", "DECO*27"],
     "albumArtist": "Unified Artist",
     "clearAlbumMbid": True,
 })
+assert mp3.tags["TPE1"].text == "Hatsune Miku"
+assert mp3.tags["TXXX"].desc == "ARTISTS"
+assert mp3.tags["TXXX"].text == ["Hatsune Miku", "DECO*27"]
 assert mp3.tags["TPE2"].text == "Unified Artist"
 assert mp3.tags["TSO2"].text == "Unified Artist"
 assert "TXXX:KEEP_ME" in mp3.tags
@@ -2882,6 +3889,292 @@ for stale in (
         assert_eq!(
             split_multi_artists("NAOKI; naoki; Arc System Works"),
             vec!["NAOKI", "Arc System Works"]
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_restore_deletes_tags_that_were_absent_before_write() {
+        let probe = std::process::Command::new("python3")
+            .args(["-c", "import mutagen"])
+            .status();
+        let ffmpeg_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !probe.is_ok_and(|s| s.success()) || !ffmpeg_ok {
+            return;
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let flac_path = tmp.path().join("01 - Track.flac");
+        let mp3_path = tmp.path().join("02 - Track.mp3");
+        let untagged_flac = tmp.path().join("03 - Untagged.flac");
+
+        for p in [&flac_path, &mp3_path, &untagged_flac] {
+            let ok = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=mono",
+                    "-t",
+                    "0.15",
+                ])
+                .arg(p)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "ffmpeg failed generating test fixture {}", p.display());
+        }
+
+        // Seed initial state: ONLY title + artist + MusicBrainz Album ID (NO albumArtist, compilation, genre, year, bpm, or artistsList!)
+        let initial_snap = TagSnapshot {
+            title: Some("Original Title".into()),
+            artist: Some("Solo Artist".into()),
+            album: Some("Original Album".into()),
+            musicbrainz_album_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            ..Default::default()
+        };
+        let empty_snap = TagSnapshot::default();
+
+        let (seeded, seed_errs) = restore_tag_snapshots_batch(&[
+            (flac_path.clone(), "01.flac".into(), initial_snap.clone()),
+            (mp3_path.clone(), "02.mp3".into(), initial_snap.clone()),
+            (untagged_flac.clone(), "03.flac".into(), empty_snap.clone()),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(seeded, 3, "seed errors: {seed_errs:?}");
+
+        // Capture pre-write snapshots from disk
+        let before_map = read_custom_tags_batch(&[
+            flac_path.clone(),
+            mp3_path.clone(),
+            untagged_flac.clone(),
+        ])
+        .await
+        .unwrap();
+        let before_flac = before_map
+            .get(&flac_path.to_string_lossy().to_string())
+            .cloned()
+            .unwrap();
+        let before_mp3 = before_map
+            .get(&mp3_path.to_string_lossy().to_string())
+            .cloned()
+            .unwrap();
+        let before_untagged = before_map
+            .get(&untagged_flac.to_string_lossy().to_string())
+            .cloned()
+            .unwrap();
+        assert_eq!(before_flac, initial_snap);
+        assert_eq!(before_mp3, initial_snap);
+        assert_eq!(before_untagged, empty_snap);
+
+        // Apply destructive write: adds Various Artists, compilation=true, genre, year, bpm, multi-artists, AND clears MBID!
+        let artists_vec = vec!["Artist A".to_string(), "Artist B".to_string()];
+        let bad_patch = CustomTagPatch {
+            title: Some("Mutated Title"),
+            artist: Some("Artist A; Artist B"),
+            artists_list: Some(&artists_vec),
+            album: Some("Mutated Compilation"),
+            album_artist: Some("Various Artists"),
+            genre: Some("Synthwave"),
+            mood: Some("Energetic"),
+            bpm: Some(128),
+            year: Some(2025),
+            compilation: Some(true),
+            clear_album_mbid: true,
+            clear_artist_mbid: true,
+            replace_aliases: None,
+        };
+        let (written, write_errs) = write_custom_tag_patches_batch(&[
+            (flac_path.clone(), "01.flac".into(), bad_patch.clone()),
+            (mp3_path.clone(), "02.mp3".into(), bad_patch.clone()),
+            (untagged_flac.clone(), "03.flac".into(), bad_patch),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(written, 3, "write errors: {write_errs:?}");
+
+        let mutated_map = read_custom_tags_batch(&[
+            flac_path.clone(),
+            mp3_path.clone(),
+            untagged_flac.clone(),
+        ])
+        .await
+        .unwrap();
+        for p in [&flac_path, &mp3_path, &untagged_flac] {
+            let m = &mutated_map[&p.to_string_lossy().to_string()];
+            assert_eq!(m.album_artist.as_deref(), Some("Various Artists"));
+            assert_eq!(m.compilation, Some(true));
+            assert_eq!(m.genre.as_deref(), Some("Synthwave"));
+            assert!(m.musicbrainz_album_id.is_none());
+        }
+
+        // Rollback using `restore_tag_snapshots_batch`: MUST explicitly delete all added tags and restore cleared MBID!
+        let (restored, rb_errs) = restore_tag_snapshots_batch(&[
+            (flac_path.clone(), "01.flac".into(), before_flac),
+            (mp3_path.clone(), "02.mp3".into(), before_mp3),
+            (untagged_flac.clone(), "03.flac".into(), before_untagged),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(restored, 3, "rollback errors: {rb_errs:?}");
+
+        let rolled_back_map = read_custom_tags_batch(&[
+            flac_path.clone(),
+            mp3_path.clone(),
+            untagged_flac.clone(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            rolled_back_map[&flac_path.to_string_lossy().to_string()],
+            initial_snap
+        );
+        assert_eq!(
+            rolled_back_map[&mp3_path.to_string_lossy().to_string()],
+            initial_snap
+        );
+        assert_eq!(
+            rolled_back_map[&untagged_flac.to_string_lossy().to_string()],
+            empty_snap
+        );
+    }
+
+    #[tokio::test]
+    async fn mutagen_embed_script_sets_cover_front_type_3_and_writes_folder_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let album_dir = dir.path().join("Artist").join("Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let opus_path = album_dir.join("01 - Track.opus");
+        let flac_path = album_dir.join("02 - Track.flac");
+
+        let mk_opus = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.2",
+                "-c:a", "libopus", opus_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk_opus.status.success(), "ffmpeg opus generation failed");
+
+        let mk_flac = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.2",
+                flac_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk_flac.status.success(), "ffmpeg flac generation failed");
+
+        // Create a valid JPEG (> 1024 bytes) outside album_dir
+        let src_cover = dir.path().join("downloaded.jpg");
+        let mut jpeg_bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        jpeg_bytes.extend(std::iter::repeat_n(0x42u8, 2048));
+        jpeg_bytes.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(&src_cover, &jpeg_bytes).unwrap();
+
+        for audio_path in [&opus_path, &flac_path] {
+            let payload = serde_json::json!({
+                "path": audio_path.to_str().unwrap(),
+                "genres": ["Classical"],
+                "coverPath": src_cover.to_str().unwrap(),
+            });
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", MUTAGEN_EMBED_SCRIPT])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .await
+                .unwrap();
+            let out = child.wait_with_output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "MUTAGEN_EMBED_SCRIPT failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Verify cover.jpg was created in the parent album directory
+        let folder_cover = album_dir.join("cover.jpg");
+        assert!(folder_cover.exists(), "cover.jpg should be created in album folder");
+        assert_eq!(std::fs::read(&folder_cover).unwrap(), jpeg_bytes);
+
+        // Verify pic.type == 3 (COVER_FRONT) on both OggOpus (metadata_block_picture) and FLAC
+        let verify = std::process::Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import base64, sys
+from mutagen.oggopus import OggOpus
+from mutagen.flac import FLAC, Picture
+
+opus = OggOpus(sys.argv[1])
+raw = opus.get("metadata_block_picture")
+assert raw and len(raw) == 1, f"missing metadata_block_picture: {raw}"
+pic = Picture(base64.b64decode(raw[0]))
+assert pic.type == 3, f"expected opus pic.type == 3, got {pic.type}"
+assert pic.mime == "image/jpeg"
+assert len(pic.data) == 2054
+
+flac = FLAC(sys.argv[2])
+assert flac.pictures and len(flac.pictures) == 1
+assert flac.pictures[0].type == 3, f"expected flac pic.type == 3, got {flac.pictures[0].type}"
+assert len(flac.pictures[0].data) == 2054
+"#,
+                opus_path.to_str().unwrap(),
+                flac_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            verify.status.success(),
+            "mutagen verification failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+
+        // Verify smaller cover does NOT overwrite larger existing cover.jpg
+        let smaller_cover = dir.path().join("smaller.jpg");
+        let mut small_bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        small_bytes.extend(std::iter::repeat_n(0x11u8, 1200));
+        small_bytes.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(&smaller_cover, &small_bytes).unwrap();
+
+        let payload_small = serde_json::json!({
+            "path": opus_path.to_str().unwrap(),
+            "coverPath": smaller_cover.to_str().unwrap(),
+        });
+        let mut child = Command::new("python3")
+            .args(["-c", MUTAGEN_EMBED_SCRIPT])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload_small.to_string().as_bytes())
+            .await
+            .unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            std::fs::read(&folder_cover).unwrap().len(),
+            jpeg_bytes.len(),
+            "smaller cover must not overwrite larger existing cover.jpg"
         );
     }
 }

@@ -12,7 +12,7 @@
  * Brand names and logos are NOT licensed here (see TRADEMARK.md).
  */
 
-import type { MoodFilter, Track } from "../types/music";
+import type { ArtistSummary, MoodFilter, Track } from "../types/music";
 import { getActiveSubsonicClient } from "../store/clientContext";
 import { inferCamelotKey } from "./deepMixEngine";
 import {
@@ -24,7 +24,15 @@ import {
   mergeSonicMatches,
   scoreTransitionFlow,
   selectBalancedSequence,
+  type EnergyCurveProfile,
+  type SmartQueueMode,
 } from "./smartQueueEngine";
+import {
+  buildFlowQueueBatch,
+  loadQueueEngineMode,
+  registerFlowGeneratedQueue,
+  type FlowSeedContext,
+} from "./smartQueueFlowEngine";
 
 export type RadioTuning = "Familiar" | "Blend" | "Discover" | "Deep Cuts" | "Upbeat" | "Chill";
 
@@ -113,12 +121,123 @@ function scoreTrackForTuning(
   return score;
 }
 
-const RADIO_TIMEOUT_MS = 5_000;
+const RADIO_TIMEOUT_MS = 2_500;
 
 /**
  * Generate YouTube Music-style Tunable Radio:
  * Queries Companion -> AudioMuse-AI when connected, then ranks & blends with local/Navidrome catalog.
  */
+function mapRadioTuningToFlowOptions(tuning: RadioTuning): {
+  mode: SmartQueueMode;
+  energyCurve?: EnergyCurveProfile;
+} {
+  switch (tuning) {
+    case "Familiar":
+      return { mode: "familiar" };
+    case "Discover":
+      return { mode: "discover" };
+    case "Deep Cuts":
+      return { mode: "deep_cuts" };
+    case "Upbeat":
+      return {
+        mode: "balanced",
+        energyCurve: {
+          presetId: "custom",
+          points: [78, 86, 82, 76],
+          cycleLength: 16,
+          loopMode: "wave",
+        },
+      };
+    case "Chill":
+      return {
+        mode: "balanced",
+        energyCurve: {
+          presetId: "custom",
+          points: [34, 38, 34, 28],
+          cycleLength: 16,
+          loopMode: "wave",
+        },
+      };
+    case "Blend":
+    default:
+      return { mode: "balanced" };
+  }
+}
+
+export interface TunableRadioFlowOptions {
+  seedContext?: FlowSeedContext | null;
+  artists?: ArtistSummary[];
+  rolloutSeed?: number;
+}
+
+/**
+ * Synchronous zero-latency Flow v2 radio builder using cached sonic matches + local catalog.
+ * Starts playback immediately (<15ms) while `generateTunableRadio` enriches the queue tail in the background.
+ */
+export function buildInstantRadioQueue(
+  seed: Track,
+  tuning: RadioTuning,
+  catalog: Track[],
+  flowOptions?: TunableRadioFlowOptions,
+  count = 25
+): Track[] {
+  const cachedSonic = getCachedSonicMatches(seed.id).filter((t) => t.id !== seed.id);
+  const seenIds = new Set<string>([seed.id]);
+  const candidatePool: Track[] = [];
+  for (const t of [...cachedSonic, ...catalog]) {
+    if (!seenIds.has(t.id)) {
+      seenIds.add(t.id);
+      candidatePool.push(t);
+    }
+  }
+
+  const resolvedSeedContext: FlowSeedContext =
+    flowOptions?.seedContext ?? {
+      kind: "song",
+      label: seed.title,
+      artistName: seed.artist,
+      seedTrackId: seed.id,
+    };
+
+  const targetCount = Math.min(count, candidatePool.length);
+  let picked: Track[];
+
+  if (loadQueueEngineMode() === "gamify_flow") {
+    const mapped = mapRadioTuningToFlowOptions(tuning);
+    picked = buildFlowQueueBatch(
+      seed,
+      candidatePool,
+      [seed],
+      cachedSonic,
+      mapped.mode,
+      targetCount,
+      {
+        originalSeed: seed,
+        seedContext: resolvedSeedContext,
+        energyCurve: mapped.energyCurve,
+        artists: flowOptions?.artists,
+        sessionDepth: 0,
+        rolloutSeed: flowOptions?.rolloutSeed,
+      }
+    );
+  } else {
+    const antiRepeat = buildAntiRepeatPenaltyMap();
+    const scored = candidatePool.map((t) => ({
+      track: t,
+      baseScore: scoreTrackForTuning(seed, t, tuning, antiRepeat) + Math.random() * 12,
+    }));
+    picked = selectBalancedSequence(scored, targetCount, {
+      seed,
+      historyContext: [seed],
+      relaxDiscoveryStreak: tuning === "Discover" || tuning === "Deep Cuts",
+    });
+  }
+
+  const diversified = [seed, ...picked];
+  registerFlowGeneratedQueue(diversified, resolvedSeedContext);
+  return diversified;
+}
+
 export async function generateTunableRadio(
   seed: Track,
   tuning: RadioTuning,
@@ -126,11 +245,13 @@ export async function generateTunableRadio(
   companionUrl?: string,
   companionConnected?: boolean,
   authHeaders?: Record<string, string>,
-  extraSonicMatches: Track[] = []
+  extraSonicMatches: Track[] = [],
+  flowOptions?: TunableRadioFlowOptions
 ): Promise<RadioResult> {
   const base = resolveCompanionBase(companionUrl);
-  let companionSonicTracks: Track[] = [];
-  if (base !== null && companionConnected) {
+
+  const companionPromise = (async (): Promise<Track[]> => {
+    if (base === null || !companionConnected) return [];
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), RADIO_TIMEOUT_MS) : null;
     try {
@@ -148,7 +269,7 @@ export async function generateTunableRadio(
         const data = (await res.json()) as { source?: string; tracks?: Array<{ id: string }> };
         if (data.source === "audiomuse_ai" && Array.isArray(data.tracks) && data.tracks.length > 0) {
           const byId = new Map(catalog.map((t) => [t.id, t]));
-          companionSonicTracks = data.tracks
+          return data.tracks
             .map((m) => byId.get(m.id))
             .filter((t): t is Track => t !== undefined && t.id !== seed.id);
         }
@@ -158,27 +279,35 @@ export async function generateTunableRadio(
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
-  }
+    return [];
+  })();
 
-  // Also pull AudioMuse-AI Sonic Matches via OpenSubsonic getSimilarSongs2 (cached or live)
-  let openSubsonicMatches = getCachedSonicMatches(seed.id);
-  if (openSubsonicMatches.length === 0 && seed.source !== "local_private") {
+  const openSubsonicPromise = (async (): Promise<Track[]> => {
+    const cached = getCachedSonicMatches(seed.id);
+    if (cached.length > 0) return cached;
+    if (seed.source === "local_private") return [];
     const client = getActiveSubsonicClient();
-    if (client) {
-      try {
-        const fetched = await Promise.race([
-          client.getSimilarSongs(seed.id, 30),
-          new Promise<Track[]>((resolve) => setTimeout(() => resolve([]), 2_200)),
-        ]);
-        if (fetched.length > 0) {
-          openSubsonicMatches = fetched.filter((t) => t.id !== seed.id);
-          cacheSonicMatches(seed.id, openSubsonicMatches);
-        }
-      } catch {
-        // ignore network errors
+    if (!client) return [];
+    try {
+      const fetched = await Promise.race([
+        client.getSimilarSongs(seed.id, 30),
+        new Promise<Track[]>((resolve) => setTimeout(() => resolve([]), 2_200)),
+      ]);
+      if (fetched.length > 0) {
+        const filtered = fetched.filter((t) => t.id !== seed.id);
+        cacheSonicMatches(seed.id, filtered);
+        return filtered;
       }
+    } catch {
+      // ignore network errors
     }
-  }
+    return [];
+  })();
+
+  const [companionSonicTracks, openSubsonicMatches] = await Promise.all([
+    companionPromise,
+    openSubsonicPromise,
+  ]);
 
   const allSonicMatches = mergeSonicMatches(
     companionSonicTracks,
@@ -193,7 +322,6 @@ export async function generateTunableRadio(
   const sonicMatchIds = new Set(sonicMatchRanks.keys());
   const sonicArtistNames = new Set(allSonicMatches.map((t) => t.artist.toLowerCase()));
 
-  const antiRepeat = buildAntiRepeatPenaltyMap();
   const seenCandidateIds = new Set<string>([seed.id]);
   const candidatePool: Track[] = [];
   for (const t of [...allSonicMatches, ...catalog]) {
@@ -203,39 +331,72 @@ export async function generateTunableRadio(
     }
   }
 
-  const scored = candidatePool.map((t) => {
-    let baseScore = scoreTrackForTuning(seed, t, tuning, antiRepeat) + Math.random() * 12;
-    const rank = sonicMatchRanks.get(t.id);
-    if (rank !== undefined) {
-      // Strong rank-weighted boost for AudioMuse-AI Sonic Matches (both seed artist & similar artists)
-      const isSameArtist = t.artist.toLowerCase() === seed.artist.toLowerCase();
-      baseScore += isSameArtist
-        ? Math.max(30, Math.round(48 - rank * 1.1))
-        : Math.max(46, Math.round(74 - rank * 1.4));
-    } else if (sonicArtistNames.has(t.artist.toLowerCase())) {
-      baseScore += 22;
-    }
-    return { track: t, baseScore };
-  });
+  const resolvedSeedContext: FlowSeedContext =
+    flowOptions?.seedContext ?? {
+      kind: "song",
+      label: seed.title,
+      artistName: seed.artist,
+      seedTrackId: seed.id,
+    };
 
-  // Infer related artists from AudioMuse-AI sonic matches + top-scoring non-seed artists
-  const relatedArtistNames = new Set<string>([
-    ...sonicArtistNames,
-    ...[...scored]
-      .sort((a, b) => b.baseScore - a.baseScore)
-      .slice(0, 12)
-      .map((s) => s.track.artist.toLowerCase()),
-  ]);
+  const targetCount = Math.min(49, candidatePool.length);
+  let picked: Track[];
 
-  const picked = selectBalancedSequence(scored, Math.min(49, candidatePool.length), {
-    seed,
-    historyContext: [seed],
-    relatedArtistNames,
-    sonicMatchIds,
-    relaxDiscoveryStreak: tuning === "Discover" || tuning === "Deep Cuts",
-  });
+  if (loadQueueEngineMode() === "gamify_flow") {
+    const mapped = mapRadioTuningToFlowOptions(tuning);
+    picked = buildFlowQueueBatch(
+      seed,
+      candidatePool,
+      [seed],
+      allSonicMatches,
+      mapped.mode,
+      targetCount,
+      {
+        originalSeed: seed,
+        seedContext: resolvedSeedContext,
+        energyCurve: mapped.energyCurve,
+        artists: flowOptions?.artists,
+        sessionDepth: 0,
+        rolloutSeed: flowOptions?.rolloutSeed,
+      }
+    );
+  } else {
+    const antiRepeat = buildAntiRepeatPenaltyMap();
+    const scored = candidatePool.map((t) => {
+      let baseScore = scoreTrackForTuning(seed, t, tuning, antiRepeat) + Math.random() * 12;
+      const rank = sonicMatchRanks.get(t.id);
+      if (rank !== undefined) {
+        // Strong rank-weighted boost for AudioMuse-AI Sonic Matches (both seed artist & similar artists)
+        const isSameArtist = t.artist.toLowerCase() === seed.artist.toLowerCase();
+        baseScore += isSameArtist
+          ? Math.max(30, Math.round(48 - rank * 1.1))
+          : Math.max(46, Math.round(74 - rank * 1.4));
+      } else if (sonicArtistNames.has(t.artist.toLowerCase())) {
+        baseScore += 22;
+      }
+      return { track: t, baseScore };
+    });
+
+    // Infer related artists from AudioMuse-AI sonic matches + top-scoring non-seed artists
+    const relatedArtistNames = new Set<string>([
+      ...sonicArtistNames,
+      ...[...scored]
+        .sort((a, b) => b.baseScore - a.baseScore)
+        .slice(0, 12)
+        .map((s) => s.track.artist.toLowerCase()),
+    ]);
+
+    picked = selectBalancedSequence(scored, targetCount, {
+      seed,
+      historyContext: [seed],
+      relatedArtistNames,
+      sonicMatchIds,
+      relaxDiscoveryStreak: tuning === "Discover" || tuning === "Deep Cuts",
+    });
+  }
 
   const diversified = [seed, ...picked];
+  registerFlowGeneratedQueue(diversified, resolvedSeedContext);
 
   return {
     source: allSonicMatches.length > 0 ? "audiomuse_ai" : "hybrid_local",

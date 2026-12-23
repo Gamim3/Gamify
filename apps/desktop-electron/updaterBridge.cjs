@@ -8,7 +8,80 @@ const path = require("path");
 
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9._-]+$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const ED25519_SIG_HEX_RE = /^[a-f0-9]{128}$/i;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
+const MAX_UPDATE_BYTES = 512 * 1024 * 1024; // 512 MiB cap
+
+// Optional embedded Ed25519 SPKI PEM public key for detached release signature verification.
+// Populated at release build time or overridden via process.env.EMIFY_UPDATE_SIGNING_PUBKEY_PEM.
+const EMBEDDED_UPDATE_PUBKEY_PEM = "";
+
+function resolveUpdateSigningPubKey(overridePem) {
+  if (typeof overridePem === "string" && overridePem.trim().length > 0) {
+    return overridePem.trim();
+  }
+  const envPem = process.env.EMIFY_UPDATE_SIGNING_PUBKEY_PEM;
+  if (typeof envPem === "string" && envPem.trim().length > 0) {
+    return envPem.trim();
+  }
+  return EMBEDDED_UPDATE_PUBKEY_PEM.trim();
+}
+
+function decodeEd25519Signature(signature) {
+  if (Buffer.isBuffer(signature)) {
+    return signature.length === 64 ? signature : null;
+  }
+  if (typeof signature !== "string") return null;
+  const trimmed = signature.trim();
+  if (!trimmed) return null;
+  if (ED25519_SIG_HEX_RE.test(trimmed)) {
+    const buf = Buffer.from(trimmed, "hex");
+    return buf.length === 64 ? buf : null;
+  }
+  // Base64-encoded 64-byte detached signature
+  const b64 = trimmed.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null;
+  const buf = Buffer.from(b64, "base64");
+  return buf.length === 64 ? buf : null;
+}
+
+function verifyEd25519Signature({ payload, signature, publicKeyPem }) {
+  const pem = resolveUpdateSigningPubKey(publicKeyPem);
+  if (!pem) {
+    return { verified: false, error: "No Ed25519 public key configured" };
+  }
+  const sigBuf = decodeEd25519Signature(signature);
+  if (!sigBuf) {
+    return { verified: false, error: "Missing or malformed Ed25519 signature (expected 64-byte hex or base64)" };
+  }
+  let pubKeyObj;
+  try {
+    pubKeyObj = crypto.createPublicKey(pem);
+  } catch (err) {
+    return {
+      verified: false,
+      error: `Invalid Ed25519 public key PEM: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (pubKeyObj.asymmetricKeyType !== "ed25519") {
+    return {
+      verified: false,
+      error: `Unsupported update signing key type "${pubKeyObj.asymmetricKeyType || "unknown"}"; expected ed25519`,
+    };
+  }
+  const dataBuf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload ?? ""), "utf8");
+  try {
+    const ok = crypto.verify(null, dataBuf, pubKeyObj, sigBuf);
+    return ok
+      ? { verified: true }
+      : { verified: false, error: "Ed25519 signature verification failed" };
+  } catch (err) {
+    return {
+      verified: false,
+      error: `Ed25519 verification error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
 
 function isPrivateOrLocalHostname(hostname) {
   const host = String(hostname || "")
@@ -41,7 +114,15 @@ function isPrivateOrLocalHostname(hostname) {
   return false;
 }
 
-function validateLocalUpdateUrl(rawUrl) {
+function isLoopbackHost(hostname) {
+  const host = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host.startsWith("127.");
+}
+
+function validateLocalUpdateUrl(rawUrl, { blockedPorts = [] } = {}) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl || "").trim());
@@ -55,6 +136,19 @@ function validateLocalUpdateUrl(rawUrl) {
     throw new Error(
       `Refusing update download from non-local host "${parsed.hostname}"; only local Gamify Connect / GCI URLs are permitted`
     );
+  }
+  if (isLoopbackHost(parsed.hostname)) {
+    const portNum = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    if (Array.isArray(blockedPorts) && blockedPorts.includes(portNum)) {
+      throw new Error("Refusing update download from the application's own local HTTP server");
+    }
+    if (parsed.pathname.startsWith("/__offline/") || parsed.pathname.startsWith("/__local-")) {
+      throw new Error("Refusing update download from internal local cache/media route");
+    }
   }
   return parsed;
 }
@@ -116,6 +210,12 @@ function downloadStreamWithHash(parsedUrl, targetPath) {
         });
         res.on("data", (chunk) => {
           bytesWritten += chunk.length;
+          if (bytesWritten > MAX_UPDATE_BYTES) {
+            res.destroy();
+            out.destroy();
+            cleanupAndReject(new Error("Update file exceeds maximum allowed size (512 MiB)"));
+            return;
+          }
           hash.update(chunk);
         });
         res.on("error", (err) => {
@@ -184,8 +284,19 @@ async function openVerifiedInstaller(targetPath, customOpenPath) {
  * @param {string} [params.userDataDir]
  * @param {(filePath: string) => Promise<string | void>} [params.openPath]
  */
-async function downloadAndVerifyUpdate({ url, sha256, filename, userDataDir, openPath } = {}) {
-  const parsedUrl = validateLocalUpdateUrl(url);
+async function downloadAndVerifyUpdate({
+  url,
+  sha256,
+  filename,
+  signature,
+  signaturePayload,
+  publicKeyPem,
+  userDataDir,
+  openPath,
+  blockedPorts,
+  confirmLaunch,
+} = {}) {
+  const parsedUrl = validateLocalUpdateUrl(url, { blockedPorts });
   const safeBasename = sanitizeUpdateFilename(filename);
 
   const expectedSha256 = String(sha256 || "").trim().toLowerCase();
@@ -228,6 +339,59 @@ async function downloadAndVerifyUpdate({ url, sha256, filename, userDataDir, ope
     );
   }
 
+  const effectivePubKeyPem = resolveUpdateSigningPubKey(publicKeyPem);
+  let signatureVerified = false;
+  if (effectivePubKeyPem) {
+    let signedPayload;
+    if (signaturePayload !== undefined && signaturePayload !== null) {
+      const payloadStr = Buffer.isBuffer(signaturePayload)
+        ? signaturePayload.toString("utf8")
+        : String(signaturePayload);
+      // Ensure the signed manifest/payload actually binds the verified SHA-256 digest of this file
+      if (!payloadStr.toLowerCase().includes(computedSha256.toLowerCase())) {
+        await fs.promises.unlink(targetPath).catch(() => {});
+        throw new Error(
+          `Signed update manifest payload does not contain verified SHA-256 for ${safeBasename}; deleted unverified file`
+        );
+      }
+      signedPayload = Buffer.isBuffer(signaturePayload) ? signaturePayload : Buffer.from(payloadStr, "utf8");
+    } else {
+      signedPayload = Buffer.from(computedSha256.toLowerCase(), "utf8");
+    }
+
+    const sigCheck = verifyEd25519Signature({
+      payload: signedPayload,
+      signature,
+      publicKeyPem: effectivePubKeyPem,
+    });
+    if (!sigCheck.verified) {
+      await fs.promises.unlink(targetPath).catch(() => {});
+      throw new Error(
+        `Update signature verification failed for ${safeBasename}: ${sigCheck.error}; deleted unverified file`
+      );
+    }
+    signatureVerified = true;
+  }
+
+  if (typeof confirmLaunch === "function") {
+    const confirmed = await confirmLaunch({
+      filename: safeBasename,
+      host: parsedUrl.host,
+      origin: parsedUrl.origin,
+      sha256: computedSha256,
+      bytesWritten,
+      filePath: targetPath,
+    });
+    if (!confirmed) {
+      await fs.promises.unlink(targetPath).catch(() => {});
+      return {
+        ok: false,
+        canceled: true,
+        error: "Update installation was canceled by the user",
+      };
+    }
+  }
+
   await openVerifiedInstaller(targetPath, openPath);
 
   return {
@@ -235,12 +399,16 @@ async function downloadAndVerifyUpdate({ url, sha256, filename, userDataDir, ope
     filePath: targetPath,
     sha256: computedSha256,
     bytesWritten,
+    signatureVerified,
   };
 }
 
 module.exports = {
+  EMBEDDED_UPDATE_PUBKEY_PEM,
   downloadAndVerifyUpdate,
   isPrivateOrLocalHostname,
+  resolveUpdateSigningPubKey,
   sanitizeUpdateFilename,
   validateLocalUpdateUrl,
+  verifyEd25519Signature,
 };

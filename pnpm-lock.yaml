@@ -176,6 +176,7 @@ overrides:
   minimatch: '>=11.0.8'
   glob: '>=14.0.6'
   semver@>=7.0.0 <7.8.6: '>=7.8.6'
+  plist: '>=5.0.1'
 
 importers:
 
@@ -184,8 +185,8 @@ importers:
   apps/desktop-electron:
     devDependencies:
       electron:
-        specifier: ^42.11.16
-        version: 42.11.18(supports-color@7.2.0)
+        specifier: ^45.8.2
+        version: 45.8.2(supports-color@7.2.0)
       electron-builder:
         specifier: ^26.0.12
         version: 26.18.0(electron-builder-squirrel-windows@26.18.0)(supports-color@7.2.0)
@@ -1071,9 +1072,9 @@ packages:
   '@vitest/spy@5.1.2':
     resolution: {integrity: sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA==}
 
-  '@xmldom/xmldom@0.8.15':
-    resolution: {integrity: sha512-/5NV/vDALVFDXgLmfsy9TRCBlKwO2LNBFzpzvb9iIj+jR+eSc6DLYYvVOdivT/jm7MtU6TebYuRmzEOI7w40UA==}
-    engines: {node: '>=10.0.0'}
+  '@xmldom/xmldom@0.9.12':
+    resolution: {integrity: sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==}
+    engines: {node: '>=14.6'}
 
   abbrev@4.0.0:
     resolution: {integrity: sha512-a1wflyaL0tHtJSmLSOVybYhy22vRih4eduhhrkcjgrWGnRfrZtovJ2FRjxuTtkkj47O/baf0R86QU5OuYpz8fA==}
@@ -1143,9 +1144,6 @@ packages:
   balanced-match@4.0.4:
     resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
     engines: {node: 18 || 20 || >=22}
-
-  base64-js@1.5.1:
-    resolution: {integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==}
 
   baseline-browser-mapping@2.11.41:
     resolution: {integrity: sha512-yjL/sZCpbpL0ocwmrUe1YFUelyMcifcByF4UYCBDyubFXQRs3lUjo9VoPKdjoFFhmzLAAGNJb1GBBCQJ6B4eyg==}
@@ -1373,8 +1371,8 @@ packages:
     resolution: {integrity: sha512-bO3y10YikuUwUuDUQRM4KfwNkKhnpVO7IPdbsrejwN9/AABJzzTQ4GeHwyzNSrVO+tEH3/Np255a3sVZpZDjvg==}
     engines: {node: '>=8.0.0'}
 
-  electron@42.11.18:
-    resolution: {integrity: sha512-hbzodG06x/l7uq+oeyob5ugv6qZBmJRWC7Uto5QEE99xSHUARz6d+++Rz+79T/ssTYTQkONW4ciTTcJuAbXKIQ==}
+  electron@45.8.2:
+    resolution: {integrity: sha512-m8Nk0X0bvjDBzMiFaOAW55ZuL/Bd8E76RpWfKCLDnQSNck+pVjAVybLfSAd5ju6boPpZsetOKpTs/7/RND9mTQ==}
     engines: {node: '>= 22.12.0'}
     hasBin: true
 
@@ -1943,9 +1941,9 @@ packages:
     engines: {node: '>=20'}
     hasBin: true
 
-  plist@3.1.0:
-    resolution: {integrity: sha512-uysumyrvkUX0rX/dEVqt8gC3sTBzd4zoWfLeS29nb53imdaXVvLINYXTI2GNqzaMuvacNx4uJQ8+b3zXR0pkgQ==}
-    engines: {node: '>=10.4.0'}
+  plist@6.0.1:
+    resolution: {integrity: sha512-01p7Z5oPD1DIsq2AXakAyvSMdY/7ey74trTKnSZ2TgCQNsPANTDgrM+ly/gf3Iof/IBwsfUnb1xXol3IxqXTJg==}
+    engines: {node: '>=18'}
 
   postcss@8.5.34:
     resolution: {integrity: sha512-P1Qzj0XXZjMda74C7qiVnBG90UKNbyNUAOeQRBW8X63RsIMV57gevRqjnkELdwtZ/S2/uQFksJhmwuN8xShLPw==}
@@ -2643,7 +2641,7 @@ snapshots:
       fs-extra: 10.1.0
       isbinaryfile: 4.0.10
       minimist: 1.2.8
-      plist: 3.1.0
+      plist: 6.0.1
     transitivePeerDependencies:
       - supports-color
 
@@ -2666,7 +2664,7 @@ snapshots:
       dir-compare: 4.2.0
       fs-extra: 11.4.1
       minimatch: 11.0.10
-      plist: 3.1.0
+      plist: 6.0.1
     transitivePeerDependencies:
       - supports-color
 
@@ -3163,7 +3161,7 @@ snapshots:
 
   '@vitest/spy@5.1.2': {}
 
-  '@xmldom/xmldom@0.8.15': {}
+  '@xmldom/xmldom@0.9.12': {}
 
   abbrev@4.0.0: {}
 
@@ -3220,7 +3218,7 @@ snapshots:
       lazy-val: 1.0.5
       minimatch: 11.0.10
       pkijs: 3.4.3
-      plist: 3.1.0
+      plist: 6.0.1
       proper-lockfile: 4.1.2
       resedit: 1.7.2
       semver: 7.8.6
@@ -3259,8 +3257,6 @@ snapshots:
   aws4@1.13.2: {}
 
   balanced-match@4.0.4: {}
-
-  base64-js@1.5.1: {}
 
   baseline-browser-mapping@2.11.41: {}
 
@@ -3533,7 +3529,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  electron@42.11.18(supports-color@7.2.0):
+  electron@45.8.2(supports-color@7.2.0):
     dependencies:
       '@electron-internal/extract-zip': 1.0.11
       '@electron/get': 5.1.0(supports-color@7.2.0)
@@ -4095,10 +4091,9 @@ snapshots:
 
   playwright-core@1.64.1: {}
 
-  plist@3.1.0:
+  plist@6.0.1:
     dependencies:
-      '@xmldom/xmldom': 0.8.15
-      base64-js: 1.5.1
+      '@xmldom/xmldom': 0.9.12
       xmlbuilder: 15.1.1
 
   postcss@8.5.34:

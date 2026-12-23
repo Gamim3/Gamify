@@ -367,6 +367,10 @@ impl ResolvedMedia {
     pub fn extension_hint(&self) -> Option<&str> {
         self.extension_hint.as_deref()
     }
+
+    pub fn is_local_file(&self) -> bool {
+        self.streaming.is_none() && !self.path.as_os_str().is_empty()
+    }
 }
 
 fn ext_from_content_type(ct: &str) -> Option<String> {
@@ -447,6 +451,18 @@ impl AudioDecoder {
         match self {
             Self::Symphonia(s) => s.seek(clamped),
             Self::Ffmpeg(f) => f.seek(clamped),
+        }
+    }
+
+    /// Bounded local-file-only head (15 s) & tail (20 s) Sweet Fades envelope probe.
+    /// Strictly skips progressive HTTP streams so remote 50–150 MB FLACs are never blocked or re-downloaded.
+    pub fn probe_local_sweet_fade(
+        &mut self,
+        duration_secs: f64,
+    ) -> Option<crate::dsp::SweetFadeEnvelope> {
+        match self {
+            Self::Symphonia(s) => s.probe_local_sweet_fade(duration_secs),
+            Self::Ffmpeg(_) => None,
         }
     }
 }
@@ -625,6 +641,90 @@ impl SymphoniaDecoder {
         self.decoder.reset();
         Ok(())
     }
+
+    fn probe_local_sweet_fade(
+        &mut self,
+        duration_secs: f64,
+    ) -> Option<crate::dsp::SweetFadeEnvelope> {
+        let is_local = self
+            ._media
+            .as_ref()
+            .is_some_and(|m| m.is_local_file());
+        if !is_local || !duration_secs.is_finite() || duration_secs < 12.0 {
+            return None;
+        }
+        let sr = self.info.sample_rate.max(8_000);
+        let full_scan_cutoff = (crate::dsp::SWEET_FADE_HEAD_SCAN_SEC
+            + crate::dsp::SWEET_FADE_TAIL_SCAN_SEC) as f64;
+
+        // For short local tracks (12..35s), decode in one contiguous pass for exact head + tail knees.
+        if duration_secs <= full_scan_cutoff {
+            let max_samples = ((duration_secs as f32 + 2.0) * sr as f32) as usize * 2;
+            let mut full_pcm = Vec::with_capacity(max_samples);
+            while full_pcm.len() < max_samples {
+                match self.next_stereo_frames() {
+                    Ok(Some(chunk)) => full_pcm.extend_from_slice(&chunk),
+                    _ => break,
+                }
+            }
+            if self.seek(0.0).is_err() || full_pcm.is_empty() {
+                return None;
+            }
+            return Some(crate::dsp::scan_sweet_fade_envelope(&full_pcm, sr, 2));
+        }
+
+        // For tracks > 35s, decode ONLY the first 15s and seek to decode ONLY the final 20s.
+        let head_max_samples =
+            ((crate::dsp::SWEET_FADE_HEAD_SCAN_SEC * sr as f32) as usize + 4096) * 2;
+        let mut head_pcm = Vec::with_capacity(head_max_samples.min(sr as usize * 16 * 2));
+
+        while head_pcm.len() < head_max_samples {
+            match self.next_stereo_frames() {
+                Ok(Some(chunk)) => head_pcm.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        if head_pcm.is_empty() {
+            let _ = self.seek(0.0);
+            return None;
+        }
+        let head_env = crate::dsp::scan_sweet_fade_envelope(&head_pcm, sr, 2);
+
+        let tail_window_sec = crate::dsp::SWEET_FADE_TAIL_SCAN_SEC as f64;
+        let tail_seek_sec = (duration_secs - tail_window_sec).max(0.0);
+
+        let outro_decay_sec = if self.seek(tail_seek_sec).is_ok() {
+            let tail_max_samples = ((tail_window_sec as f32 + 2.0) * sr as f32) as usize * 2;
+            let mut tail_pcm = Vec::with_capacity(tail_max_samples.min(sr as usize * 22 * 2));
+            while tail_pcm.len() < tail_max_samples {
+                match self.next_stereo_frames() {
+                    Ok(Some(chunk)) => tail_pcm.extend_from_slice(&chunk),
+                    _ => break,
+                }
+            }
+            if tail_pcm.is_empty() {
+                duration_secs as f32
+            } else {
+                let tail_env = crate::dsp::scan_sweet_fade_envelope(&tail_pcm, sr, 2);
+                (tail_seek_sec as f32 + tail_env.outro_decay_sec).min(duration_secs as f32)
+            }
+        } else {
+            duration_secs as f32
+        };
+
+        if self.seek(0.0).is_err() {
+            return None;
+        }
+
+        Some(crate::dsp::SweetFadeEnvelope {
+            intro_onset_sec: head_env.intro_onset_sec,
+            outro_decay_sec,
+            duration_sec: duration_secs as f32,
+            is_cold_open: head_env.is_cold_open,
+            recommended_cue_in_sec: head_env.recommended_cue_in_sec,
+            recommended_outro_start_sec: outro_decay_sec,
+        })
+    }
 }
 
 /// FFmpeg PCM pipe fallback decoder for codecs not natively handled by Symphonia (WMA, DSD/DSF/DFF, Opus, etc.).
@@ -758,6 +858,7 @@ fn probe_duration_ffprobe(path: &Path) -> Option<f64> {
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
+            "-i",
         ])
         .arg(path)
         .output()

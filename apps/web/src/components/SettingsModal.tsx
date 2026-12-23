@@ -40,10 +40,24 @@ import {
 } from "../lib/localizationStore";
 import { hasNonLatinScript } from "../lib/lyricsParser";
 import { CUSTOM_LYRICSPLUS_URL_KEY } from "../lib/lyricsPlusClient";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import {
+  DEFAULT_MYXER_TUNING,
+  MYXER_PRESET_DESCRIPTIONS,
+  MYXER_PRESET_LABELS,
+} from "../lib/myxerEngine";
+import { resolveEffectiveCompanionBase } from "../lib/pluginSidecarClient";
+import {
+  fetchGamifaiStatus,
+  getCachedGamifaiProfileCount,
+} from "../lib/gamifaiClient";
 import type {
+  GamifaiStatus,
   LocalizationProvider,
   LyricsOverlayMode,
   MetadataLocalizationMode,
+  MyxerStylePreset,
+  TransitionMode,
 } from "../types/music";
 import {
   getDiscordRpcStatus,
@@ -96,17 +110,20 @@ import {
   type LocalPluginManifestInput,
 } from "../lib/pluginRegistry";
 import "../plugins/sendspinPlugin";
+import { ExternalPluginSettingsForm } from "./ExternalPluginSettingsForm";
 import { ScrobbleSyncPanel } from "./ScrobbleSyncPanel";
 import { checkForAppUpdate, downloadAuthenticatedUpdate } from "../lib/updateChecker";
 import type { OfflineDownloadQuality } from "../store/slices/offlineSlice";
-import { testJamidromeConnection } from "../lib/jamidromeClient";
 import {
   detectMultiAlbums,
   mergeMultiAlbumsRemote,
   tagTracksRemote,
 } from "../lib/libraryTools";
-import { testSpotiDromeConnection } from "../lib/spotidromeClient";
-import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
+import {
+  companionAuthHeaders,
+  getActiveSubsonicClient,
+  isInsecureRemoteCompanionUrl,
+} from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 import type {
@@ -174,7 +191,7 @@ const NAV_ITEMS: Array<{
     label: "Playback & Audio",
     shortLabel: "Playback",
     description: "Bitrate, FlowMix, Smart Skip, DAC & Scrobble",
-    keywords: "streaming bitrate quality transcode format opus flac mp3 aac raw rust audio engine bit perfect exclusive dac output automix crossfade fade dynamic skip smart skip smooth seek mixing long listen break skip chapters queue click multi skip auto queue engine gamify flow classic navidrome audiomuse replaygain scrobble lastfm listenbrainz",
+    keywords: "streaming bitrate quality transcode format opus flac mp3 aac raw rust audio engine bit perfect exclusive dac output automix crossfade fade dynamic skip smart skip smooth seek mixing long listen break skip chapters queue click multi skip auto queue engine gamify flow classic navidrome audiomuse replaygain scrobble lastfm listenbrainz gamify mix plus gamifai myxer",
   },
   {
     id: "account",
@@ -201,8 +218,8 @@ const NAV_ITEMS: Array<{
     id: "plugins",
     label: "Plugins & Extensions",
     shortLabel: "Plugins",
-    description: "Built-in modules, Yubal Ingest & Companion plugins",
-    keywords: "plugins extensions yubal ingest lyrics lrclib lyricsplus companion modules toggle enable disable",
+    description: "Built-in modules & Companion API v2 plugins",
+    keywords: "plugins extensions lyrics lrclib lyricsplus companion modules toggle enable disable",
   },
   {
     id: "integrations",
@@ -458,6 +475,15 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   const setStreamFormat = useEmifyStore((s) => s.setStreamFormat);
   const setScrobbleEnabled = useEmifyStore((s) => s.setScrobbleEnabled);
   const setAutoMixDurationSec = useEmifyStore((s) => s.setAutoMixDurationSec);
+  const transitionMode = useEmifyStore((s) => s.transitionMode);
+  const setTransitionMode = useEmifyStore((s) => s.setTransitionMode);
+  const myxerPreset = useEmifyStore((s) => s.myxerPreset);
+  const setMyxerPreset = useEmifyStore((s) => s.setMyxerPreset);
+  const myxerTuning = useEmifyStore((s) => s.myxerTuning);
+  const setMyxerTuning = useEmifyStore((s) => s.setMyxerTuning);
+  const gamifyMixPlusEnabled = useEmifyStore((s) => s.gamifyMixPlusEnabled);
+  const setGamifyMixPlusEnabled = useEmifyStore((s) => s.setGamifyMixPlusEnabled);
+  const gciToolsetEnabled = useEmifyStore((s) => s.gciToolsetEnabled);
   const setPlayPauseFadeEnabled = useEmifyStore((s) => s.setPlayPauseFadeEnabled);
   const setPlayPauseFadeMs = useEmifyStore((s) => s.setPlayPauseFadeMs);
   const setDynamicSkipEnabled = useEmifyStore((s) => s.setDynamicSkipEnabled);
@@ -611,13 +637,37 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   const companionConnected = useEmifyStore((s) => s.companionConnected);
   const logout = useEmifyStore((s) => s.logout);
   const enterLocalLibraryMode = useEmifyStore((s) => s.enterLocalLibraryMode);
-  const spotidromeConfig = useEmifyStore((s) => s.spotidromeConfig);
-  const jamidromeConfig = useEmifyStore((s) => s.jamidromeConfig);
-  const updateSpotiDromeConfig = useEmifyStore((s) => s.updateSpotiDromeConfig);
-  const updateJamidromeConfig = useEmifyStore((s) => s.updateJamidromeConfig);
   const discordRpcConfig = useEmifyStore((s) => s.discordRpcConfig);
   const updateDiscordRpcConfig = useEmifyStore((s) => s.updateDiscordRpcConfig);
   const [discordStatus, setDiscordStatus] = useState<DiscordRpcRuntimeStatus | null>(null);
+  const [gamifaiStatus, setGamifaiStatus] = useState<GamifaiStatus | null>(null);
+  const [gamifaiScanningTrigger, setGamifaiScanningTrigger] = useState(false);
+  const [gamifaiTurboScan, setGamifaiTurboScan] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || !gamifyMixPlusEnabled || IS_GAMIFY_LITE) {
+      setGamifaiStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const cfg =
+      !serverConfig.companionUrl && gciToolsetEnabled
+        ? { ...serverConfig, companionUrl: "http://127.0.0.1:4534" }
+        : serverConfig;
+    const poll = () => {
+      void fetchGamifaiStatus(cfg).then((status) => {
+        if (!cancelled) {
+          setGamifaiStatus(status);
+        }
+      });
+    };
+    poll();
+    const timer = window.setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOpen, gamifyMixPlusEnabled, serverConfig, gciToolsetEnabled]);
   const [browserStorageEstimate, setBrowserStorageEstimate] = useState<{
     usage: number | null;
     quota: number | null;
@@ -663,7 +713,7 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   const [customInstalling, setCustomInstalling] = useState(false);
 
   const loadPluginCatalog = async () => {
-    const companionUrl = serverConfig.companionUrl?.trim();
+    const companionUrl = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
     if (!companionUrl) {
       setCatalogItems([]);
       return;
@@ -685,7 +735,7 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   };
 
   const handleDiscoverCompanionPlugins = async () => {
-    const companionUrl = serverConfig.companionUrl?.trim();
+    const companionUrl = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
     if (!companionUrl) return;
     setDiscoveringPlugins(true);
     try {
@@ -701,7 +751,7 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   };
 
   const handleInstallCatalogPlugin = async (item: CompanionPluginCatalogItem) => {
-    const companionUrl = serverConfig.companionUrl?.trim();
+    const companionUrl = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
     if (!companionUrl) return;
     setPluginActionBusyId(item.id);
     setPluginHubStatus(null);
@@ -892,19 +942,20 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
 
   useEffect(() => {
     if (!isOpen) return;
-    const companionUrl = serverConfig.companionUrl?.trim();
+    const companionUrl = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
     if (!companionUrl) return;
     void gamifyPluginRegistry.discoverCompanionPlugins(companionUrl, {
       headers: companionAuthHeaders(serverConfig),
     });
-  }, [isOpen, serverConfig.companionUrl, serverConfig.username, serverConfig.password]);
+  }, [isOpen, serverConfig.companionUrl, serverConfig.username, serverConfig.password, gciToolsetEnabled]);
 
   useEffect(() => {
     if (!isOpen || pluginSubTab !== "hub") return;
-    if (!serverConfig.companionUrl?.trim()) return;
+    const companionUrl = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
+    if (!companionUrl) return;
     void loadPluginCatalog();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, pluginSubTab, serverConfig.companionUrl, companionConnected]);
+  }, [isOpen, pluginSubTab, serverConfig.companionUrl, companionConnected, gciToolsetEnabled]);
   const allAlbums = useEmifyStore((s) => s.albums);
   const allTracks = useEmifyStore((s) => s.tracks);
   const openAlbum = useEmifyStore((s) => s.openAlbum);
@@ -962,7 +1013,7 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
         return;
       }
 
-      const CHUNK_SIZE = 15;
+      const CHUNK_SIZE = 5;
       let processed = 0;
       let totalTagged = 0;
       let totalSkipped = 0;
@@ -974,10 +1025,26 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
         setLibraryToolStatus(
           `${mode === "bpm" ? "BPM Tagger" : "Music Tagger"}: processing ${i + 1}–${Math.min(i + chunk.length, targets.length)} of ${targets.length}…`
         );
-        const res = await tagTracksRemote(serverConfig, mode, chunk);
+        let res: Awaited<ReturnType<typeof tagTracksRemote>> | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await tagTracksRemote(serverConfig, mode, chunk);
+            break;
+          } catch (chunkErr) {
+            const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+            if (attempt === 0 && /\b(502|503|504|timeout|network|fetch)\b/i.test(msg)) {
+              setLibraryToolStatus(`Gateway timeout on chunk ${i + 1}–${i + chunk.length} — retrying…`);
+              await new Promise((r) => window.setTimeout(r, 1500));
+              continue;
+            }
+            // Skip failed chunk gracefully instead of aborting the whole library run
+            res = { tagged: 0, skipped: chunk.length, results: [] };
+            break;
+          }
+        }
         processed += chunk.length;
-        totalTagged += res.tagged;
-        totalSkipped += res.skipped;
+        totalTagged += res?.tagged ?? 0;
+        totalSkipped += res?.skipped ?? chunk.length;
         setTagProgress({
           mode,
           processed,
@@ -1020,15 +1087,6 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
       ),
     [allTracks]
   );
-
-  const [spotiTestState, setSpotiTestState] = useState<{
-    status: "idle" | "testing" | "ok" | "error";
-    message?: string;
-  }>({ status: "idle" });
-  const [jamiTestState, setJamiTestState] = useState<{
-    status: "idle" | "testing" | "ok" | "error";
-    message?: string;
-  }>({ status: "idle" });
 
   const currentQuotaMb = Math.max(32, Math.round(cacheStats.quotaBytes / (1024 * 1024)));
   const [quotaInput, setQuotaInput] = useState(String(currentQuotaMb));
@@ -2322,7 +2380,289 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
               )}
 
               <div className="divide-y divide-white/[0.06]">
-                <div className="pb-3.5">
+                {/* Mixing Engine Selector (Off / Gapless / Smart Fade / AutoMix / Gamify Myxer) */}
+                <div className="space-y-2.5 pb-4" data-testid="settings-transition-engine">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-zinc-200">Mixing Engine</span>
+                    <span className="text-[10px] font-medium text-zinc-400">
+                      {transitionMode === "myxer"
+                        ? "AutoMix v2 · Real-DJ Engine"
+                        : transitionMode === "auto_mix"
+                          ? "Dual-Deck BPM AutoMix"
+                          : transitionMode === "smart_crossfade"
+                            ? "Equal-Power Crossfade"
+                            : transitionMode === "gapless"
+                              ? "Seamless Gapless"
+                              : "Standard Track Cut"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+                    {(
+                      [
+                        { id: "off", label: "Off" },
+                        { id: "gapless", label: "Gapless" },
+                        { id: "smart_crossfade", label: "Smart Fade" },
+                        { id: "auto_mix", label: "AutoMix" },
+                        ...(!IS_GAMIFY_LITE ? [{ id: "myxer", label: "Gamify Myxer" }] : []),
+                      ] as Array<{ id: TransitionMode; label: string }>
+                    ).map((opt) => {
+                      const active = transitionMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`transition-mode-btn-${opt.id}`}
+                          aria-pressed={active}
+                          onClick={() => setTransitionMode(opt.id)}
+                          className={`rounded-xl border px-2.5 py-2 text-center text-[11px] font-semibold transition ${
+                            active
+                              ? "border-violet-400/60 bg-violet-500/20 text-violet-100 shadow-sm shadow-violet-950/40"
+                              : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:border-white/15 hover:bg-white/[0.06] hover:text-zinc-200"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {!IS_GAMIFY_LITE && transitionMode === "myxer" && (
+                    <div
+                      data-testid="settings-myxer-preset-panel"
+                      className="space-y-2 rounded-xl border border-violet-400/25 bg-violet-500/[0.06] p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-100">
+                          <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+                          <span>Myxer DJ Style</span>
+                        </div>
+                        <span className="text-[10px] text-violet-300/80">
+                          Ramp-Down · Vocal Relay · Sub-Bass Swap
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                        {(
+                          [
+                            "dynamic",
+                            "vocal_relay",
+                            "club_smooth",
+                            "radio_tight",
+                            "velvet_fade",
+                            "power_drop",
+                          ] as MyxerStylePreset[]
+                        ).map((presetId) => {
+                          const active = myxerPreset === presetId;
+                          return (
+                            <button
+                              key={presetId}
+                              type="button"
+                              data-testid={`myxer-preset-btn-${presetId}`}
+                              aria-pressed={active}
+                              onClick={() => setMyxerPreset(presetId)}
+                              className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                                active
+                                  ? "border-violet-400/60 bg-violet-500/25 text-white"
+                                  : "border-white/[0.08] bg-black/25 text-zinc-300 hover:border-violet-400/35 hover:text-white"
+                              }`}
+                            >
+                              {MYXER_PRESET_LABELS[presetId]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[11px] leading-snug text-zinc-300/85">
+                        {MYXER_PRESET_DESCRIPTIONS[myxerPreset]} Consecutive tracks from the same album stay gapless automatically.
+                      </p>
+
+                      {/* Live Myxer Fine-Tune Controls */}
+                      <div className="mt-2 space-y-2.5 rounded-lg border border-white/[0.07] bg-black/25 p-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-200/90">
+                            Fine-Tune Variables
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setMyxerTuning({ ...DEFAULT_MYXER_TUNING })}
+                            className="text-[10px] font-medium text-zinc-400 hover:text-white transition"
+                          >
+                            Reset defaults
+                          </button>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-300">Early Ramp-Down Cut</span>
+                            <span className="font-mono text-violet-200">
+                              {myxerTuning.earlyMixWindowSec === 0
+                                ? "Off (Full Song)"
+                                : `Up to ${myxerTuning.earlyMixWindowSec}s early`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={24}
+                            step={1}
+                            value={myxerTuning.earlyMixWindowSec}
+                            onChange={(e) =>
+                              setMyxerTuning({ earlyMixWindowSec: Number(e.target.value) })
+                            }
+                            className="h-1.5 w-full cursor-pointer accent-violet-400"
+                          />
+                          <div className="flex justify-between text-[9px] text-zinc-500">
+                            <span>0s · Never cut early</span>
+                            <span>10s · Gentle tail</span>
+                            <span>24s · Aggressive DJ</span>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-300">Blend Smoothness</span>
+                            <span className="font-mono text-violet-200">
+                              {myxerTuning.smoothnessSec.toFixed(1)}s
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={3}
+                            max={14}
+                            step={0.5}
+                            value={myxerTuning.smoothnessSec}
+                            onChange={(e) =>
+                              setMyxerTuning({ smoothnessSec: Number(e.target.value) })
+                            }
+                            className="h-1.5 w-full cursor-pointer accent-violet-400"
+                          />
+                          <div className="flex justify-between text-[9px] text-zinc-500">
+                            <span>3s · Snappy</span>
+                            <span>7s · Balanced</span>
+                            <span>14s · Ultra-soft</span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span className="text-[11px] text-zinc-300">Long Intro Trim</span>
+                          <div className="inline-flex rounded-lg border border-white/[0.08] bg-black/40 p-0.5">
+                            {(["off", "auto", "on"] as const).map((mode) => {
+                              const active = myxerTuning.trimLongIntros === mode;
+                              return (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  onClick={() => setMyxerTuning({ trimLongIntros: mode })}
+                                  className={`rounded-md px-2 py-0.5 text-[10px] font-semibold capitalize transition ${
+                                    active
+                                      ? "bg-violet-500/30 text-white"
+                                      : "text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  {mode === "off" ? "Keep Full" : mode === "auto" ? "Auto" : "Trim"}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {!IS_GAMIFY_LITE && (
+                    <div
+                      data-testid="settings-gamify-mix-plus"
+                      className="mt-2 rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2"
+                    >
+                      <CheckboxToggleRow
+                        title="Gamify Mix+"
+                        description="Use server GamifAI intro/outro detection for Gamify Myxer & Gamify Flow. AutoMix and Gamify Classic remain untouched."
+                        checked={gamifyMixPlusEnabled}
+                        onChange={setGamifyMixPlusEnabled}
+                        compact
+                      />
+                      {gamifyMixPlusEnabled && (
+                        <div
+                          data-testid="settings-gamify-mix-plus-status"
+                          className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-medium"
+                        >
+                          {gamifaiStatus ? (
+                            <>
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200">
+                                <Sparkles className="h-3 w-3 text-emerald-300" />
+                                {gamifaiStatus.scanning
+                                  ? `GamifAI Indexing · ${gamifaiStatus.analyzedCount.toLocaleString()} ready (${gamifaiStatus.queuedCount.toLocaleString()} queued)`
+                                  : `GamifAI Ready · ${gamifaiStatus.analyzedCount.toLocaleString()} tracks indexed`}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={gamifaiScanningTrigger || gamifaiStatus.scanning}
+                                onClick={async () => {
+                                  const rawBase = (
+                                    serverConfig.companionUrl ||
+                                    (gciToolsetEnabled ? "http://127.0.0.1:4534" : "")
+                                  )
+                                    .trim()
+                                    .replace(/\/+$/, "");
+                                  const base =
+                                    rawBase === "same-origin" && typeof window !== "undefined"
+                                      ? window.location.origin
+                                      : rawBase;
+                                  if (!base) return;
+                                  setGamifaiScanningTrigger(true);
+                                  try {
+                                    await fetch(`${base}/api/v1/gamifai/scan`, {
+                                      method: "POST",
+                                      headers: {
+                                        "Content-Type": "application/json",
+                                        ...companionAuthHeaders(serverConfig),
+                                      },
+                                      body: JSON.stringify({ fast: gamifaiTurboScan }),
+                                    });
+                                    const fresh = await fetchGamifaiStatus(
+                                      !serverConfig.companionUrl && gciToolsetEnabled
+                                        ? { ...serverConfig, companionUrl: "http://127.0.0.1:4534" }
+                                        : serverConfig
+                                    );
+                                    setGamifaiStatus(fresh);
+                                  } catch {
+                                    // ignore transient error
+                                  } finally {
+                                    setGamifaiScanningTrigger(false);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-50"
+                              >
+                                {gamifaiScanningTrigger || gamifaiStatus.scanning
+                                  ? "Scanning…"
+                                  : "Scan Full Library"}
+                              </button>
+                              <label className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-white/[0.08]">
+                                <input
+                                  type="checkbox"
+                                  checked={gamifaiTurboScan}
+                                  onChange={(e) => setGamifaiTurboScan(e.target.checked)}
+                                  className="h-3 w-3 accent-cyan-400"
+                                />
+                                <span>Turbo 4×</span>
+                              </label>
+                            </>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-zinc-400/25 bg-white/[0.04] px-2 py-0.5 text-zinc-300">
+                              <Sparkles className="h-3 w-3 text-violet-300" />
+                              {(() => {
+                                const cachedCount = getCachedGamifaiProfileCount();
+                                return cachedCount > 0
+                                  ? `Companion offline — ${cachedCount.toLocaleString()} cached profiles`
+                                  : "Companion offline — using cached profiles";
+                              })()}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="py-3.5">
                   <div className="mb-2 flex items-center justify-between text-xs">
                     <label htmlFor="settings-automix-duration" className="font-semibold text-zinc-200">
                       FlowMix Crossfade Duration
@@ -2595,6 +2935,19 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                           companionConnected ? " · Gamify Link Online" : ""
                         }`}
                   </div>
+                  {!serverConfig.localOnlyMode &&
+                    isInsecureRemoteCompanionUrl(serverConfig.companionUrl) && (
+                      <div
+                        role="status"
+                        data-testid="settings-insecure-companion-warning"
+                        className="mt-2 flex items-start gap-2 rounded-lg border border-amber-400/25 bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] leading-snug text-amber-200"
+                      >
+                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <span>
+                          Gamify Link is using plain HTTP on a non-local host. Place it behind an HTTPS reverse proxy to protect session tokens in transit.
+                        </span>
+                      </div>
+                    )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {nativeBridge.platform !== "web" && !serverConfig.localOnlyMode && (
@@ -3419,236 +3772,30 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
               )}
             </section>
 
-            {/* 8. Plugin-Gated External Bridges (only shown when installed & enabled via Plugins) */}
-            {(() => {
-              const spotidromePluginEnabled = gamifyPluginRegistry.isPluginEnabled("spotidrome");
-              const jamidromePluginEnabled = gamifyPluginRegistry.isPluginEnabled("jamidrome");
-              if (!spotidromePluginEnabled && !jamidromePluginEnabled) {
-                return (
-                  <section
-                    className={`gamify-settings-card space-y-2.5 rounded-2xl p-4 sm:p-5 ${
-                      !isSectionVisible("integrations") ? "hidden" : ""
-                    }`}
-                  >
-                    <SectionHeading
-                      icon={<Plug className="h-3.5 w-3.5" />}
-                      title="Plugin Bridges"
-                      badge={<span className="text-[10px] font-medium text-zinc-500">Optional Plugins</span>}
-                    />
-                    <p className="text-xs leading-relaxed text-zinc-400">
-                      External bridge integrations are managed as optional plugins. Install or enable a
-                      bridge plugin in <span className="font-semibold text-zinc-200">Plugins</span> to
-                      configure its connection here.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setActiveSection("plugins")}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/[0.12]"
-                    >
-                      Open Plugins →
-                    </button>
-                  </section>
-                );
-              }
-              return (
+            {/* 8. Plugin Bridges (managed via Gamify API v2 Plugins) */}
             <section
-              className={`gamify-settings-card space-y-3.5 rounded-2xl p-4 sm:p-5 ${
+              className={`gamify-settings-card space-y-2.5 rounded-2xl p-4 sm:p-5 ${
                 !isSectionVisible("integrations") ? "hidden" : ""
               }`}
             >
               <SectionHeading
                 icon={<Plug className="h-3.5 w-3.5" />}
-                title="Active Plugin Bridges"
-                badge={<span className="text-[10px] font-medium text-zinc-500">Loaded via Plugins</span>}
+                title="Plugin Bridges"
+                badge={<span className="text-[10px] font-medium text-zinc-500">Optional Plugins</span>}
               />
-
-              {/* SpotiDrome (Plugin-Gated) */}
-              {spotidromePluginEnabled && (
-              <div className="gamify-settings-inset space-y-3 rounded-xl p-3.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-white">SpotiDrome</div>
-                    <div className="text-[11px] text-zinc-400">
-                      Routes Discover / YouTube Music downloads &amp; tracked playlists to SpotiDrome
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={spotidromeConfig.enabled}
-                    aria-label="Enable SpotiDrome backend"
-                    onClick={() => updateSpotiDromeConfig({ enabled: !spotidromeConfig.enabled })}
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition ${
-                      spotidromeConfig.enabled
-                        ? "border-violet-400/50 bg-violet-500"
-                        : "border-white/15 bg-white/15"
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                        spotidromeConfig.enabled ? "translate-x-6" : "translate-x-1"
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {spotidromeConfig.enabled && (
-                  <div className="space-y-2.5 border-t border-white/[0.07] pt-3">
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <input
-                        type="url"
-                        value={spotidromeConfig.url}
-                        onChange={(e) => {
-                          updateSpotiDromeConfig({ url: e.target.value });
-                          setSpotiTestState({ status: "idle" });
-                        }}
-                        placeholder="https://spotidrome.example/api"
-                        aria-label="SpotiDrome URL"
-                        className="gamify-settings-input min-h-[42px] w-full rounded-xl px-3 text-xs outline-none placeholder:text-zinc-500"
-                      />
-                      <input
-                        type="password"
-                        value={spotidromeConfig.apiKey}
-                        onChange={(e) => {
-                          updateSpotiDromeConfig({ apiKey: e.target.value });
-                          setSpotiTestState({ status: "idle" });
-                        }}
-                        placeholder="API Key (Bearer / X-API-Key)"
-                        aria-label="SpotiDrome API Key"
-                        className="gamify-settings-input min-h-[42px] w-full rounded-xl px-3 text-xs outline-none placeholder:text-zinc-500"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        disabled={!spotidromeConfig.url.trim() || spotiTestState.status === "testing"}
-                        onClick={async () => {
-                          setSpotiTestState({ status: "testing" });
-                          const res = await testSpotiDromeConnection(spotidromeConfig);
-                          if (!mountedRef.current) return;
-                          setSpotiTestState(
-                            res.ok
-                              ? {
-                                  status: "ok",
-                                  message: res.username
-                                    ? `Connected as ${res.username}`
-                                    : "Connected to SpotiDrome",
-                                }
-                              : { status: "error", message: res.error || "Connection failed" }
-                          );
-                        }}
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.06] px-3.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/[0.12] disabled:opacity-40"
-                      >
-                        {spotiTestState.status === "testing" ? "Testing…" : "Test Connection"}
-                      </button>
-                      {spotiTestState.status === "ok" && (
-                        <span className="text-[11px] font-semibold text-emerald-300">
-                          {spotiTestState.message}
-                        </span>
-                      )}
-                      {spotiTestState.status === "error" && (
-                        <span className="text-[11px] font-semibold text-rose-300">
-                          {spotiTestState.message}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-              )}
-
-              {/* Jamidrome (Plugin-Gated) */}
-              {jamidromePluginEnabled && (
-              <div className="gamify-settings-inset space-y-3 rounded-xl p-3.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-white">Jamidrome</div>
-                    <div className="text-[11px] text-zinc-400">
-                      Adds a Jamidrome room panel to Connect &amp; Jam (queue, upvotes, vote-to-skip)
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={jamidromeConfig.enabled}
-                    aria-label="Enable Jamidrome backend"
-                    onClick={() => updateJamidromeConfig({ enabled: !jamidromeConfig.enabled })}
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition ${
-                      jamidromeConfig.enabled
-                        ? "border-violet-400/50 bg-violet-500"
-                        : "border-white/15 bg-white/15"
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                        jamidromeConfig.enabled ? "translate-x-6" : "translate-x-1"
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {jamidromeConfig.enabled && (
-                  <div className="space-y-2.5 border-t border-white/[0.07] pt-3">
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <input
-                        type="url"
-                        value={jamidromeConfig.url}
-                        onChange={(e) => {
-                          updateJamidromeConfig({ url: e.target.value });
-                          setJamiTestState({ status: "idle" });
-                        }}
-                        placeholder="https://jam.example/api"
-                        aria-label="Jamidrome URL"
-                        className="gamify-settings-input min-h-[42px] w-full rounded-xl px-3 text-xs outline-none placeholder:text-zinc-500"
-                      />
-                      <input
-                        type="password"
-                        value={jamidromeConfig.apiKey}
-                        onChange={(e) => {
-                          updateJamidromeConfig({ apiKey: e.target.value });
-                          setJamiTestState({ status: "idle" });
-                        }}
-                        placeholder="API Key (optional for guest)"
-                        aria-label="Jamidrome API Key"
-                        className="gamify-settings-input min-h-[42px] w-full rounded-xl px-3 text-xs outline-none placeholder:text-zinc-500"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        disabled={!jamidromeConfig.url.trim() || jamiTestState.status === "testing"}
-                        onClick={async () => {
-                          setJamiTestState({ status: "testing" });
-                          const res = await testJamidromeConnection(jamidromeConfig);
-                          if (!mountedRef.current) return;
-                          setJamiTestState(
-                            res.ok
-                              ? { status: "ok", message: "Connected to Jamidrome" }
-                              : { status: "error", message: res.error || "Connection failed" }
-                          );
-                        }}
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.06] px-3.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/[0.12] disabled:opacity-40"
-                      >
-                        {jamiTestState.status === "testing" ? "Testing…" : "Test Connection"}
-                      </button>
-                      {jamiTestState.status === "ok" && (
-                        <span className="text-[11px] font-semibold text-emerald-300">
-                          {jamiTestState.message}
-                        </span>
-                      )}
-                      {jamiTestState.status === "error" && (
-                        <span className="text-[11px] font-semibold text-rose-300">
-                          {jamiTestState.message}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-              )}
+              <p className="text-xs leading-relaxed text-zinc-400">
+                External integrations are managed as optional declarative plugins. Install or enable a
+                plugin in <span className="font-semibold text-zinc-200">Plugins</span> to
+                configure its connection.
+              </p>
+              <button
+                type="button"
+                onClick={() => setActiveSection("plugins")}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/[0.12]"
+              >
+                Open Plugins →
+              </button>
             </section>
-              );
-            })()}
 
             {/* 8. Plugins & Extensions */}
             <section
@@ -3850,105 +3997,111 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                         plugin.installState === "installed" && plugin.builtin === false;
                       const isBusy = pluginActionBusyId === plugin.id;
                       const shortSha = plugin.sha256 ? plugin.sha256.slice(0, 12) : null;
+                      const hasExternalConfig =
+                        Boolean(plugin.externalService) ||
+                        Boolean(plugin.settingsSchema && plugin.settingsSchema.length > 0);
                       return (
                         <div
                           key={plugin.id}
-                          className="gamify-settings-inset flex items-start justify-between gap-3 rounded-xl p-3.5"
+                          className="gamify-settings-inset rounded-xl p-3.5"
                         >
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-semibold text-white">
-                                {plugin.name}
-                              </span>
-                              <span className="font-mono text-[10px] text-zinc-500">
-                                v{plugin.version}
-                              </span>
-                              <span
-                                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                                  isCompanion
-                                    ? "border border-sky-400/25 bg-sky-500/15 text-sky-300"
-                                    : "border border-violet-400/25 bg-violet-500/15 text-violet-300"
-                                }`}
-                              >
-                                {isCompanion ? "Companion" : "Built-in"}
-                              </span>
-                              {plugin.origin && (
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-semibold text-white">
+                                  {plugin.name}
+                                </span>
+                                <span className="font-mono text-[10px] text-zinc-500">
+                                  v{plugin.version}
+                                </span>
                                 <span
                                   className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                                    plugin.origin === "official"
-                                      ? "border border-emerald-400/25 bg-emerald-500/15 text-emerald-300"
-                                      : "border border-amber-400/25 bg-amber-500/15 text-amber-300"
+                                    isCompanion
+                                      ? "border border-sky-400/25 bg-sky-500/15 text-sky-300"
+                                      : "border border-violet-400/25 bg-violet-500/15 text-violet-300"
                                   }`}
                                 >
-                                  {plugin.origin === "official" ? "Official" : "Custom"}
+                                  {isCompanion ? "Companion" : "Built-in"}
                                 </span>
+                                {plugin.origin && (
+                                  <span
+                                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                                      plugin.origin === "official"
+                                        ? "border border-emerald-400/25 bg-emerald-500/15 text-emerald-300"
+                                        : "border border-amber-400/25 bg-amber-500/15 text-amber-300"
+                                    }`}
+                                  >
+                                    {plugin.origin === "official" ? "Official" : "Custom"}
+                                  </span>
+                                )}
+                                {shortSha && (
+                                  <span
+                                    title={`SHA-256: ${plugin.sha256}`}
+                                    className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                                  >
+                                    <ShieldCheck className="h-2.5 w-2.5 text-emerald-300" />
+                                    {shortSha}…
+                                  </span>
+                                )}
+                              </div>
+                              {plugin.description && (
+                                <p className="text-[11px] leading-relaxed text-zinc-400">
+                                  {plugin.description}
+                                </p>
                               )}
-                              {shortSha && (
-                                <span
-                                  title={`SHA-256: ${plugin.sha256}`}
-                                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
-                                >
-                                  <ShieldCheck className="h-2.5 w-2.5 text-emerald-300" />
-                                  {shortSha}…
-                                </span>
+                              {plugin.capabilities && plugin.capabilities.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {plugin.capabilities.map((cap) => (
+                                    <span
+                                      key={cap}
+                                      className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                                    >
+                                      {cap}
+                                    </span>
+                                  ))}
+                                </div>
                               )}
                             </div>
-                            {plugin.description && (
-                              <p className="text-[11px] leading-relaxed text-zinc-400">
-                                {plugin.description}
-                              </p>
-                            )}
-                            {plugin.capabilities && plugin.capabilities.length > 0 && (
-                              <div className="flex flex-wrap gap-1 pt-0.5">
-                                {plugin.capabilities.map((cap) => (
-                                  <span
-                                    key={cap}
-                                    className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
-                                  >
-                                    {cap}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                            {isRemovable && serverConfig.companionUrl?.trim() && (
+                            <div className="flex shrink-0 items-center gap-2 pt-0.5">
+                              {isRemovable && serverConfig.companionUrl?.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleUninstallPlugin(plugin.id, plugin.name)}
+                                  title={`Uninstall ${plugin.name}`}
+                                  aria-label={`Uninstall ${plugin.name}`}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-rose-400/25 bg-rose-500/10 text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                                >
+                                  {isBusy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleUninstallPlugin(plugin.id, plugin.name)}
-                                title={`Uninstall ${plugin.name}`}
-                                aria-label={`Uninstall ${plugin.name}`}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-rose-400/25 bg-rose-500/10 text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
-                              >
-                                {isBusy ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={enabled}
-                              aria-label={`Toggle ${plugin.name}`}
-                              onClick={() => {
-                                gamifyPluginRegistry.setPluginEnabled(plugin.id, !enabled);
-                              }}
-                              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition ${
-                                enabled
-                                  ? "border-violet-400/50 bg-violet-500"
-                                  : "border-white/15 bg-white/15"
-                              }`}
-                            >
-                              <span
-                                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                                  enabled ? "translate-x-6" : "translate-x-1"
+                                role="switch"
+                                aria-checked={enabled}
+                                aria-label={`Toggle ${plugin.name}`}
+                                onClick={() => {
+                                  gamifyPluginRegistry.setPluginEnabled(plugin.id, !enabled);
+                                }}
+                                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition ${
+                                  enabled
+                                    ? "border-violet-400/50 bg-violet-500"
+                                    : "border-white/15 bg-white/15"
                                 }`}
-                              />
-                            </button>
+                              >
+                                <span
+                                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                                    enabled ? "translate-x-6" : "translate-x-1"
+                                  }`}
+                                />
+                              </button>
+                            </div>
                           </div>
+                          {hasExternalConfig && <ExternalPluginSettingsForm plugin={plugin} />}
                         </div>
                       );
                     })}

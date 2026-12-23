@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Ban,
@@ -21,9 +21,11 @@ import {
   Sparkles,
   Tag,
   TrendingUp,
+  Upload,
   User,
   Wrench,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   getLocalPlaylistsAccountKey,
   loadLocalPlaylists,
@@ -50,7 +52,9 @@ import {
   deriveEnergyCurveFromDna,
   filterPlayHistoryByRange,
   getPlayHistory,
+  importExternalListeningHistory,
   STATS_TIME_RANGE_LABELS,
+  type ImportedHistorySummary,
   type PlayHistoryEvent,
   type PlayServerType,
   type StatsTimeRange,
@@ -159,6 +163,10 @@ export function ListeningStatsView() {
   const [savingRecapPlaylist, setSavingRecapPlaylist] = useState(false);
   const [skipTick, setSkipTick] = useState(0);
   const [energyTick, setEnergyTick] = useState(0);
+  const [historyTick, setHistoryTick] = useState(0);
+  const [importingHistory, setImportingHistory] = useState(false);
+  const [lastImportSummary, setLastImportSummary] = useState<ImportedHistorySummary | null>(null);
+  const historyFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const u1 = subscribeSkipMemory(() => setSkipTick((n) => n + 1));
@@ -169,7 +177,7 @@ export function ListeningStatsView() {
     };
   }, []);
 
-  const allHistory = useMemo(() => getPlayHistory(), [tracks.length]);
+  const allHistory = useMemo(() => getPlayHistory(), [tracks.length, historyTick]);
   const rangeHistory = useMemo(
     () => filterPlayHistoryByRange(allHistory, timeRange),
     [allHistory, timeRange]
@@ -338,6 +346,40 @@ export function ListeningStatsView() {
       notify(`Exported ${recap.title} PNG card`, { tone: "success" });
     } else {
       notify("PNG export is unavailable in this browser environment.", { tone: "warning" });
+    }
+  };
+
+  const handleImportExternalHistory = async (files: File[]) => {
+    if (IS_GAMIFY_LITE || files.length === 0 || importingHistory) return;
+    setImportingHistory(true);
+    try {
+      const prevRangeCount = rangeHistory.length;
+      const summary = await importExternalListeningHistory(files, tracks);
+      setLastImportSummary(summary);
+      setHistoryTick((n) => n + 1);
+      if (summary.importedCount > 0) {
+        if (
+          timeRange !== "all" &&
+          filterPlayHistoryByRange(getPlayHistory(), timeRange).length <= prevRangeCount
+        ) {
+          setTimeRange("all");
+        }
+        notify(
+          `Imported ${summary.importedCount.toLocaleString()} plays (${summary.matchedCatalogCount.toLocaleString()} matched catalog)`,
+          { tone: "success" }
+        );
+      } else {
+        notify(
+          summary.dedupedSkippedCount > 0
+            ? `All ${summary.dedupedSkippedCount} plays were already imported (deduplicated).`
+            : "No valid Spotify GDPR JSON or Last.fm CSV plays found in selected file(s).",
+          { tone: "warning" }
+        );
+      }
+    } catch {
+      notify("Failed to import listening history file(s).", { tone: "warning" });
+    } finally {
+      setImportingHistory(false);
     }
   };
 
@@ -672,6 +714,35 @@ export function ListeningStatsView() {
               ))}
             </div>
 
+            {!IS_GAMIFY_LITE && (
+              <>
+                <input
+                  ref={historyFileInputRef}
+                  type="file"
+                  multiple
+                  accept=".json,.csv"
+                  data-testid="stats-import-history-input"
+                  className="hidden"
+                  onChange={(e) => {
+                    const picked = e.target.files ? Array.from(e.target.files) : [];
+                    e.target.value = "";
+                    void handleImportExternalHistory(picked);
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="stats-import-history-btn"
+                  disabled={importingHistory}
+                  onClick={() => historyFileInputRef.current?.click()}
+                  title="Import Spotify GDPR Streaming_History_Audio_*.json or Last.fm CSV exports"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-semibold text-zinc-100 transition hover:bg-white/[0.12] disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5 text-violet-300" />
+                  {importingHistory ? "Importing…" : "Import Spotify / Last.fm"}
+                </button>
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => setWrappedOpen(true)}
@@ -682,6 +753,31 @@ export function ListeningStatsView() {
             </button>
           </div>
         </div>
+
+        {!IS_GAMIFY_LITE && lastImportSummary && (
+          <div
+            data-testid="stats-import-summary"
+            className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-100"
+          >
+            <span>
+              Imported <strong>{lastImportSummary.importedCount.toLocaleString()}</strong> plays (
+              {lastImportSummary.matchedCatalogCount.toLocaleString()} matched library ·{" "}
+              {lastImportSummary.unmatchedHistoricalCount.toLocaleString()} historical ·{" "}
+              {lastImportSummary.dedupedSkippedCount.toLocaleString()} deduped
+              {lastImportSummary.filteredShortPlays > 0
+                ? ` · ${lastImportSummary.filteredShortPlays.toLocaleString()} <30s skipped`
+                : ""}
+              )
+            </span>
+            <button
+              type="button"
+              onClick={() => setLastImportSummary(null)}
+              className="rounded px-2 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/20"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* 3-Tab Navigation */}
         <div

@@ -117,6 +117,11 @@ struct JamRoomRuntime {
     last_activity_at: Instant,
     host_disconnected_at: Option<Instant>,
     subscribers: HashMap<Uuid, JamSubscriber>,
+    vote_skip_enabled: bool,
+    cached_lyrics_track_id: Option<String>,
+    cached_lyrics_synced: bool,
+    cached_lyrics_lines: Vec<JamLyricLine>,
+    cached_lyrics_source: String,
 }
 
 impl JamRoomRuntime {
@@ -201,6 +206,104 @@ pub struct CreateJamResponse {
     pub qr_payload: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JamLyricLine {
+    pub time_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JamLyricsPayload {
+    pub room_code: String,
+    pub track_id: Option<String>,
+    pub synced: bool,
+    pub lines: Vec<JamLyricLine>,
+    pub source: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishJamLyricsRequest {
+    pub track_id: String,
+    #[serde(default)]
+    pub synced: bool,
+    pub lines: Vec<JamLyricLine>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetVoteSkipConfigRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub participant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoteSkipConfigResponse {
+    pub room_code: String,
+    pub vote_skip_enabled: bool,
+    pub active_voters: usize,
+    pub threshold: usize,
+    #[serde(default)]
+    pub voted: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub skip_voter_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_track_id: Option<String>,
+}
+
+/// Computes the 50% Vote-to-Skip threshold: `skip_voter_ids.len() * 2 >= active_member_count.max(2)`.
+pub fn vote_skip_threshold(active_member_count: usize) -> usize {
+    active_member_count.max(2).div_ceil(2)
+}
+
+/// Parses standard `[mm:ss.xx]` or `[mm:ss.xxx]` LRC lines into sorted `JamLyricLine` entries.
+pub fn parse_lrc_lines(raw_lrc: &str) -> Vec<JamLyricLine> {
+    let mut lines = Vec::new();
+    for raw_line in raw_lrc.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut rest = trimmed;
+        let mut timestamps: Vec<u64> = Vec::new();
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..end];
+            if let Some((min_s, sec_s)) = tag.split_once(':') {
+                if let (Ok(mins), Ok(secs)) = (min_s.parse::<u64>(), sec_s.parse::<f64>()) {
+                    if secs.is_finite() && secs >= 0.0 {
+                        timestamps.push(mins * 60_000 + (secs * 1000.0).round() as u64);
+                    }
+                }
+            }
+            rest = &rest[end + 1..];
+        }
+        let text = rest.trim();
+        if text.is_empty() || timestamps.is_empty() {
+            continue;
+        }
+        for ts in timestamps {
+            lines.push(JamLyricLine {
+                time_ms: ts,
+                text: text.to_string(),
+            });
+        }
+    }
+    lines.sort_by_key(|l| l.time_ms);
+    lines
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicJamSummary {
@@ -212,6 +315,7 @@ pub struct PublicJamSummary {
     pub is_playing: bool,
     pub current_track: Option<JamTrackRef>,
     pub permissions: JamPermissions,
+    pub vote_skip_enabled: bool,
     pub expires_in_secs: u64,
 }
 
@@ -442,6 +546,11 @@ impl JamManager {
                 last_activity_at: now,
                 host_disconnected_at: None,
                 subscribers: HashMap::new(),
+                vote_skip_enabled: true,
+                cached_lyrics_track_id: None,
+                cached_lyrics_synced: false,
+                cached_lyrics_lines: Vec::new(),
+                cached_lyrics_source: "none".to_string(),
             },
         );
 
@@ -475,6 +584,7 @@ impl JamManager {
             is_playing: room.session.is_playing,
             current_track: room.session.current_track.clone(),
             permissions: room.session.permissions,
+            vote_skip_enabled: room.vote_skip_enabled,
             expires_in_secs,
         })
     }
@@ -927,6 +1037,12 @@ impl JamManager {
                     ));
                 }
                 return Ok((pid.clone(), false));
+            }
+            // M7: Do NOT trust caller-supplied x-jam-participant-id or collapse to an active guest
+            // when authenticating with the shared guest_invite_token. Post-join actions require
+            // the guest's unique participant_token issued by /join.
+            if constant_time_eq(&tok, &room.guest_invite_token) {
+                return Ok(("guest-invite".to_string(), false));
             }
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -1730,6 +1846,10 @@ impl JamManager {
                                     room.session.position_ms = 0;
                                     room.session.is_playing = true;
                                     room.session.skip_voter_ids.clear();
+                                    room.cached_lyrics_track_id = None;
+                                    room.cached_lyrics_lines.clear();
+                                    room.cached_lyrics_synced = false;
+                                    room.cached_lyrics_source = "none".to_string();
                                     room.session.anchor_server_ts_ms =
                                         Utc::now().timestamp_millis();
 
@@ -2010,6 +2130,11 @@ impl JamManager {
                                         stream_url,
                                     });
                                     room.session.position_ms = 0;
+                                    room.session.skip_voter_ids.clear();
+                                    room.cached_lyrics_track_id = None;
+                                    room.cached_lyrics_lines.clear();
+                                    room.cached_lyrics_synced = false;
+                                    room.cached_lyrics_source = "none".to_string();
                                 } else if let Some(pos) = position_ms {
                                     room.session.position_ms = pos;
                                 }
@@ -2088,6 +2213,10 @@ impl JamManager {
                                     room.session.is_playing = false;
                                 }
                                 room.session.skip_voter_ids.clear();
+                                room.cached_lyrics_track_id = None;
+                                room.cached_lyrics_lines.clear();
+                                room.cached_lyrics_synced = false;
+                                room.cached_lyrics_source = "none".to_string();
                                 room.session.anchor_server_ts_ms = Utc::now().timestamp_millis();
                                 CmdOutcome::BroadcastSync(
                                     room.sync_message(),
@@ -2096,7 +2225,12 @@ impl JamManager {
                             }
                         }
                         JamCommandAction::VoteSkip => {
-                            if !is_host && !perms.guest_can_vote {
+                            if !room.vote_skip_enabled {
+                                CmdOutcome::SenderError(
+                                    "vote_skip_disabled",
+                                    "Host has disabled vote-to-skip".into(),
+                                )
+                            } else if !is_host && !perms.guest_can_vote {
                                 CmdOutcome::SenderError(
                                     "forbidden",
                                     "Host has disabled voting".into(),
@@ -2127,8 +2261,10 @@ impl JamManager {
                                     .skip_voter_ids
                                     .retain(|id| active_pids.contains(id.as_str()));
 
-                                let needed = (room.session.participants.len() / 2) + 1;
-                                if room.session.skip_voter_ids.len() >= needed {
+                                let active_member_count = room.session.participants.len();
+                                if room.session.skip_voter_ids.len() * 2
+                                    >= active_member_count.max(2)
+                                {
                                     if !room.session.queue.is_empty() {
                                         let q = room.session.queue.remove(0);
                                         let stream_url = if room.session.party_remote_only {
@@ -2156,6 +2292,10 @@ impl JamManager {
                                         room.session.is_playing = false;
                                     }
                                     room.session.skip_voter_ids.clear();
+                                    room.cached_lyrics_track_id = None;
+                                    room.cached_lyrics_lines.clear();
+                                    room.cached_lyrics_synced = false;
+                                    room.cached_lyrics_source = "none".to_string();
                                     room.session.anchor_server_ts_ms =
                                         Utc::now().timestamp_millis();
                                 }
@@ -3050,6 +3190,451 @@ pub async fn proxy_jam_media(
         .await
 }
 
+async fn optional_navidrome_user_for_jam(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<Option<NavidromeCredentials>, (StatusCode, String)> {
+    if state.auth.extract_credentials(headers).is_some() {
+        if extract_jam_token(headers, query_token).is_some() {
+            Ok(state.auth.verify_navidrome_user(headers).await.ok())
+        } else {
+            Ok(Some(state.auth.verify_navidrome_user(headers).await?))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+/// `GET /api/v1/jam/{code}/lyrics` — returns cached active-track synced lyrics for Jam guests,
+/// lazily fetching from LRCLIB when not yet cached.
+pub async fn get_jam_lyrics(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Query(query): Query<JamTokenQuery>,
+    headers: HeaderMap,
+) -> Result<Json<JamLyricsPayload>, (StatusCode, String)> {
+    let nav_user = optional_navidrome_user_for_jam(&state, &headers, query.token.as_deref()).await?;
+    let clean_code = code.trim().to_ascii_uppercase();
+    let (current_track, cached) = {
+        let guard = state.jam.rooms.read().await;
+        let room = guard
+            .get(&clean_code)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "Jam room not found".to_string()))?;
+        let _ = JamManager::resolve_http_caller(
+            room,
+            &headers,
+            query.token.as_deref(),
+            nav_user.as_ref(),
+        )?;
+        let cur = room.session.current_track.clone();
+        let hit = cur.as_ref().and_then(|t| {
+            if room.cached_lyrics_track_id.as_deref() == Some(t.track_id.as_str()) {
+                Some(JamLyricsPayload {
+                    room_code: clean_code.clone(),
+                    track_id: Some(t.track_id.clone()),
+                    synced: room.cached_lyrics_synced,
+                    lines: room.cached_lyrics_lines.clone(),
+                    source: room.cached_lyrics_source.clone(),
+                })
+            } else {
+                None
+            }
+        });
+        (cur, hit)
+    };
+
+    if let Some(payload) = cached {
+        return Ok(Json(payload));
+    }
+
+    let Some(track) = current_track else {
+        return Ok(Json(JamLyricsPayload {
+            room_code: clean_code,
+            track_id: None,
+            synced: false,
+            lines: Vec::new(),
+            source: "none".to_string(),
+        }));
+    };
+
+    // Fetch from LRCLIB as fallback if host hasn't published lyrics yet
+    let mut lines: Vec<JamLyricLine> = Vec::new();
+    let mut synced = false;
+    let mut source = "none".to_string();
+
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        state
+            .http
+            .get("https://lrclib.net/api/get")
+            .header(
+                reqwest::header::USER_AGENT,
+                "Gamify/2.7.1 (https://music.nodemi.nl)",
+            )
+            .query(&[
+                ("track_name", track.title.as_str()),
+                ("artist_name", track.artist.as_str()),
+                ("album_name", track.album.as_str()),
+                ("duration", &track.duration_sec.to_string()),
+            ])
+            .send(),
+    )
+    .await
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(synced_lrc) = json
+                    .get("syncedLyrics")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let parsed = parse_lrc_lines(synced_lrc);
+                    if !parsed.is_empty() {
+                        lines = parsed;
+                        synced = true;
+                        source = "lrclib".to_string();
+                    }
+                } else if let Some(plain) = json
+                    .get("plainLyrics")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    lines = plain
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .enumerate()
+                        .map(|(i, text)| JamLyricLine {
+                            time_ms: (i as u64) * 4000,
+                            text: text.to_string(),
+                        })
+                        .collect();
+                    synced = false;
+                    source = "lrclib_plain".to_string();
+                }
+            }
+        }
+    }
+
+    {
+        let mut guard = state.jam.rooms.write().await;
+        if let Some(room) = guard.get_mut(&clean_code) {
+            if room
+                .session
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.track_id == track.track_id)
+            {
+                room.cached_lyrics_track_id = Some(track.track_id.clone());
+                room.cached_lyrics_synced = synced;
+                room.cached_lyrics_lines = lines.clone();
+                room.cached_lyrics_source = source.clone();
+            }
+        }
+    }
+
+    Ok(Json(JamLyricsPayload {
+        room_code: clean_code,
+        track_id: Some(track.track_id),
+        synced,
+        lines,
+        source,
+    }))
+}
+
+/// `POST /api/v1/jam/{code}/lyrics` — host pushes active-track synced lyrics to the room cache.
+pub async fn publish_jam_lyrics(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Query(query): Query<JamTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<PublishJamLyricsRequest>,
+) -> Result<Json<JamLyricsPayload>, (StatusCode, String)> {
+    let nav_user = optional_navidrome_user_for_jam(&state, &headers, query.token.as_deref()).await?;
+    let clean_code = code.trim().to_ascii_uppercase();
+    let mut guard = state.jam.rooms.write().await;
+    let room = guard
+        .get_mut(&clean_code)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Jam room not found".to_string()))?;
+    let (_, is_host) = JamManager::resolve_http_caller(
+        room,
+        &headers,
+        query.token.as_deref(),
+        nav_user.as_ref(),
+    )?;
+    if !is_host {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only the Jam host can publish synced lyrics".to_string(),
+        ));
+    }
+    let lines: Vec<JamLyricLine> = req.lines.into_iter().take(500).collect();
+    let source = req
+        .source
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "host".to_string());
+    room.cached_lyrics_track_id = Some(req.track_id.clone());
+    room.cached_lyrics_synced = req.synced;
+    room.cached_lyrics_lines = lines.clone();
+    room.cached_lyrics_source = source.clone();
+    room.last_activity_at = Instant::now();
+
+    Ok(Json(JamLyricsPayload {
+        room_code: clean_code,
+        track_id: Some(req.track_id),
+        synced: req.synced,
+        lines,
+        source,
+    }))
+}
+
+/// `GET /api/v1/jam/{code}/vote-skip` — returns host vote-skip toggle state & live 50% threshold.
+pub async fn get_jam_vote_skip_config(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Query(query): Query<JamTokenQuery>,
+    headers: HeaderMap,
+) -> Result<Json<VoteSkipConfigResponse>, (StatusCode, String)> {
+    let nav_user = optional_navidrome_user_for_jam(&state, &headers, query.token.as_deref()).await?;
+    let clean_code = code.trim().to_ascii_uppercase();
+    let guard = state.jam.rooms.read().await;
+    let room = guard
+        .get(&clean_code)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Jam room not found".to_string()))?;
+    let (caller_pid, _) = JamManager::resolve_http_caller(
+        room,
+        &headers,
+        query.token.as_deref(),
+        nav_user.as_ref(),
+    )?;
+    let threshold = vote_skip_threshold(room.session.participants.len());
+    let voted = room.session.skip_voter_ids.iter().any(|id| id == &caller_pid);
+    Ok(Json(VoteSkipConfigResponse {
+        room_code: clean_code,
+        vote_skip_enabled: room.vote_skip_enabled,
+        active_voters: room.session.skip_voter_ids.len(),
+        threshold,
+        voted,
+        skipped: false,
+        skip_voter_ids: room.session.skip_voter_ids.clone(),
+        current_track_id: room
+            .session
+            .current_track
+            .as_ref()
+            .map(|t| t.track_id.clone()),
+    }))
+}
+
+/// `POST /api/v1/jam/{code}/vote-skip` —
+/// - When `{"enabled": bool}` is supplied: host-only config toggle (`403 FORBIDDEN` for guests).
+/// - When body is empty or `{}` (no `enabled` field): accessible to valid room guests &
+///   participants to cast/toggle their 50% Vote-to-Skip vote over HTTP, advancing playback and
+///   broadcasting `JamStateSync` to the host and all subscribers once threshold is met.
+pub async fn set_jam_vote_skip_config(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Query(query): Query<JamTokenQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<VoteSkipConfigResponse>, (StatusCode, String)> {
+    let trimmed_body = std::str::from_utf8(&body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid UTF-8 request body".to_string()))?
+        .trim();
+    let req: SetVoteSkipConfigRequest = if trimmed_body.is_empty() {
+        SetVoteSkipConfigRequest::default()
+    } else {
+        serde_json::from_str(trimmed_body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")))?
+    };
+
+    let nav_user = optional_navidrome_user_for_jam(&state, &headers, query.token.as_deref()).await?;
+    let clean_code = code.trim().to_ascii_uppercase();
+    let max_participants = state.jam.config().max_participants_per_room;
+
+    let (resp, sync_msg, targets) = {
+        let mut guard = state.jam.rooms.write().await;
+        let room = guard
+            .get_mut(&clean_code)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "Jam room not found".to_string()))?;
+        let (caller_pid, is_host) = JamManager::resolve_http_caller(
+            room,
+            &headers,
+            query.token.as_deref(),
+            nav_user.as_ref(),
+        )?;
+
+        if let Some(enabled) = req.enabled {
+            if !is_host {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Only the Jam host can toggle vote-to-skip".to_string(),
+                ));
+            }
+            room.vote_skip_enabled = enabled;
+            if !enabled {
+                room.session.skip_voter_ids.clear();
+            }
+            room.last_activity_at = Instant::now();
+            let threshold = vote_skip_threshold(room.session.participants.len());
+            let voted = room.session.skip_voter_ids.iter().any(|id| id == &caller_pid);
+            let resp = VoteSkipConfigResponse {
+                room_code: clean_code.clone(),
+                vote_skip_enabled: room.vote_skip_enabled,
+                active_voters: room.session.skip_voter_ids.len(),
+                threshold,
+                voted,
+                skipped: false,
+                skip_voter_ids: room.session.skip_voter_ids.clone(),
+                current_track_id: room
+                    .session
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.track_id.clone()),
+            };
+            (resp, room.sync_message(), room.subscriber_targets())
+        } else {
+            // M7: Guest / participant vote-to-skip action requires a per-guest participant_token
+            // (never accept shared guest_invite_token or caller-supplied req.participant_id).
+            if caller_pid == "guest-invite" {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Join the Jam room first to receive a guest participant session before voting"
+                        .to_string(),
+                ));
+            }
+            if !room.vote_skip_enabled {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Host has disabled vote-to-skip".to_string(),
+                ));
+            }
+            if !is_host && !room.session.permissions.guest_can_vote {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Host has disabled voting".to_string(),
+                ));
+            }
+            if room.session.current_track.is_none() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "No track is currently playing".to_string(),
+                ));
+            }
+
+            // Ensure HTTP-joined participant whose WS dropped momentarily is still counted on roster
+            if !room
+                .session
+                .participants
+                .iter()
+                .any(|p| p.participant_id == caller_pid)
+                && !room.revoked_participant_ids.contains(&caller_pid)
+                && room.session.participants.len() < max_participants
+            {
+                let display_name = room
+                    .participant_display_names
+                    .get(&caller_pid)
+                    .cloned()
+                    .unwrap_or_else(|| "Guest".to_string());
+                let pid_is_guest =
+                    !caller_pid.starts_with("user-") && !caller_pid.starts_with("host-");
+                room.session.participants.push(JamParticipant {
+                    participant_id: caller_pid.clone(),
+                    display_name,
+                    is_guest: pid_is_guest && !is_host,
+                    is_host,
+                    joined_at: Utc::now().timestamp_millis(),
+                });
+            }
+
+            let mut voted = false;
+            if let Some(pos) = room
+                .session
+                .skip_voter_ids
+                .iter()
+                .position(|id| id == &caller_pid)
+            {
+                room.session.skip_voter_ids.remove(pos);
+            } else {
+                room.session.skip_voter_ids.push(caller_pid.clone());
+                voted = true;
+            }
+
+            let active_pids: HashSet<&str> = room
+                .session
+                .participants
+                .iter()
+                .map(|p| p.participant_id.as_str())
+                .collect();
+            room.session
+                .skip_voter_ids
+                .retain(|id| active_pids.contains(id.as_str()));
+
+            let active_member_count = room.session.participants.len();
+            let mut skipped = false;
+            if room.session.skip_voter_ids.len() * 2 >= active_member_count.max(2) {
+                if !room.session.queue.is_empty() {
+                    let q = room.session.queue.remove(0);
+                    let stream_url = if room.session.party_remote_only {
+                        None
+                    } else {
+                        Some(format!(
+                            "/api/v1/jam/{clean_code}/media/{}?kind=stream",
+                            q.track_id
+                        ))
+                    };
+                    room.session.current_track = Some(JamTrackRef {
+                        track_id: q.track_id,
+                        title: q.title,
+                        artist: q.artist,
+                        album: q.album,
+                        duration_sec: q.duration_sec,
+                        cover_url: q.cover_url,
+                        stream_url,
+                    });
+                    room.session.position_ms = 0;
+                    room.session.is_playing = true;
+                } else {
+                    room.session.current_track = None;
+                    room.session.position_ms = 0;
+                    room.session.is_playing = false;
+                }
+                room.session.skip_voter_ids.clear();
+                room.cached_lyrics_track_id = None;
+                room.cached_lyrics_lines.clear();
+                room.cached_lyrics_synced = false;
+                room.cached_lyrics_source = "none".to_string();
+                room.session.anchor_server_ts_ms = Utc::now().timestamp_millis();
+                skipped = true;
+                voted = false;
+            }
+
+            room.last_activity_at = Instant::now();
+            let threshold = vote_skip_threshold(room.session.participants.len());
+            let resp = VoteSkipConfigResponse {
+                room_code: clean_code.clone(),
+                vote_skip_enabled: room.vote_skip_enabled,
+                active_voters: room.session.skip_voter_ids.len(),
+                threshold,
+                voted,
+                skipped,
+                skip_voter_ids: room.session.skip_voter_ids.clone(),
+                current_track_id: room
+                    .session
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.track_id.clone()),
+            };
+            (resp, room.sync_message(), room.subscriber_targets())
+        }
+    };
+
+    for target in &targets {
+        target.send_msg(&sync_msg);
+    }
+    Ok(Json(resp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3390,6 +3975,295 @@ mod tests {
         match msg {
             OutboundFrame::Text(t) => assert!(t.contains("host_timeout")),
             _ => panic!("expected host_timeout message"),
+        }
+    }
+
+    #[test]
+    fn vote_skip_threshold_and_lrc_parser() {
+        assert_eq!(vote_skip_threshold(1), 1);
+        assert_eq!(vote_skip_threshold(2), 1);
+        assert_eq!(vote_skip_threshold(3), 2);
+        assert_eq!(vote_skip_threshold(4), 2);
+        assert_eq!(vote_skip_threshold(5), 3);
+
+        let lrc = "[00:12.50] First line\n[01:02.10][01:05.00] Chorus\n[ar:Artist]\n";
+        let parsed = parse_lrc_lines(lrc);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].time_ms, 12_500);
+        assert_eq!(parsed[0].text, "First line");
+        assert_eq!(parsed[1].time_ms, 62_100);
+        assert_eq!(parsed[1].text, "Chorus");
+        assert_eq!(parsed[2].time_ms, 65_000);
+    }
+
+    #[tokio::test]
+    async fn vote_skip_triggers_at_50_percent_and_resets_voters() {
+        let jam = JamManager::new(
+            JamConfig::default(),
+            shared_http_client(),
+            shared_http_client(),
+        );
+        let created = jam
+            .create_session(
+                test_creds(),
+                CreateJamRequest {
+                    host_device_id: "dev-host".into(),
+                    host_display_name: Some("Host".into()),
+                    party_remote_only: false,
+                    permissions: None,
+                },
+            )
+            .await
+            .unwrap();
+        let code = created.session.room_code.clone();
+
+        let (host_tx, _host_rx, _h_sd) = OutboundTx::new(32);
+        let (host_id, _, _) = jam
+            .join_ws_user(&code, "alice", "dev-host", "Host", Uuid::new_v4(), host_tx.clone(), None)
+            .await
+            .unwrap();
+        let (g1_tx, _g1_rx, _g1_sd) = OutboundTx::new(32);
+        let (g1_id, _) = jam
+            .verify_ws_guest(&code, &created.guest_token, "G1", Uuid::new_v4(), g1_tx.clone())
+            .await
+            .unwrap();
+        let (g2_tx, _g2_rx, _g2_sd) = OutboundTx::new(32);
+        let (g2_id, _) = jam
+            .verify_ws_guest(&code, &created.guest_token, "G2", Uuid::new_v4(), g2_tx.clone())
+            .await
+            .unwrap();
+
+        // Play track t1 and queue t2
+        jam.handle_ws_command(
+            &code,
+            &host_id,
+            true,
+            &host_tx,
+            RealtimeMessage::JamCommand {
+                room_code: code.clone(),
+                action: JamCommandAction::PlayNow,
+                track: Some(test_track("t1", "Track One")),
+                tracks: Some(vec![test_track("t2", "Track Two")]),
+                track_id: None,
+                item_id: None,
+                from_index: None,
+                to_index: None,
+                position_ms: None,
+                queue_locked: None,
+                permissions: None,
+                participant_id: None,
+            },
+        )
+        .await;
+
+        // 3 members => threshold is 2. First vote (1/3) does NOT skip yet.
+        jam.handle_ws_command(
+            &code,
+            &g1_id,
+            false,
+            &g1_tx,
+            RealtimeMessage::JamCommand {
+                room_code: code.clone(),
+                action: JamCommandAction::VoteSkip,
+                track: None,
+                tracks: None,
+                track_id: None,
+                item_id: None,
+                from_index: None,
+                to_index: None,
+                position_ms: None,
+                queue_locked: None,
+                permissions: None,
+                participant_id: None,
+            },
+        )
+        .await;
+        let summary = jam.get_public_summary(&code).await.unwrap();
+        assert_eq!(summary.current_track.as_ref().unwrap().track_id, "t1");
+
+        // Second vote (2/3 >= 50%) triggers skip to t2 and clears voters!
+        jam.handle_ws_command(
+            &code,
+            &g2_id,
+            false,
+            &g2_tx,
+            RealtimeMessage::JamCommand {
+                room_code: code.clone(),
+                action: JamCommandAction::VoteSkip,
+                track: None,
+                tracks: None,
+                track_id: None,
+                item_id: None,
+                from_index: None,
+                to_index: None,
+                position_ms: None,
+                queue_locked: None,
+                permissions: None,
+                participant_id: None,
+            },
+        )
+        .await;
+        let summary2 = jam.get_public_summary(&code).await.unwrap();
+        assert_eq!(summary2.current_track.as_ref().unwrap().track_id, "t2");
+    }
+
+    #[tokio::test]
+    async fn http_guest_vote_skip_advances_track_and_broadcasts_sync_to_host_ws() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let music_dir = tmp.path().join("music");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let state = crate::init_state(crate::CompanionConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            navidrome_url: "http://127.0.0.1:4533".to_string(),
+            audiomuse_url: "http://127.0.0.1:8000".to_string(),
+            music_dir,
+            data_dir,
+            allowed_users: None,
+            public_url: None,
+            max_concurrent_ingests: 2,
+            jam: JamConfig::default(),
+        })
+        .await
+        .unwrap();
+        let created = state
+            .jam
+            .create_session(
+                test_creds(),
+                CreateJamRequest {
+                    host_device_id: "host-dev".into(),
+                    host_display_name: Some("Alice".into()),
+                    party_remote_only: false,
+                    permissions: None,
+                },
+            )
+            .await
+            .unwrap();
+        let code = created.session.room_code.clone();
+
+        let (host_tx, mut host_rx, _host_sd) = OutboundTx::new(32);
+        let (host_id, _, _) = state
+            .jam
+            .join_ws_user(
+                &code,
+                "alice",
+                "host-dev",
+                "Alice",
+                Uuid::new_v4(),
+                host_tx.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let joined = state
+            .jam
+            .join_room(
+                &code,
+                JoinJamRequest {
+                    guest_token: Some(created.guest_token.clone()),
+                    display_name: Some("GuestBob".into()),
+                    device_id: Some("guest-dev-1".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(joined.is_guest);
+
+        state
+            .jam
+            .handle_ws_command(
+                &code,
+                &host_id,
+                true,
+                &host_tx,
+                RealtimeMessage::JamCommand {
+                    room_code: code.clone(),
+                    action: JamCommandAction::PlayNow,
+                    track: Some(test_track("t1", "Track One")),
+                    tracks: Some(vec![test_track("t2", "Track Two")]),
+                    track_id: None,
+                    item_id: None,
+                    from_index: None,
+                    to_index: None,
+                    position_ms: None,
+                    queue_locked: None,
+                    permissions: None,
+                    participant_id: None,
+                },
+            )
+            .await;
+
+        // Drain initial WS sync frames before guest casts HTTP vote
+        while host_rx.try_recv().is_ok() {}
+
+        // Guest reads cached lyrics using only guest participant token
+        let mut host_headers = HeaderMap::new();
+        host_headers.insert("x-jam-host-token", created.host_token.parse().unwrap());
+        let _ = publish_jam_lyrics(
+            State(state.clone()),
+            Path(code.clone()),
+            Query(JamTokenQuery { token: None }),
+            host_headers,
+            Json(PublishJamLyricsRequest {
+                track_id: "t1".into(),
+                synced: true,
+                lines: vec![JamLyricLine {
+                    time_ms: 2000,
+                    text: "Synced line".into(),
+                }],
+                source: Some("host".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let Json(guest_lyrics) = get_jam_lyrics(
+            State(state.clone()),
+            Path(code.clone()),
+            Query(JamTokenQuery {
+                token: Some(joined.participant_token.clone()),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert!(guest_lyrics.synced);
+        assert_eq!(guest_lyrics.lines.len(), 1);
+
+        // Guest casts HTTP POST /vote-skip (1 of 2 participants >= 50% -> skips t1 -> t2!)
+        let Json(vote_res) = set_jam_vote_skip_config(
+            State(state.clone()),
+            Path(code.clone()),
+            Query(JamTokenQuery {
+                token: Some(joined.participant_token),
+            }),
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(b"{}"),
+        )
+        .await
+        .unwrap();
+        assert!(vote_res.skipped);
+        assert_eq!(vote_res.active_voters, 0);
+        assert_eq!(vote_res.current_track_id.as_deref(), Some("t2"));
+
+        // Host's background WebSocket subscriber received JamStateSync with t2 and cleared skipVoterIds!
+        let frame = host_rx.try_recv().expect("host WS must receive JamStateSync");
+        if let OutboundFrame::Text(raw) = frame {
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["type"], "jam_state_sync");
+            assert_eq!(parsed["session"]["currentTrack"]["trackId"], "t2");
+            assert_eq!(
+                parsed["session"]["skipVoterIds"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0),
+                0
+            );
+        } else {
+            panic!("expected Text JamStateSync frame");
         }
     }
 }

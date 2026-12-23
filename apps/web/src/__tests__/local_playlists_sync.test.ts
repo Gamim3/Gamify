@@ -298,8 +298,9 @@ describe("v2.7.0-dev-4.2 Local-First Account-Synced Playlists & PlaylistDetail T
     expect(screen.getByText("Road Trip Classics")).toBeInTheDocument();
     expect(screen.queryByText("Navidrome Auto-Scanned 001.m3u")).not.toBeInTheDocument();
 
-    // Remove local copy -> hides from My Playlists WITHOUT touching server playlists in store
-    fireEvent.click(screen.getByRole("button", { name: /Remove Road Trip Classics/i }));
+    // Remove local copy via the card's ⋯ overflow menu -> hides from My Playlists WITHOUT touching server playlists in store
+    fireEvent.click(screen.getByRole("button", { name: /Playlist actions for Road Trip Classics/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Remove Road Trip Classics/i }));
     expect(screen.queryByText("Road Trip Classics")).not.toBeInTheDocument();
     expect(useEmifyStore.getState().playlists).toHaveLength(2);
 
@@ -550,11 +551,21 @@ describe("v2.7.0-dev-4.2 Local-First Account-Synced Playlists & PlaylistDetail T
 
     render(createElement(AlbumDetailView));
 
-    // Credits are folded inside the hero (no separate floating "Credits & Contributors" heading below)
+    // Hero displays clickable featuring guest links; full Credits & Contributors live in Details & Credits tab
     const hero = screen.getByTestId("album-hero");
+    expect(within(hero).getByRole("button", { name: /Satoshi Fujihara/i })).toBeInTheDocument();
+
+    // Essential buttons are concise (Play, Shuffle, Playlist, Endless Queue, More album options)
+    const actions = screen.getByTestId("album-hero-actions");
+    expect(actions.querySelectorAll("button").length).toBe(5);
+    expect(screen.getByRole("button", { name: /^Play$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Shuffle$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Add to Playlist/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Endless Queue$/i })).toBeInTheDocument();
+
+    // Switch to Details & Credits tab to inspect full role-badged credits
+    fireEvent.click(screen.getByRole("tab", { name: /Details & Credits/i }));
     const heroCredits = screen.getByTestId("album-hero-credits");
-    expect(hero.contains(heroCredits)).toBe(true);
-    expect(screen.queryByText(/Credits & Contributors/i)).not.toBeInTheDocument();
 
     // Clicking a contributor that exists in library artists navigates directly to Artist Detail page
     fireEvent.click(within(heroCredits).getByRole("button", { name: /Satoshi Fujihara/i }));
@@ -564,13 +575,6 @@ describe("v2.7.0-dev-4.2 Local-First Account-Synced Playlists & PlaylistDetail T
     fireEvent.click(within(heroCredits).getByRole("button", { name: /Unknown Guest/i }));
     expect(useEmifyStore.getState().searchQuery).toBe("Unknown Guest");
     expect(useEmifyStore.getState().activeTab).toBe("tracks");
-
-    // Essential buttons are concise (Play, Shuffle, Playlist, More album options)
-    const actions = screen.getByTestId("album-hero-actions");
-    expect(actions.querySelectorAll("button").length).toBe(4);
-    expect(screen.getByRole("button", { name: /^Play$/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Shuffle$/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Add to Playlist/i })).toBeInTheDocument();
 
     // Secondary actions live inside the overflow menu (⋯)
     fireEvent.click(screen.getByRole("button", { name: "More album options" }));
@@ -608,14 +612,14 @@ describe("v2.7.0-dev-4.2 Local-First Account-Synced Playlists & PlaylistDetail T
 
       const { unmount } = render(createElement(AlbumDetailView));
 
-      // Phone 2-tab switcher: Tracks (default) + Details
+      // Universal 2-tab switcher: Tracks (default) + Details & Credits
       expect(screen.getByRole("tab", { name: /Tracks \(1\)/i })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByTestId("mobile-album-track-list")).toBeInTheDocument();
-      expect(screen.queryByText("Album Stats")).not.toBeInTheDocument();
+      expect(screen.queryByText("Rating & Album Stats")).not.toBeInTheDocument();
 
-      // Switch to Details tab -> Album Stats appears
-      fireEvent.click(screen.getByRole("tab", { name: /^Details$/i }));
-      expect(screen.getByText("Album Stats")).toBeInTheDocument();
+      // Switch to Details & Credits tab -> Rating & Album Stats appears
+      fireEvent.click(screen.getByRole("tab", { name: /Details & Credits/i }));
+      expect(screen.getByText("Rating & Album Stats")).toBeInTheDocument();
       unmount();
 
       // PlaylistDetailView on phone renders clean mobile rows with ⋮ menu

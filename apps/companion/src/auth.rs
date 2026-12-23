@@ -4,8 +4,12 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
+use chrono::Utc;
 use emify_core::{shared_http_client, CoreError, NavidromeClient, NavidromeCredentials};
 use reqwest::Client;
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -13,6 +17,32 @@ use uuid::Uuid;
 const MAX_AUTH_CACHE: usize = 1024;
 const POSITIVE_TTL: Duration = Duration::from_secs(300);
 const NEGATIVE_TTL: Duration = Duration::from_secs(15);
+pub const SESSION_TOKEN_TTL_SECS: i64 = 12 * 60 * 60;
+const SESSION_TOKEN_VERSION: &str = "v1";
+const MAX_SESSION_CREDS_CACHE: usize = 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTokenResponse {
+    pub token: String,
+    pub user: String,
+    pub expires_at: i64,
+    pub can_mutate: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionTokenPayload {
+    user: String,
+    exp: i64,
+    iat: i64,
+    jti: String,
+}
+
+#[derive(Clone)]
+struct CachedSessionCreds {
+    creds: NavidromeCredentials,
+    expires_at: i64,
+}
 
 #[derive(Clone)]
 struct CachedAuth {
@@ -28,8 +58,10 @@ pub struct NavidromeAuth {
     allowed_users: Option<Vec<String>>,
     local_gci_mode: bool,
     pepper: [u8; 32],
+    session_key: Arc<hmac::Key>,
     http: Client,
     cache: Arc<RwLock<HashMap<[u8; 32], CachedAuth>>>,
+    session_creds: Arc<RwLock<HashMap<String, CachedSessionCreds>>>,
     max_cache_entries: usize,
 }
 
@@ -69,15 +101,201 @@ impl NavidromeAuth {
         pepper[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         pepper[16..].copy_from_slice(Uuid::new_v4().as_bytes());
 
+        let session_key_bytes = Self::derive_session_key_bytes();
+        let session_key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &session_key_bytes));
+
         Self {
             navidrome_url,
             allowed_users,
             local_gci_mode: false,
             pepper,
+            session_key,
             http,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            session_creds: Arc::new(RwLock::new(HashMap::new())),
             max_cache_entries: MAX_AUTH_CACHE,
         }
+    }
+
+    fn derive_session_key_bytes() -> [u8; 32] {
+        if let Ok(secret) = std::env::var("EMIFY_SHARE_SECRET") {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                let mut h = Sha256::new();
+                h.update(b"emify-session-token-v1:");
+                h.update(trimmed.as_bytes());
+                return h.finalize().into();
+            }
+        }
+        let mut key = [0u8; 32];
+        let rng = SystemRandom::new();
+        if rng.fill(&mut key).is_err() {
+            key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+            key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        }
+        key
+    }
+
+    /// Mint a 12-hour HMAC-SHA256 signed session token for an already-verified Navidrome user.
+    pub async fn mint_session_token(&self, creds: &NavidromeCredentials) -> SessionTokenResponse {
+        self.mint_session_token_with_ttl(creds, SESSION_TOKEN_TTL_SECS)
+            .await
+    }
+
+    async fn mint_session_token_with_ttl(
+        &self,
+        creds: &NavidromeCredentials,
+        ttl_secs: i64,
+    ) -> SessionTokenResponse {
+        let now = Utc::now().timestamp();
+        let expires_at = now.saturating_add(ttl_secs);
+        let jti = Uuid::new_v4().to_string();
+        let payload = SessionTokenPayload {
+            user: creds.username.clone(),
+            exp: expires_at,
+            iat: now,
+            jti: jti.clone(),
+        };
+        let payload_json = serde_json::to_vec(&payload).unwrap_or_default();
+        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_input = format!("{SESSION_TOKEN_VERSION}.{payload_b64}");
+        let tag = hmac::sign(&self.session_key, signing_input.as_bytes());
+        let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref());
+        let token = format!("{signing_input}.{sig_b64}");
+
+        {
+            let mut guard = self.session_creds.write().await;
+            guard.retain(|_, v| v.expires_at > now);
+            if guard.len() >= MAX_SESSION_CREDS_CACHE {
+                let to_remove = (guard.len() - MAX_SESSION_CREDS_CACHE) + 1;
+                let mut entries: Vec<(String, i64)> = guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.expires_at))
+                    .collect();
+                entries.sort_by_key(|(_, exp)| *exp);
+                for (old_jti, _) in entries.into_iter().take(to_remove) {
+                    guard.remove(&old_jti);
+                }
+            }
+            guard.insert(
+                jti,
+                CachedSessionCreds {
+                    creds: creds.clone(),
+                    expires_at,
+                },
+            );
+        }
+
+        SessionTokenResponse {
+            token,
+            user: creds.username.clone(),
+            expires_at,
+            can_mutate: self.is_upload_allowed(&creds.username),
+        }
+    }
+
+    pub fn extract_session_token(&self, headers: &HeaderMap) -> Option<String> {
+        if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            let trimmed = auth.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+            {
+                let tok = rest.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+        if let Some(raw) = headers.get("x-emify-session").and_then(|v| v.to_str().ok()) {
+            let tok = raw.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+        None
+    }
+
+    /// Verify a signed Companion session token in constant time (HMAC-SHA256) and check expiration.
+    pub async fn verify_session_token(
+        &self,
+        token: &str,
+    ) -> Result<NavidromeCredentials, (StatusCode, String)> {
+        let trimmed = token.trim();
+        let mut parts = trimmed.split('.');
+        let (Some(version), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid session token format".to_string(),
+            ));
+        };
+        if version != SESSION_TOKEN_VERSION {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Unsupported session token version".to_string(),
+            ));
+        }
+        let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid session token signature encoding".to_string(),
+                )
+            })?;
+        let signing_input = format!("{version}.{payload_b64}");
+        hmac::verify(&self.session_key, signing_input.as_bytes(), &sig_bytes).map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Invalid session token signature".to_string(),
+            )
+        })?;
+
+        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid session token payload".to_string(),
+                )
+            })?;
+        let payload: SessionTokenPayload = serde_json::from_slice(&payload_bytes).map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Malformed session token payload".to_string(),
+            )
+        })?;
+
+        let now = Utc::now().timestamp();
+        if payload.exp <= now {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Session token expired".to_string(),
+            ));
+        }
+        if payload.user.trim().is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Session token missing user".to_string(),
+            ));
+        }
+
+        {
+            let guard = self.session_creds.read().await;
+            if let Some(entry) = guard.get(&payload.jti) {
+                if entry.expires_at > now && entry.creds.username == payload.user {
+                    return Ok(entry.creds.clone());
+                }
+            }
+        }
+
+        Ok(NavidromeCredentials {
+            server_url: self.navidrome_url.clone(),
+            username: payload.user,
+            password: String::new(),
+        })
     }
 
     fn cache_key(&self, username: &str, password: &str) -> [u8; 32] {
@@ -222,10 +440,18 @@ impl NavidromeAuth {
                         }
                         _ => StatusCode::BAD_GATEWAY,
                     };
-                    Err((
-                        status,
-                        format!("Navidrome upstream unavailable: {err}"),
-                    ))
+                    match err {
+                        CoreError::Http(http_err) => {
+                            tracing::warn!(
+                                "Navidrome upstream auth check failed: {}",
+                                http_err.without_url()
+                            );
+                        }
+                        other => {
+                            tracing::warn!("Navidrome upstream auth check failed: {other}");
+                        }
+                    }
+                    Err((status, "Navidrome upstream unavailable".to_string()))
                 }
             }
         }
@@ -240,17 +466,22 @@ impl NavidromeAuth {
     }
 
     /// Verify HTTP header credentials against Navidrome (without `ALLOWED_UPLOAD_USERS` gate).
+    /// Accepts `Authorization: Bearer <token>`, `X-Emify-Session: <token>`, or legacy
+    /// `X-Emify-User`/`X-Emify-Pass` / `Authorization: Basic` headers.
     pub async fn verify_navidrome_user(
         &self,
         headers: &HeaderMap,
     ) -> Result<NavidromeCredentials, (StatusCode, String)> {
+        if let Some(token) = self.extract_session_token(headers) {
+            return self.verify_session_token(&token).await;
+        }
         let Some(creds) = self.extract_credentials(headers) else {
             if self.local_gci_mode {
                 return Ok(self.local_gci_fallback_creds());
             }
             return Err((
                 StatusCode::UNAUTHORIZED,
-                "Missing Navidrome credentials (provide X-Emify-User / X-Emify-Pass or Basic auth)"
+                "Missing Navidrome credentials (provide Bearer session token, X-Emify-User / X-Emify-Pass, or Basic auth)"
                     .to_string(),
             ));
         };
@@ -278,13 +509,23 @@ impl NavidromeAuth {
         &self,
         headers: &HeaderMap,
     ) -> Result<NavidromeCredentials, (StatusCode, String)> {
+        if let Some(token) = self.extract_session_token(headers) {
+            let verified = self.verify_session_token(&token).await?;
+            if !self.is_upload_allowed(&verified.username) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("User '{}' is not in ALLOWED_UPLOAD_USERS", verified.username),
+                ));
+            }
+            return Ok(verified);
+        }
         let Some(creds) = self.extract_credentials(headers) else {
             if self.local_gci_mode {
                 return Ok(self.local_gci_fallback_creds());
             }
             return Err((
                 StatusCode::UNAUTHORIZED,
-                "Missing Navidrome credentials (provide X-Emify-User / X-Emify-Pass or Basic auth)"
+                "Missing Navidrome credentials (provide Bearer session token, X-Emify-User / X-Emify-Pass, or Basic auth)"
                     .to_string(),
             ));
         };
@@ -454,5 +695,63 @@ mod tests {
             StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
         ));
         assert!(down_auth.cache.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_token_mint_verify_allowlist_and_expiry() {
+        let url = spawn_ok_ping_server().await;
+        let auth = NavidromeAuth::new(url, Some("alice".into()));
+
+        let alice_creds = auth.verify_user("alice", "pw").await.expect("alice ok");
+        let bob_creds = auth.verify_user("bob", "pw").await.expect("bob ok");
+
+        let alice_sess = auth.mint_session_token(&alice_creds).await;
+        assert_eq!(alice_sess.user, "alice");
+        assert!(alice_sess.can_mutate);
+        assert!(alice_sess.expires_at > Utc::now().timestamp());
+
+        let bob_sess = auth.mint_session_token(&bob_creds).await;
+        assert_eq!(bob_sess.user, "bob");
+        assert!(!bob_sess.can_mutate);
+
+        // Bearer header works for both verify_navidrome_user and verify_mutating_access
+        let mut alice_headers = HeaderMap::new();
+        alice_headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", alice_sess.token)).unwrap(),
+        );
+        let verified_alice = auth
+            .verify_mutating_access(&alice_headers)
+            .await
+            .expect("alice mutating ok");
+        assert_eq!(verified_alice.username, "alice");
+        assert_eq!(verified_alice.password, "pw");
+
+        // X-Emify-Session header works for read, but allowlist blocks bob on mutating
+        let mut bob_headers = HeaderMap::new();
+        bob_headers.insert(
+            "x-emify-session",
+            HeaderValue::from_str(&bob_sess.token).unwrap(),
+        );
+        let verified_bob = auth
+            .verify_navidrome_user(&bob_headers)
+            .await
+            .expect("bob read ok");
+        assert_eq!(verified_bob.username, "bob");
+        let bob_mut_err = auth.verify_mutating_access(&bob_headers).await.unwrap_err();
+        assert_eq!(bob_mut_err.0, StatusCode::FORBIDDEN);
+
+        // Tampered token is rejected with 401
+        let tampered = format!("{}X", alice_sess.token);
+        let tampered_err = auth.verify_session_token(&tampered).await.unwrap_err();
+        assert_eq!(tampered_err.0, StatusCode::UNAUTHORIZED);
+
+        // Expired token is rejected with 401
+        let expired_sess = auth.mint_session_token_with_ttl(&alice_creds, -10).await;
+        let expired_err = auth
+            .verify_session_token(&expired_sess.token)
+            .await
+            .unwrap_err();
+        assert_eq!(expired_err.0, StatusCode::UNAUTHORIZED);
     }
 }

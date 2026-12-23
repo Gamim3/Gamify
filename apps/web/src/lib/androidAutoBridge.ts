@@ -213,9 +213,16 @@ export function sendAutoSyncQueue(
   void sendAutoCommand(buildAutoQueuePayload("sync_queue", queue, startIndex, options));
 }
 
-export function sendAutoTransport(action: "play" | "pause" | "next" | "prev"): void {
+export function sendAutoTransport(
+  action: "play" | "pause" | "next" | "prev" | "instant_skip",
+  options?: { instant?: boolean }
+): void {
   if (!isAndroidTauriRuntime()) return;
-  void sendAutoCommand({ action });
+  const payload: Record<string, unknown> = { action };
+  if (typeof options?.instant === "boolean") {
+    payload.instant = options.instant;
+  }
+  void sendAutoCommand(payload);
 }
 
 export function sendAutoSeek(positionSec: number): void {

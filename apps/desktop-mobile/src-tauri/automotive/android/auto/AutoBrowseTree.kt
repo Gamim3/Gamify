@@ -19,7 +19,7 @@ data class ResolvedQueue(
 )
 
 /**
- * Builds the Spotify / YouTube Music-grade Android Auto browse tree, handles pagination,
+ * Builds the Android Auto browse tree, handles pagination,
  * grouped Home & Search sections, context queue caching, and instant-play Mix/Shuffle actions.
  *
  * Core logic operates on pure Kotlin [AutoBrowseItem] models so it can be unit-tested on any JVM,
@@ -308,7 +308,7 @@ class AutoBrowseTree(
         // Always prefer locally downloaded offline audio file when available (zero signal & zero cellular data)
         val localUri = offlineStore?.getLocalFileUri(song.id)
         val streamUrl = localUri ?: creds?.let { client.buildStreamUrl(it, song.id) }
-        val coverUrl = creds?.let { client.buildCoverArtUrl(it, song.coverArt, size = 512) }
+        val coverUrl = creds?.let { GamifyArtworkContentProvider.buildUri(packageName, song.coverArt, size = 512) }
             ?: resourceUriString("ic_auto_download")
         val mediaId = "$PREFIX_TRACK${song.id}"
         val item = AutoBrowseItem(
@@ -687,7 +687,7 @@ class AutoBrowseTree(
         album: AutoAlbum,
         groupTitle: String? = null
     ): AutoBrowseItem {
-        val coverUrl = client.buildCoverArtUrl(creds, album.coverArt, size = 512)
+        val coverUrl = GamifyArtworkContentProvider.buildUri(packageName, album.coverArt, size = 512)
         val subtitle = if (album.year > 0) "${album.artist} • ${album.year}" else album.artist
         val mediaId = "$PREFIX_ALBUM${album.id}"
         val item = AutoBrowseItem(
@@ -713,7 +713,7 @@ class AutoBrowseTree(
         groupTitle: String? = null
     ): AutoBrowseItem {
         artistNameById[artist.id] = artist.name
-        val coverUrl = client.buildCoverArtUrl(creds, artist.coverArt, size = 512)
+        val coverUrl = GamifyArtworkContentProvider.buildUri(packageName, artist.coverArt, size = 512)
         val subtitle = if (artist.albumCount == 1) "1 album" else "${artist.albumCount} albums"
         val mediaId = "$PREFIX_ARTIST${artist.id}"
         val item = AutoBrowseItem(
@@ -737,7 +737,7 @@ class AutoBrowseTree(
         playlist: AutoPlaylist,
         groupTitle: String? = null
     ): AutoBrowseItem {
-        val coverUrl = client.buildCoverArtUrl(creds, playlist.coverArt, size = 512)
+        val coverUrl = GamifyArtworkContentProvider.buildUri(packageName, playlist.coverArt, size = 512)
         val subtitle = buildString {
             append(if (playlist.songCount == 1) "1 track" else "${playlist.songCount} tracks")
             if (playlist.durationSec >= 60) {

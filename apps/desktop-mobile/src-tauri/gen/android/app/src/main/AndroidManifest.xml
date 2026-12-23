@@ -45,7 +45,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="gamify" />
             </intent-filter>
-            <!-- Inbound Share Sheet (YouTube / URL -> Yubal ingest) -->
+            <!-- Inbound Share Sheet (shared text/URL handling) -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -136,6 +136,12 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_quick_launch_info" />
         </receiver>
+
+        <provider
+          android:name=".auto.GamifyArtworkContentProvider"
+          android:authorities="${applicationId}.artwork"
+          android:exported="false"
+          android:grantUriPermissions="true" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

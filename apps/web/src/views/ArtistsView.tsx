@@ -1,5 +1,10 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Grid, List, Mic2, Play } from "lucide-react";
+import { subscribeLocalizationCache } from "../lib/localizationStore";
+import {
+  mergeTranslatedArtistSummaries,
+  type MergedArtistSummary,
+} from "../lib/smartQueueFlowEngine";
 import { filterArtists } from "../lib/trackQuery";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { SUBPAGE_SELECT_CLASS, SubpageToolbar } from "../components/SubpageToolbar";
@@ -25,7 +30,16 @@ export function ArtistsView() {
   const [genreFilter, setGenreFilter] = useState<string>("");
   const [extraFilter, setExtraFilter] = useState<"all" | "loved" | "2plus" | "5plus">("all");
   const [renderCount, setRenderCount] = useState(ARTIST_RENDER_BATCH);
+  const [locTick, setLocTick] = useState(0);
   const sentinelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => subscribeLocalizationCache(() => setLocTick((n) => n + 1)), []);
+
+  // Merge duplicate / translated artist entries (e.g. "初音ミク" + "Hatsune Miku") into a single card
+  const mergedArtists = useMemo<MergedArtistSummary[]>(
+    () => mergeTranslatedArtistSummaries(artists),
+    [artists, locTick]
+  );
 
   // Pre-index tracks by artistId and lowercase artist name once in O(M) instead of O(N*M) per render
   const { artistMeta, tracksByArtistId, tracksByArtistName } = useMemo(() => {
@@ -59,12 +73,62 @@ export function ArtistsView() {
       if (nameList) nameList.push(t);
       else byName.set(nameKey, [t]);
     }
+    // Fold alias stats & tracks into each merged artist's primary key
+    for (const ma of mergedArtists) {
+      if (ma.aliases.length === 0) continue;
+      const primaryKey = ma.name.trim().toLowerCase();
+      const primaryMeta = ensure(ma.name);
+      const combinedTracks = [...(byName.get(primaryKey) ?? [])];
+      const seenTrackIds = new Set(combinedTracks.map((t) => t.id));
+      for (const alias of ma.aliases) {
+        const ak = alias.trim().toLowerCase();
+        const am = map.get(ak);
+        if (am) {
+          for (const g of am.genres) primaryMeta.genres.add(g);
+          primaryMeta.plays += am.plays;
+          if (am.hasLoved) primaryMeta.hasLoved = true;
+        }
+        for (const t of byName.get(ak) ?? []) {
+          if (!seenTrackIds.has(t.id)) {
+            seenTrackIds.add(t.id);
+            combinedTracks.push(t);
+          }
+        }
+      }
+      byName.set(primaryKey, combinedTracks);
+      for (const mid of ma.mergedIds) {
+        const idTracks = byId.get(mid) ?? [];
+        for (const t of idTracks) {
+          if (!seenTrackIds.has(t.id)) {
+            seenTrackIds.add(t.id);
+            combinedTracks.push(t);
+          }
+        }
+      }
+      byId.set(ma.id, combinedTracks);
+    }
     return { artistMeta: map, tracksByArtistId: byId, tracksByArtistName: byName };
-  }, [albums, tracks]);
+  }, [albums, tracks, mergedArtists]);
 
   const filtered = useMemo(() => {
     const baseSort = sortOrder === "plays_desc" ? "name_asc" : sortOrder;
-    let list = filterArtists(artists, deferredSearch, baseSort);
+    const trimmedQ = deferredSearch.trim().toLowerCase();
+    let list: MergedArtistSummary[];
+    if (trimmedQ) {
+      const matchedBase = new Set(
+        filterArtists(mergedArtists, deferredSearch, baseSort).map((a) => a.id)
+      );
+      list = mergedArtists.filter(
+        (a) =>
+          matchedBase.has(a.id) ||
+          a.aliases.some((al) => al.toLowerCase().includes(trimmedQ))
+      );
+      if (baseSort === "name_asc") list.sort((a, b) => a.name.localeCompare(b.name));
+      else if (baseSort === "name_desc") list.sort((a, b) => b.name.localeCompare(a.name));
+      else if (baseSort === "albums_desc") list.sort((a, b) => (b.albumCount ?? 0) - (a.albumCount ?? 0));
+    } else {
+      list = filterArtists(mergedArtists, "", baseSort) as MergedArtistSummary[];
+    }
 
     if (letterFilter === "#") {
       list = list.filter((a) => !/^[a-z]/i.test(a.name.trim()));
@@ -94,7 +158,7 @@ export function ArtistsView() {
     }
 
     return list;
-  }, [artists, deferredSearch, sortOrder, letterFilter, genreFilter, extraFilter, artistMeta]);
+  }, [mergedArtists, deferredSearch, sortOrder, letterFilter, genreFilter, extraFilter, artistMeta]);
 
   useEffect(() => {
     setRenderCount(ARTIST_RENDER_BATCH);
@@ -123,10 +187,18 @@ export function ArtistsView() {
   }, [hasMoreArtists, filtered.length]);
 
   return (
-    <div className="min-w-0 space-y-4 pb-8">
+    <div className="@container min-w-0 space-y-4 pb-8">
       <SubpageToolbar
+        eyebrow="LIBRARY · ARTISTS"
         title="Artists"
-        countLabel={`${filtered.length} / ${artists.length}`}
+        countLabel={`${filtered.length} / ${mergedArtists.length}`}
+        statsStrip={
+          <>
+            <span>{mergedArtists.length.toLocaleString()} Artists</span>
+            <span aria-hidden="true">·</span>
+            <span>{albums.length.toLocaleString()} Albums</span>
+          </>
+        }
         searchValue={searchQuery}
         onSearchChange={setSearchQuery}
         searchPlaceholder="Filter artists…"
@@ -159,23 +231,24 @@ export function ArtistsView() {
           </div>
         }
         filters={
+          <select
+            aria-label="Sort artists"
+            value={sortOrder}
+            onChange={(e) =>
+              setSortOrder(
+                e.target.value as "name_asc" | "name_desc" | "albums_desc" | "plays_desc"
+              )
+            }
+            className={SUBPAGE_SELECT_CLASS}
+          >
+            <option value="name_asc">Name (A–Z)</option>
+            <option value="name_desc">Name (Z–A)</option>
+            <option value="albums_desc">Most Albums</option>
+            <option value="plays_desc">Most Played</option>
+          </select>
+        }
+        secondaryFilters={
           <>
-            <select
-              aria-label="Sort artists"
-              value={sortOrder}
-              onChange={(e) =>
-                setSortOrder(
-                  e.target.value as "name_asc" | "name_desc" | "albums_desc" | "plays_desc"
-                )
-              }
-              className={SUBPAGE_SELECT_CLASS}
-            >
-              <option value="name_asc">Name (A–Z)</option>
-              <option value="name_desc">Name (Z–A)</option>
-              <option value="albums_desc">Most Albums</option>
-              <option value="plays_desc">Most Played</option>
-            </select>
-
             <select
               aria-label="Filter artists by genre"
               value={genreFilter}
@@ -205,18 +278,19 @@ export function ArtistsView() {
             </select>
           </>
         }
+        activeSecondaryFilterCount={(genreFilter ? 1 : 0) + (extraFilter !== "all" ? 1 : 0)}
       />
 
       {filtered.length === 0 ? (
         <div className="glass-panel space-y-3 rounded-xl px-6 py-12 text-center text-xs text-zinc-400">
           <p>No artists match your filter.</p>
-          {(searchQuery || letterFilter !== "All" || genreFilter !== "All" || extraFilter !== "all") && (
+          {(searchQuery || letterFilter !== "All" || genreFilter !== "" || extraFilter !== "all") && (
             <button
               type="button"
               onClick={() => {
                 setSearchQuery("");
                 setLetterFilter("All");
-                setGenreFilter("All");
+                setGenreFilter("");
                 setExtraFilter("all");
               }}
               className="rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 font-semibold text-zinc-200 hover:bg-white/[0.1]"
@@ -226,7 +300,7 @@ export function ArtistsView() {
           )}
         </div>
       ) : displayMode === "grid" ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
           {renderedArtists.map((artist) => {
             const artistTracks =
               tracksByArtistId.get(artist.id) ??
@@ -261,7 +335,7 @@ export function ArtistsView() {
                       }}
                       className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition group-hover:opacity-100"
                     >
-                      <span className="flex h-9 w-9 items-center justify-center rounded-full bg-violet-500 text-white shadow-lg">
+                      <span className="flex h-9 w-9 shrink-0 aspect-square items-center justify-center rounded-full bg-violet-500 text-white shadow-lg">
                         <Play className="ml-0.5 h-4 w-4 fill-current" />
                       </span>
                     </button>

@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { UpNextQueueList } from "../components/UpNextQueueList";
 import { resetSkipMemoryState } from "../lib/skipMemoryStore";
 import {
@@ -503,8 +504,13 @@ describe("Wave 1 P0-1: Vibe & Energy Curve Auto-DJ + Live Session Feedback Loop"
     useEmifyStore.getState().playNext(manualTrack);
     expect(useEmifyStore.getState().queue[1].id).toBe("p-manual");
 
-    // Record early skip on the currently playing track
-    useEmifyStore.setState({ currentTime: 8, duration: 200 });
+    // Skipping while paused must NOT trigger a skip penalty
+    useEmifyStore.setState({ isPlaying: false, currentTime: 8, duration: 200 });
+    useEmifyStore.getState().nextTrack(false);
+    expect(getSessionFeedbackState().earlySkipCount).toBe(0);
+
+    // Record early skip on an actively playing track
+    useEmifyStore.setState({ isPlaying: true, currentTime: 8, duration: 200 });
     useEmifyStore.getState().nextTrack(false);
     expect(getSessionFeedbackState().earlySkipCount).toBe(1);
     // Manual playNext track stays pinned at slot 1 right after seed
@@ -637,6 +643,7 @@ describe("Wave 1 P0-1: Vibe & Energy Curve Auto-DJ + Live Session Feedback Loop"
       isPlaying: true,
     });
 
+    const onOpenContextMenu = vi.fn();
     render(
       createElement(UpNextQueueList, {
         queue: [t0, t1, t2],
@@ -646,7 +653,7 @@ describe("Wave 1 P0-1: Vibe & Energy Curve Auto-DJ + Live Session Feedback Loop"
         onPlayIndex: vi.fn(),
         onReorder: vi.fn(),
         onRemove: vi.fn(),
-        onOpenContextMenu: vi.fn(),
+        onOpenContextMenu,
       })
     );
 
@@ -693,17 +700,35 @@ describe("Wave 1 P0-1: Vibe & Energy Curve Auto-DJ + Live Session Feedback Loop"
     expect(getSessionFeedbackState().earlySkipCount).toBe(0);
     expect(screen.getByTestId("skip-steering-reset")).toBeDisabled();
 
-    // Queue menu Don't Recommend Song immediately toggles preference and prunes track from store queue
+    // Clicking '...' on a queue row hands off directly to full ContextMenu (no intermediate popup)
     const moreButtons = screen.getAllByRole("button", { name: "Queue item actions" });
     fireEvent.click(moreButtons[1]);
-    expect(screen.getByTestId("queue-row-menu")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("queue-dont-recommend-song"));
+    expect(screen.queryByTestId("queue-row-menu")).toBeNull();
+    expect(onOpenContextMenu).toHaveBeenCalledWith(expect.any(Object), t1, 1);
+
+    // ContextMenu Don't Recommend Track immediately toggles preference and prunes track from store queue
+    const { rerender } = render(
+      createElement(ContextMenu, {
+        state: { x: 40, y: 40, tracks: [t1], queueIndex: 1 } as ContextMenuState,
+        onClose: vi.fn(),
+      })
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /Recommendations/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Don't Recommend Track/i }));
     expect(isDontRecommendTrack("ui-1")).toBe(true);
     expect(useEmifyStore.getState().queue.map((t) => t.id)).toEqual(["ui-0", "ui-2"]);
 
-    // Queue menu Don't Recommend Artist immediately toggles preference and prunes remaining artist tracks
+    // ContextMenu Don't Recommend Artist immediately toggles preference and prunes remaining artist tracks
     fireEvent.click(moreButtons[2]);
-    fireEvent.click(screen.getByTestId("queue-dont-recommend-artist"));
+    expect(onOpenContextMenu).toHaveBeenCalledWith(expect.any(Object), t2, 2);
+    rerender(
+      createElement(ContextMenu, {
+        state: { x: 40, y: 40, tracks: [t2], queueIndex: 1 } as ContextMenuState,
+        onClose: vi.fn(),
+      })
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /Recommendations/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Don't Recommend Artist/i }));
     expect(isDontRecommendArtist("DropArtist")).toBe(true);
     expect(useEmifyStore.getState().queue.map((t) => t.id)).toEqual(["ui-0"]);
   });

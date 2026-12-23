@@ -111,7 +111,7 @@ describe("v2.6.0 Phase 1 store & UI fixes", () => {
           type: "peaking",
           frequency: 20000,
           gainDb: -24,
-          q: 0.1,
+          q: 0.05,
         },
       ]);
 

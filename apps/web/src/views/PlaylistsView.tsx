@@ -27,7 +27,13 @@ import {
   X,
 } from "lucide-react";
 import { SmartPlaylistBuilderModal } from "../components/SmartPlaylistBuilderModal";
-import { SUBPAGE_SELECT_CLASS, SubpageToolbar } from "../components/SubpageToolbar";
+import {
+  SUBPAGE_BTN_CLASS,
+  SUBPAGE_PRIMARY_BTN_CLASS,
+  SUBPAGE_SELECT_CLASS,
+  SubpageToolbar,
+} from "../components/SubpageToolbar";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   createLocalPlaylist,
   getLocalPlaylistsAccountKey,
@@ -189,6 +195,25 @@ export function PlaylistsView() {
   const [builderOpen, setBuilderOpen] = useState(false);
   const [smartOpen, setSmartOpen] = useState(false);
   const [editingSmart, setEditingSmart] = useState<SmartPlaylistDefinition | null>(null);
+  const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openCardMenuId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest("[data-playlist-card-menu]")) {
+        setOpenCardMenuId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenCardMenuId(null);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openCardMenuId]);
 
   // Reload local playlists whenever account changes or another view mutates them
   useEffect(() => {
@@ -674,17 +699,18 @@ export function PlaylistsView() {
 
   const renderPlaylistItems = (items: LocalPlaylistCardItem[]) =>
     layout === "grid" ? (
-      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
         {items.map((item) => {
           const { local, summary: pl } = item;
           const pinned = pinnedSet.has(pl.id);
           const busy = busyPlaylistId === pl.id;
           const assignedFolder = folderState.assignments[pl.id] ?? "";
+          const menuOpen = openCardMenuId === pl.id;
           return (
             <div
               key={pl.id}
               onClick={() => openLocalPlaylist(local)}
-              className="group cursor-pointer rounded-2xl border border-white/[0.06] bg-white/[0.025] p-2.5 transition hover:border-white/[0.14] hover:bg-white/[0.055]"
+              className="group relative cursor-pointer rounded-2xl border border-white/[0.06] bg-white/[0.025] p-2.5 transition hover:border-white/[0.14] hover:bg-white/[0.055]"
             >
               <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-zinc-900 shadow-lg shadow-black/40 ring-1 ring-white/[0.08]">
                 {pl.coverArtUrl ? (
@@ -711,18 +737,7 @@ export function PlaylistsView() {
                   {local.origin === "imported_server" ? "Imported" : "Local"}
                 </span>
 
-                {/* Quick Share button top-left on hover */}
-                <button
-                  type="button"
-                  onClick={(e) => handleSharePlaylist(item, e)}
-                  aria-label={`Share ${pl.name}`}
-                  title="Share Playlist"
-                  className="absolute left-2 top-2 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white/85 opacity-0 backdrop-blur-md transition hover:bg-violet-500 hover:text-white group-hover:opacity-100"
-                >
-                  <Share2 className="h-3.5 w-3.5" />
-                </button>
-
-                {/* Favorite/Pin Heart tucked into top-right corner of cover art */}
+                {/* Favorite/Pin Heart tucked into top-left corner of cover art */}
                 <button
                   type="button"
                   onClick={(e) => {
@@ -730,7 +745,7 @@ export function PlaylistsView() {
                     toggleFavoritePlaylist(pl.id);
                   }}
                   aria-label={pinned ? `Unpin ${pl.name}` : `Pin ${pl.name}`}
-                  className={`absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-md transition ${
+                  className={`absolute left-2 top-2 flex h-7 w-7 shrink-0 aspect-square items-center justify-center rounded-full border backdrop-blur-md transition ${
                     pinned
                       ? "border-violet-400/50 bg-black/60 text-violet-400"
                       : "border-white/15 bg-black/45 text-white/80 opacity-0 hover:bg-black/70 hover:text-white group-hover:opacity-100"
@@ -741,16 +756,136 @@ export function PlaylistsView() {
                   />
                 </button>
 
+                {/* Top-right ⋯ popover trigger */}
+                <button
+                  type="button"
+                  data-playlist-card-menu="true"
+                  aria-label={`Playlist actions for ${pl.name}`}
+                  aria-expanded={menuOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpenCardMenuId((cur) => (cur === pl.id ? null : pl.id));
+                  }}
+                  className={`absolute right-2 top-2 flex h-7 w-7 shrink-0 aspect-square items-center justify-center rounded-full border border-white/15 bg-black/60 text-zinc-100 backdrop-blur-md transition hover:bg-black/85 ${
+                    menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                  }`}
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </button>
+
                 {/* Hover Play Button */}
                 <button
                   type="button"
                   onClick={(e) => handlePlayPlaylist(item, e)}
                   aria-label={`Play ${pl.name}`}
-                  className="absolute bottom-2 right-2 flex h-9 w-9 translate-y-1 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-xl shadow-black/60 transition hover:scale-105 hover:bg-violet-400 group-hover:translate-y-0 group-hover:opacity-100"
+                  className="absolute bottom-2 right-2 flex h-9 w-9 shrink-0 aspect-square translate-y-1 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-xl shadow-black/60 transition hover:scale-105 hover:bg-violet-400 group-hover:translate-y-0 group-hover:opacity-100"
                 >
                   <Play className="ml-0.5 h-4 w-4 fill-current" />
                 </button>
               </div>
+
+              {menuOpen && (
+                <div
+                  data-playlist-card-menu="true"
+                  role="menu"
+                  aria-label={`Actions for ${pl.name}`}
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute right-2.5 top-11 z-40 w-48 overflow-hidden rounded-xl border border-white/12 bg-[#12131f]/95 p-1 text-xs shadow-2xl backdrop-blur-xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      setOpenCardMenuId(null);
+                      handleSharePlaylist(item, e);
+                    }}
+                    aria-label={`Share ${pl.name}`}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-white/10"
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-violet-300" />
+                    <span>Share Playlist</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={(e) => {
+                      setOpenCardMenuId(null);
+                      handleExportPlaylist(item, "m3u8", e);
+                    }}
+                    aria-label={`Export ${pl.name} as M3U8`}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <Download className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>Export M3U8</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={(e) => {
+                      setOpenCardMenuId(null);
+                      handleExportPlaylist(item, "csv", e);
+                    }}
+                    aria-label={`Export ${pl.name} as CSV`}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <Download className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={(e) => {
+                      setOpenCardMenuId(null);
+                      handleDeduplicatePlaylist(item, e);
+                    }}
+                    aria-label={`Deduplicate ${pl.name}`}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <Layers className="h-3.5 w-3.5 text-emerald-300" />
+                    <span>Deduplicate Tracks</span>
+                  </button>
+                  {folderState.folders.length > 0 && (
+                    <div className="my-1 border-t border-white/[0.08] px-2 pt-1.5 pb-0.5">
+                      <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Folder
+                      </label>
+                      <select
+                        aria-label={`Folder for ${pl.name}`}
+                        value={assignedFolder}
+                        onChange={(e) => {
+                          handleAssignPlaylistFolder(pl.id, e.target.value);
+                          setOpenCardMenuId(null);
+                        }}
+                        className="h-7 w-full rounded-md border border-white/[0.1] bg-zinc-900/90 px-1.5 text-[11px] text-zinc-200 outline-none focus:border-violet-400/50"
+                      >
+                        <option value="">Unfiled</option>
+                        {folderState.folders.map((fname) => (
+                          <option key={fname} value={fname}>
+                            {fname}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="my-1 border-t border-white/[0.08]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      setOpenCardMenuId(null);
+                      handleRemoveLocal(local, e);
+                    }}
+                    aria-label={`Remove ${pl.name}`}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-300 transition hover:bg-rose-500/15"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Remove Playlist</span>
+                  </button>
+                </div>
+              )}
 
               <div className="mt-2.5 min-w-0">
                 <div className="truncate text-xs font-semibold text-white group-hover:text-violet-200">
@@ -759,70 +894,6 @@ export function PlaylistsView() {
                 <div className="mt-0.5 truncate text-[11px] tabular-nums text-zinc-400">
                   {pl.songCount} {pl.songCount === 1 ? "track" : "tracks"}
                   {pl.durationLabel ? ` · ${pl.durationLabel}` : ""}
-                </div>
-
-                {/* Power-tool actions: Export M3U8, Export CSV, Deduplicate, Remove, Folder */}
-                <div
-                  className="mt-2 flex flex-wrap items-center gap-1 border-t border-white/[0.06] pt-1.5"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={(e) => handleExportPlaylist(item, "m3u8", e)}
-                    title={`Export ${pl.name} as M3U8`}
-                    aria-label={`Export ${pl.name} as M3U8`}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 text-[10px] font-medium text-zinc-300 transition hover:border-violet-400/40 hover:text-white disabled:opacity-40"
-                  >
-                    <Download className="h-2.5 w-2.5" />
-                    M3U8
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={(e) => handleExportPlaylist(item, "csv", e)}
-                    title={`Export ${pl.name} as CSV`}
-                    aria-label={`Export ${pl.name} as CSV`}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 text-[10px] font-medium text-zinc-300 transition hover:border-violet-400/40 hover:text-white disabled:opacity-40"
-                  >
-                    <Download className="h-2.5 w-2.5" />
-                    CSV
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={(e) => handleDeduplicatePlaylist(item, e)}
-                    title={`Deduplicate ${pl.name}`}
-                    aria-label={`Deduplicate ${pl.name}`}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 text-[10px] font-medium text-zinc-300 transition hover:border-emerald-400/40 hover:text-emerald-200 disabled:opacity-40"
-                  >
-                    <Layers className="h-2.5 w-2.5" />
-                    Dedup
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => handleRemoveLocal(local, e)}
-                    title={`Remove ${pl.name} from My Playlists`}
-                    aria-label={`Remove ${pl.name}`}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 text-[10px] font-medium text-zinc-400 transition hover:border-rose-400/40 hover:text-rose-200"
-                  >
-                    <Trash2 className="h-2.5 w-2.5" />
-                  </button>
-                  {folderState.folders.length > 0 && (
-                    <select
-                      aria-label={`Folder for ${pl.name}`}
-                      value={assignedFolder}
-                      onChange={(e) => handleAssignPlaylistFolder(pl.id, e.target.value)}
-                      className="h-6 max-w-[92px] rounded-md border border-white/[0.08] bg-zinc-900/90 px-1 text-[10px] text-zinc-300 outline-none focus:border-violet-400/50"
-                    >
-                      <option value="">Unfiled</option>
-                      {folderState.folders.map((fname) => (
-                        <option key={fname} value={fname}>
-                          {fname}
-                        </option>
-                      ))}
-                    </select>
-                  )}
                 </div>
               </div>
             </div>
@@ -983,7 +1054,7 @@ export function PlaylistsView() {
   const serverLabel = providerDisplayName(serverConfig.providerType);
 
   return (
-    <div className="min-w-0 space-y-2.5 pb-6 sm:space-y-4">
+    <div className="@container min-w-0 space-y-2.5 pb-6 sm:space-y-4">
       <input
         ref={importInputRef}
         type="file"
@@ -993,16 +1064,23 @@ export function PlaylistsView() {
         aria-label="Import M3U or CSV playlist file"
       />
       <SubpageToolbar
+        eyebrow="LIBRARY · PLAYLISTS"
         title="Playlists"
         countLabel={`${activeTab === "my_playlists" ? filtered.length : filteredServerPlaylists.length}`}
-        searchValue={activeTab === "my_playlists" ? query : serverQuery}
-        onSearchChange={activeTab === "my_playlists" ? setQuery : setServerQuery}
-        searchPlaceholder={
-          activeTab === "my_playlists" ? "Filter my playlists…" : `Search ${serverLabel} playlists…`
+        statsStrip={
+          <>
+            <span>{localPlaylists.length} Local</span>
+            {!IS_GAMIFY_LITE && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{smartPlaylists.length} Smart</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span>{serverPlaylists.length} Server</span>
+          </>
         }
-        letterValue={activeTab === "my_playlists" && localPlaylists.length >= 10 ? letter : undefined}
-        onLetterChange={activeTab === "my_playlists" && localPlaylists.length >= 10 ? setLetter : undefined}
-        headerActions={
+        primaryActions={
           <>
             <button
               type="button"
@@ -1012,11 +1090,66 @@ export function PlaylistsView() {
               }}
               title="New Playlist"
               aria-label="New Playlist"
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/15 px-2.5 text-xs font-medium text-violet-200 transition hover:bg-violet-500/25 hover:text-white"
+              className={SUBPAGE_PRIMARY_BTN_CLASS}
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>New</span>
+              <span>New Playlist</span>
             </button>
+            {!IS_GAMIFY_LITE && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("my_playlists");
+                  setEditingSmart(null);
+                  setBuilderOpen(true);
+                }}
+                title="New Smart Playlist"
+                aria-label="New Smart Playlist"
+                className={SUBPAGE_BTN_CLASS}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                <span className="hidden @xl:inline">Smart Playlist</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => importInputRef.current?.click()}
+              title="Import M3U / CSV Playlist"
+              aria-label="Import M3U or CSV"
+              className={`${SUBPAGE_BTN_CLASS} disabled:opacity-50`}
+            >
+              <Upload className="h-3.5 w-3.5 text-violet-300" />
+              <span className="hidden @xl:inline">{importing ? "Importing…" : "Import M3U/CSV"}</span>
+            </button>
+          </>
+        }
+        underlineTabs={[
+          {
+            id: "my_playlists",
+            label: "My Playlists",
+            count: localPlaylists.length,
+            icon: <ListMusic className="h-3.5 w-3.5" />,
+          },
+          {
+            id: "import_server",
+            label: "Import from Server",
+            count: serverPlaylists.length,
+            icon: <CloudDownload className="h-3.5 w-3.5" />,
+          },
+        ]}
+        activeTabId={activeTab}
+        onTabChange={(id) => setActiveTab(id as PlaylistsViewTab)}
+        tabsAriaLabel="Playlist collections"
+        searchValue={activeTab === "my_playlists" ? query : serverQuery}
+        onSearchChange={activeTab === "my_playlists" ? setQuery : setServerQuery}
+        searchPlaceholder={
+          activeTab === "my_playlists" ? "Filter my playlists…" : `Search ${serverLabel} playlists…`
+        }
+        letterValue={activeTab === "my_playlists" && localPlaylists.length >= 10 ? letter : undefined}
+        onLetterChange={activeTab === "my_playlists" && localPlaylists.length >= 10 ? setLetter : undefined}
+        headerActions={
+          <>
             {activeTab === "my_playlists" && (
               <div className="flex h-8 items-center rounded-lg border border-white/[0.08] bg-white/[0.04] p-0.5">
                 <button
@@ -1105,92 +1238,35 @@ export function PlaylistsView() {
         }
         filters={
           activeTab === "my_playlists" ? (
-            <>
-              <select
-                aria-label="Sort playlists"
-                value={sort}
-                onChange={(e) => setSort(e.target.value as PlaylistSort)}
-                className={SUBPAGE_SELECT_CLASS}
-              >
-                <option value="name_asc">Name (A–Z)</option>
-                <option value="name_desc">Name (Z–A)</option>
-                <option value="pinned">Pinned First</option>
-                <option value="tracks_desc">Most Tracks</option>
-              </select>
-
-              <select
-                aria-label="Filter playlists"
-                value={filter}
-                onChange={(e) => setFilter(e.target.value as PlaylistFilter)}
-                className={SUBPAGE_SELECT_CLASS}
-              >
-                <option value="all">All Playlists</option>
-                <option value="pinned">Pinned Favorites</option>
-                <option value="non_empty">With Tracks</option>
-              </select>
-            </>
+            <select
+              aria-label="Sort playlists"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as PlaylistSort)}
+              className={SUBPAGE_SELECT_CLASS}
+            >
+              <option value="name_asc">Name (A–Z)</option>
+              <option value="name_desc">Name (Z–A)</option>
+              <option value="pinned">Pinned First</option>
+              <option value="tracks_desc">Most Tracks</option>
+            </select>
           ) : undefined
         }
+        secondaryFilters={
+          activeTab === "my_playlists" ? (
+            <select
+              aria-label="Filter playlists"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value as PlaylistFilter)}
+              className={SUBPAGE_SELECT_CLASS}
+            >
+              <option value="all">All Playlists</option>
+              <option value="pinned">Pinned Favorites</option>
+              <option value="non_empty">With Tracks</option>
+            </select>
+          ) : undefined
+        }
+        activeSecondaryFilterCount={activeTab === "my_playlists" && filter !== "all" ? 1 : 0}
       />
-
-      {/* Symfonium-Style Mode Switcher: My Playlists (Local-First) vs Import from Server */}
-      <div
-        role="tablist"
-        aria-label="Playlist collections"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.025] p-1.5"
-      >
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "my_playlists"}
-            onClick={() => setActiveTab("my_playlists")}
-            className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-              activeTab === "my_playlists"
-                ? "bg-violet-600 text-white shadow-sm"
-                : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-            }`}
-          >
-            <ListMusic className="h-3.5 w-3.5" />
-            My Playlists
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
-                activeTab === "my_playlists"
-                  ? "bg-white/20 text-white"
-                  : "bg-white/[0.07] text-zinc-400"
-              }`}
-            >
-              {localPlaylists.length}
-            </span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "import_server"}
-            onClick={() => setActiveTab("import_server")}
-            className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-              activeTab === "import_server"
-                ? "bg-violet-600 text-white shadow-sm"
-                : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-            }`}
-          >
-            <CloudDownload className="h-3.5 w-3.5" />
-            Import from Server
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
-                activeTab === "import_server"
-                  ? "bg-white/20 text-white"
-                  : "bg-white/[0.07] text-zinc-400"
-              }`}
-            >
-              {serverPlaylists.length}
-            </span>
-          </button>
-        </div>
-        <span className="hidden px-2 text-[11px] text-zinc-500 md:inline">
-          Local-first &amp; account-synced — server .m3u playlists stay out of your way until imported
-        </span>
-      </div>
 
       {/* Inline Create Folder Form */}
       {creatingFolder && activeTab === "my_playlists" && (

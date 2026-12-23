@@ -437,10 +437,10 @@ export function GciToolsetPanel({ active = true }: GciToolsetPanelProps) {
                 htmlFor="gci-music-dir-input"
                 className="block text-[11px] font-semibold text-zinc-200"
               >
-                Local Library &amp; Download Folder
+                Local Library &amp; Upload Folder
               </label>
               <p className="mt-0.5 text-[10px] text-zinc-400">
-                Yubal Music Ingest downloads and On-Disk Library Tools read &amp; save tracks here.
+                On-Disk Library Tools and Local Audio File Uploads read &amp; save tracks here.
               </p>
             </div>
             <div className="flex flex-col gap-2 sm:flex-row">

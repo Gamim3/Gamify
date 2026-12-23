@@ -102,7 +102,7 @@ if [ ! -f "${ENV_FILE}" ]; then
 
     case "${STORAGE_MODE}" in
       2)
-        read -r -p "NFS export (e.g. 192.168.0.10:/mnt/tank/music): " NFS_EXPORT
+        read -r -p "NFS export (e.g. nas.local:/mnt/music): " NFS_EXPORT
         read -r -p "Local mount point [/mnt/gamify-music]: " MUSIC_DIR
         MUSIC_DIR="${MUSIC_DIR:-/mnt/gamify-music}"
         mkdir -p "${MUSIC_DIR}"
@@ -119,7 +119,7 @@ if [ ! -f "${ENV_FILE}" ]; then
         fi
         ;;
       3)
-        read -r -p "SMB share path (e.g. //192.168.0.10/music): " SMB_SHARE
+        read -r -p "SMB share path (e.g. //nas.local/music): " SMB_SHARE
         read -r -p "Local mount point [/mnt/gamify-music]: " MUSIC_DIR
         MUSIC_DIR="${MUSIC_DIR:-/mnt/gamify-music}"
         read -r -p "SMB username (leave blank for guest): " SMB_USER
@@ -135,7 +135,7 @@ if [ ! -f "${ENV_FILE}" ]; then
           fi
           if [ -n "${SMB_USER}" ]; then
             CRED_FILE="/root/.gamify-smb-creds"
-            printf "username=%s\npassword=%s\n" "${SMB_USER}" "${SMB_PASS}" > "${CRED_FILE}"
+            (umask 077; printf "username=%s\npassword=%s\n" "${SMB_USER}" "${SMB_PASS}" > "${CRED_FILE}")
             chmod 600 "${CRED_FILE}"
             SMB_OPTS="credentials=${CRED_FILE},_netdev,nofail,vers=3.0,iocharset=utf8"
           else
@@ -162,7 +162,7 @@ if [ ! -f "${ENV_FILE}" ]; then
     NAVIDROME_URL="http://navidrome:4533"
     PROFILES+=("with-navidrome")
   else
-    read -r -p "Existing Navidrome URL (e.g. http://192.168.0.106:4533): " NAVIDROME_URL
+    read -r -p "Existing Navidrome URL (e.g. http://192.168.1.50:4533): " NAVIDROME_URL
     NAVIDROME_URL="${NAVIDROME_URL:-http://host.docker.internal:4533}"
   fi
 
@@ -193,19 +193,29 @@ if [ ! -f "${ENV_FILE}" ]; then
   SHARE_SECRET="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
   COMPOSE_PROFILES="$(IFS=,; echo "${PROFILES[*]}")"
 
-  cat > "${ENV_FILE}" <<EOF
-GAMIFY_PORT=${GAMIFY_PORT}
-MUSIC_DIR=${MUSIC_DIR}
-NAVIDROME_URL=${NAVIDROME_URL}
-AUDIOMUSE_URL=${AUDIOMUSE_URL}
-AUDIOMUSE_NAVIDROME_USER=${AUDIOMUSE_NAVIDROME_USER}
-AUDIOMUSE_NAVIDROME_PASS=${AUDIOMUSE_NAVIDROME_PASS}
-EMIFY_PUBLIC_URL=${EMIFY_PUBLIC_URL}
-EMIFY_ALLOWED_ORIGINS=${EMIFY_PUBLIC_URL}
-EMIFY_SHARE_SECRET=${SHARE_SECRET}
-EMIFY_ALLOW_LOCAL_TRANSLATE=${EMIFY_ALLOW_LOCAL_TRANSLATE}
-COMPOSE_PROFILES=${COMPOSE_PROFILES}
+  env_escape() {
+    local v="$1"
+    v="${v//\\/\\\\}"
+    v="${v//\"/\\\"}"
+    printf '%s' "${v}"
+  }
+
+  (
+    umask 077
+    cat > "${ENV_FILE}" <<EOF
+GAMIFY_PORT="$(env_escape "${GAMIFY_PORT}")"
+MUSIC_DIR="$(env_escape "${MUSIC_DIR}")"
+NAVIDROME_URL="$(env_escape "${NAVIDROME_URL}")"
+AUDIOMUSE_URL="$(env_escape "${AUDIOMUSE_URL}")"
+AUDIOMUSE_NAVIDROME_USER="$(env_escape "${AUDIOMUSE_NAVIDROME_USER}")"
+AUDIOMUSE_NAVIDROME_PASS="$(env_escape "${AUDIOMUSE_NAVIDROME_PASS}")"
+EMIFY_PUBLIC_URL="$(env_escape "${EMIFY_PUBLIC_URL}")"
+EMIFY_ALLOWED_ORIGINS="$(env_escape "${EMIFY_PUBLIC_URL}")"
+EMIFY_SHARE_SECRET="$(env_escape "${SHARE_SECRET}")"
+EMIFY_ALLOW_LOCAL_TRANSLATE="$(env_escape "${EMIFY_ALLOW_LOCAL_TRANSLATE}")"
+COMPOSE_PROFILES="$(env_escape "${COMPOSE_PROFILES}")"
 EOF
+  )
   chmod 600 "${ENV_FILE}"
   echo "Created ${ENV_FILE} (mode 0600)."
 fi
@@ -223,7 +233,7 @@ EOF
 fi
 
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo localhost)"
-PORT_SHOW="$(grep -E '^GAMIFY_PORT=' "${ENV_FILE}" | cut -d= -f2 || echo 8080)"
+PORT_SHOW="$(grep -E '^GAMIFY_PORT=' "${ENV_FILE}" | cut -d= -f2 | tr -d "\"'" || echo 8080)"
 echo ""
 echo "=============================================="
 echo "  Gamify Docker Stack is LIVE!"

@@ -1,7 +1,13 @@
 import type { Track } from "../types/music";
 import { estimatePerceivedEnergy } from "./acousticEnergy";
 
-export type ParametricFilterType = "peaking" | "lowshelf" | "highshelf";
+export type ParametricFilterType =
+  | "peaking"
+  | "lowshelf"
+  | "highshelf"
+  | "highpass"
+  | "lowpass"
+  | "notch";
 
 export interface ParametricBand {
   id: string;
@@ -95,15 +101,203 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function mapFilterCode(code: string): ParametricFilterType {
-  const upper = code.trim().toUpperCase();
-  if (upper === "LS" || upper === "LSC" || upper === "LSQ" || upper === "LOWSHELF") {
+export function normalizeWebAudioBiquadType(code: unknown): ParametricFilterType {
+  if (typeof code !== "string") return "peaking";
+  const trimmed = code.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === "lowshelf" ||
+    lower === "low_shelf" ||
+    lower === "low-shelf" ||
+    lower === "ls" ||
+    lower === "lsc" ||
+    lower === "lsq"
+  ) {
     return "lowshelf";
   }
-  if (upper === "HS" || upper === "HSC" || upper === "HSQ" || upper === "HIGHSHELF") {
+  if (
+    lower === "highshelf" ||
+    lower === "high_shelf" ||
+    lower === "high-shelf" ||
+    lower === "hs" ||
+    lower === "hsc" ||
+    lower === "hsq"
+  ) {
     return "highshelf";
   }
+  if (
+    lower === "highpass" ||
+    lower === "high_pass" ||
+    lower === "high-pass" ||
+    lower === "hp" ||
+    lower === "hpf" ||
+    lower === "hpq"
+  ) {
+    return "highpass";
+  }
+  if (
+    lower === "lowpass" ||
+    lower === "low_pass" ||
+    lower === "low-pass" ||
+    lower === "lp" ||
+    lower === "lpf" ||
+    lower === "lpq"
+  ) {
+    return "lowpass";
+  }
+  if (lower === "notch" || lower === "no") {
+    return "notch";
+  }
   return "peaking";
+}
+
+function mapFilterCode(code: string): ParametricFilterType {
+  return normalizeWebAudioBiquadType(code);
+}
+
+export interface RbjBiquadCoefficients {
+  b0: number;
+  b1: number;
+  b2: number;
+  a0: number;
+  a1: number;
+  a2: number;
+}
+
+/**
+ * Computes normalized RBJ Audio-EQ-Cookbook biquad coefficients for all 6 parametric filter types:
+ * peaking, lowshelf, highshelf, highpass, lowpass, and notch.
+ */
+export function computeRbjBiquadCoefficients(
+  band: Pick<ParametricBand, "enabled" | "type" | "frequency" | "gainDb" | "q">,
+  sampleRate = 48_000
+): RbjBiquadCoefficients {
+  const identity: RbjBiquadCoefficients = { b0: 1, b1: 0, b2: 0, a0: 1, a1: 0, a2: 0 };
+  if (!band || !band.enabled) return identity;
+  const sr = Number.isFinite(sampleRate) ? Math.max(8_000, sampleRate) : 48_000;
+  if (!Number.isFinite(band.frequency)) {
+    return identity;
+  }
+  // Clamp frequency strictly to [20 Hz, 0.49 * sampleRate] and Q >= 0.05 so Nyquist/zero-Q never produces unstable poles
+  const f0 = clamp(band.frequency, 20, Math.max(20, sr * 0.49));
+  const q = clamp(Number.isFinite(band.q) ? band.q : 0.707, 0.05, 18);
+  const gainDb = clamp(Number.isFinite(band.gainDb) ? band.gainDb : 0, -24, 24);
+  const filterType = normalizeWebAudioBiquadType(band.type);
+
+  const w0 = (2 * Math.PI * f0) / sr;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const alpha = sinW0 / (2 * q);
+
+  let b0 = 1;
+  let b1 = 0;
+  let b2 = 0;
+  let a0 = 1;
+  let a1 = 0;
+  let a2 = 0;
+
+  if (filterType === "peaking") {
+    if (Math.abs(gainDb) < 0.01) return identity;
+    const A = Math.pow(10, gainDb / 40);
+    b0 = 1 + alpha * A;
+    b1 = -2 * cosW0;
+    b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha / A;
+  } else if (filterType === "lowshelf") {
+    if (Math.abs(gainDb) < 0.01) return identity;
+    const A = Math.pow(10, gainDb / 40);
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    b0 = A * (A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
+    b2 = A * (A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = -2 * (A - 1 + (A + 1) * cosW0);
+    a2 = A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha;
+  } else if (filterType === "highshelf") {
+    if (Math.abs(gainDb) < 0.01) return identity;
+    const A = Math.pow(10, gainDb / 40);
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    b0 = A * (A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
+    b2 = A * (A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = 2 * (A - 1 - (A + 1) * cosW0);
+    a2 = A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha;
+  } else if (filterType === "highpass") {
+    b0 = (1 + cosW0) * 0.5;
+    b1 = -(1 + cosW0);
+    b2 = (1 + cosW0) * 0.5;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (filterType === "lowpass") {
+    b0 = (1 - cosW0) * 0.5;
+    b1 = 1 - cosW0;
+    b2 = (1 - cosW0) * 0.5;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (filterType === "notch") {
+    b0 = 1;
+    b1 = -2 * cosW0;
+    b2 = 1;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  }
+
+  if (!Number.isFinite(a0) || Math.abs(a0) < 1e-12) return identity;
+  const nb0 = b0 / a0;
+  const nb1 = b1 / a0;
+  const nb2 = b2 / a0;
+  const na1 = a1 / a0;
+  const na2 = a2 / a0;
+  if (
+    !Number.isFinite(nb0) ||
+    !Number.isFinite(nb1) ||
+    !Number.isFinite(nb2) ||
+    !Number.isFinite(na1) ||
+    !Number.isFinite(na2)
+  ) {
+    return identity;
+  }
+  return {
+    b0: nb0,
+    b1: nb1,
+    b2: nb2,
+    a0: 1,
+    a1: na1,
+    a2: na2,
+  };
+}
+
+/**
+ * Evaluates the exact digital magnitude response (in dB) of a parametric band at `freqHz`.
+ */
+export function evaluateParametricBandGainDb(
+  band: Pick<ParametricBand, "enabled" | "type" | "frequency" | "gainDb" | "q">,
+  freqHz: number,
+  sampleRate = 48_000
+): number {
+  const sr = Number.isFinite(sampleRate) ? Math.max(8_000, sampleRate) : 48_000;
+  if (!Number.isFinite(freqHz)) return 0;
+  const c = computeRbjBiquadCoefficients(band, sr);
+  const w = (2 * Math.PI * clamp(freqHz, 1, sr * 0.499)) / sr;
+  const cw = Math.cos(w);
+  const sw = Math.sin(w);
+  const c2w = Math.cos(2 * w);
+  const s2w = Math.sin(2 * w);
+
+  const numRe = c.b0 + c.b1 * cw + c.b2 * c2w;
+  const numIm = -(c.b1 * sw + c.b2 * s2w);
+  const denRe = c.a0 + c.a1 * cw + c.a2 * c2w;
+  const denIm = -(c.a1 * sw + c.a2 * s2w);
+
+  const numSq = numRe * numRe + numIm * numIm;
+  const denSq = Math.max(1e-12, denRe * denRe + denIm * denIm);
+  return 10 * Math.log10(Math.max(1e-12, numSq / denSq));
 }
 
 /**
@@ -140,13 +334,13 @@ export function parseAutoEqText(rawText: string, fallbackName = "AutoEQ Import")
     }
 
     const filterMatch = line.match(
-      /^Filter\s*\d*\s*:\s*(ON|OFF)\s+(PK|PEAKING|LSC|LSQ|LS|LOWSHELF|HSC|HSQ|HS|HIGHSHELF)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(\d+(?:\.\d+)?))?/i
+      /^Filter\s*\d*\s*:\s*(ON|OFF)\s+(PK|PEAKING|LSC|LSQ|LS|LOWSHELF|HSC|HSQ|HS|HIGHSHELF|HPQ|HPF|HP|HIGHPASS|LPQ|LPF|LP|LOWPASS|NO|NOTCH)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz(?:\s+Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB)?(?:\s+Q\s+(\d+(?:\.\d+)?))?/i
     );
     if (filterMatch && bands.length < 10) {
       const enabled = filterMatch[1].toUpperCase() === "ON";
       const type = mapFilterCode(filterMatch[2]);
       const freq = Number(filterMatch[3]);
-      const gain = Number(filterMatch[4]);
+      const gain = filterMatch[4] !== undefined ? Number(filterMatch[4]) : 0;
       const q = filterMatch[5] !== undefined ? Number(filterMatch[5]) : 0.71;
       if (Number.isFinite(freq) && Number.isFinite(gain) && Number.isFinite(q)) {
         bands.push({
@@ -155,7 +349,7 @@ export function parseAutoEqText(rawText: string, fallbackName = "AutoEQ Import")
           type,
           frequency: Math.round(clamp(freq, 20, 20000)),
           gainDb: Math.round(clamp(gain, -24, 24) * 10) / 10,
-          q: Math.round(clamp(q, 0.1, 18) * 100) / 100,
+          q: Math.round(clamp(q, 0.05, 18) * 100) / 100,
         });
       }
     }

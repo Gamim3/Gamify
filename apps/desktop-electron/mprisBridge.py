@@ -10,10 +10,13 @@ KDE Connect, KDE Plasma, GNOME, Waybar, and playerctl all discover and control
 Gamify as a first-class native music player.
 """
 
+import atexit
 import hashlib
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -98,7 +101,22 @@ class GamifyMprisService:
         self.last_pos_ts = time.monotonic()
         self.cached_art_url = ""
         self.cached_art_file = ""
+        self.art_dir = self._init_art_dir()
         self.node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+
+    def _init_art_dir(self) -> str:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if runtime_dir and os.path.isdir(runtime_dir):
+            target = os.path.join(runtime_dir, "gamify-mpris")
+            try:
+                os.makedirs(target, mode=0o700, exist_ok=True)
+                os.chmod(target, 0o700)
+                return target
+            except Exception:
+                pass
+        tmp_dir = tempfile.mkdtemp(prefix="gamify-mpris-")
+        atexit.register(lambda d=tmp_dir: shutil.rmtree(d, ignore_errors=True))
+        return tmp_dir
 
     def current_position_us(self) -> int:
         pos = float(self.state.get("positionSec") or 0.0)
@@ -250,12 +268,20 @@ class GamifyMprisService:
                     data = resp.read(5 * 1024 * 1024)
                 if len(data) < 256:
                     return
-                tmp_dir = os.environ.get("TMPDIR") or "/tmp"
-                os.makedirs(tmp_dir, exist_ok=True)
-                digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
-                ext = "png" if data.startswith(b"\x89PNG") else "jpg"
-                out_path = os.path.join(tmp_dir, f"gamify-mpris-art-{digest}.{ext}")
-                with open(out_path, "wb") as f:
+                if data.startswith(b"\x89PNG"):
+                    ext = "png"
+                elif data.startswith(b"\xff\xd8\xff"):
+                    ext = "jpg"
+                elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    ext = "webp"
+                elif data.startswith(b"GIF8"):
+                    ext = "gif"
+                else:
+                    return
+                digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+                out_path = os.path.join(self.art_dir, f"art-{digest}.{ext}")
+                fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as f:
                     f.write(data)
 
                 def on_done():

@@ -43,7 +43,7 @@ pub struct Track {
     pub source: TrackSource,
 }
 
-/// Ingestion job submitted to the Emify Companion (Yubal-style YT download or upload).
+/// Ingestion job submitted to the Emify Companion (direct local audio upload).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestJob {
@@ -435,6 +435,8 @@ pub enum RealtimeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         guest_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_code: Option<String>,
@@ -647,6 +649,7 @@ mod tests {
                     platform: DevicePlatform::Web,
                     user: Some("alice".into()),
                     password: Some("secret".into()),
+                    session_token: None,
                     guest_token: None,
                     room_code: Some("EMIFY-9K2M".into()),
                 },

@@ -672,16 +672,31 @@ fn negotiate_windows_wasapi(
             map_wasapi_exclusive_hresult(e.code().0, target_sample_rate, device_label.clone())
         })?;
 
-        let mut fmt: WAVEFORMATEX = *mix_fmt_ptr;
-        CoTaskMemFree(Some(mix_fmt_ptr as *const core::ffi::c_void));
+        // H10: Keep the COM-allocated WAVEFORMATEX / WAVEFORMATEXTENSIBLE buffer alive via an RAII
+        // guard and mutate nSamplesPerSec / nAvgBytesPerSec in place so WASAPI never reads past
+        // a truncated stack copy when cbSize > 0.
+        struct CoTaskMemWaveFormatGuard(*mut WAVEFORMATEX);
+        impl Drop for CoTaskMemWaveFormatGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CoTaskMemFree(Some(self.0 as *const core::ffi::c_void));
+                    }
+                }
+            }
+        }
+        let mix_fmt_guard = CoTaskMemWaveFormatGuard(mix_fmt_ptr);
 
-        let probe_sr = target_sample_rate.unwrap_or(fmt.nSamplesPerSec);
-        fmt.nSamplesPerSec = probe_sr;
-        fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign as u32;
+        let fmt_ref = &mut *mix_fmt_guard.0;
+        let probe_sr = target_sample_rate.unwrap_or(fmt_ref.nSamplesPerSec);
+        fmt_ref.nSamplesPerSec = probe_sr;
+        fmt_ref.nAvgBytesPerSec = fmt_ref
+            .nSamplesPerSec
+            .saturating_mul(fmt_ref.nBlockAlign as u32);
 
         let hr_supported = audio_client.IsFormatSupported(
             AUDCLNT_SHAREMODE_EXCLUSIVE,
-            &fmt as *const WAVEFORMATEX,
+            mix_fmt_guard.0 as *const WAVEFORMATEX,
             None,
         );
         if hr_supported.is_err() {
@@ -710,7 +725,7 @@ fn negotiate_windows_wasapi(
             AUDCLNT_STREAMFLAGS_NOPERSIST,
             hns_period,
             0,
-            &fmt as *const WAVEFORMATEX,
+            mix_fmt_guard.0 as *const WAVEFORMATEX,
             None,
         );
         match init_res {

@@ -15,7 +15,12 @@ finish-args:
   - --filesystem=xdg-run/discord-ipc-1
   - --filesystem=xdg-run/app/com.discordapp.Discord:create
   - --talk-name=org.freedesktop.Notifications
-  - --talk-name=org.mpris.MediaPlayer2.*
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --own-name=org.mpris.MediaPlayer2.chromium.*
+  - --own-name=org.mpris.MediaPlayer2.gamify
+  - --own-name=org.mpris.MediaPlayer2.gamify.*
+  - --own-name=org.mpris.MediaPlayer2.dev.emify.client
+  - --own-name=org.mpris.MediaPlayer2.dev.emify.client.*
 modules:
   - name: gamify
     buildsystem: simple

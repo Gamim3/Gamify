@@ -18,7 +18,14 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { fuzzyMatchAny } from "../lib/fuzzySearch";
+import {
+  filterTracks,
+  findMatchingLyricSnippet,
+  hydrateCachedLyricsIndex,
+  parsePowerSearchQuery,
+} from "../lib/trackQuery";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 
@@ -62,6 +69,7 @@ export function CommandPalette({
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [lyricsIndexTick, setLyricsIndexTick] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -69,6 +77,13 @@ export function CommandPalette({
       setQuery("");
       setSelectedIdx(0);
       window.setTimeout(() => inputRef.current?.focus(), 10);
+      if (!IS_GAMIFY_LITE) {
+        void hydrateCachedLyricsIndex()
+          .then((count) => {
+            if (count > 0) setLyricsIndexTick((n) => n + 1);
+          })
+          .catch(() => {});
+      }
     }
   }, [open]);
 
@@ -145,7 +160,7 @@ export function CommandPalette({
       { id: "nav-artists", group: "Navigate", label: "Go to Artists", icon: Mic2, run: () => setActiveTab("artists") },
       { id: "nav-favs", group: "Navigate", label: "Go to Favorites", icon: Heart, run: () => setActiveTab("favorites") },
       { id: "nav-radio", group: "Navigate", label: "Go to Radio & Song Paths", icon: Radio, run: () => setActiveTab("radio") },
-      { id: "nav-ingest", group: "Navigate", label: "Go to Yubal Ingest", icon: CloudUpload, run: () => setActiveTab("ingest") },
+      { id: "nav-ingest", group: "Navigate", label: "Go to Local Upload", icon: CloudUpload, run: () => setActiveTab("ingest") },
       { id: "nav-tagger", group: "Navigate", label: "Go to Tag Studio (Picard)", icon: Tag, run: () => setActiveTab("tagger") },
       { id: "nav-connect", group: "Navigate", label: "Go to Connect, Cast & Jamify", icon: Cast, run: () => setActiveTab("connect") },
     ];
@@ -159,18 +174,38 @@ export function CommandPalette({
     };
 
     if (q) {
-      for (const t of tracks) {
-        if (match(t.title, `${t.artist} ${t.album}`)) {
+      const parsedPower = !IS_GAMIFY_LITE ? parsePowerSearchQuery(query) : null;
+      if (parsedPower && parsedPower.hasTokens) {
+        const matchedTracks = filterTracks(tracks, { query }).slice(0, 12);
+        const lyricPhrase = parsedPower.lyricsPhrases[0] ?? null;
+        for (const t of matchedTracks) {
+          const snippet = lyricPhrase ? findMatchingLyricSnippet(t, lyricPhrase) : null;
           out.push({
             id: `trk-${t.id}`,
             group: "Tracks",
             label: t.title,
-            subtitle: `${t.artist} · ${t.album}`,
+            subtitle: snippet
+              ? `♪ "${snippet}" · ${t.artist}`
+              : `${t.artist} · ${t.album}${t.bpm ? ` · ${Math.round(t.bpm)} BPM` : ""}`,
             icon: Music,
             cover: t.coverArtUrl,
-            run: () => playTrack(t, tracks),
+            run: () => playTrack(t, matchedTracks),
           });
-          if (out.filter((x) => x.group === "Tracks").length >= 6) break;
+        }
+      } else {
+        for (const t of tracks) {
+          if (match(t.title, `${t.artist} ${t.album}`)) {
+            out.push({
+              id: `trk-${t.id}`,
+              group: "Tracks",
+              label: t.title,
+              subtitle: `${t.artist} · ${t.album}`,
+              icon: Music,
+              cover: t.coverArtUrl,
+              run: () => playTrack(t, tracks),
+            });
+            if (out.filter((x) => x.group === "Tracks").length >= 6) break;
+          }
         }
       }
       for (const a of albums) {
@@ -227,6 +262,7 @@ export function CommandPalette({
     return out;
   }, [
     query,
+    lyricsIndexTick,
     tracks,
     albums,
     artists,
@@ -290,7 +326,11 @@ export function CommandPalette({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search tracks, albums, artists, or type a command…"
+            placeholder={
+              IS_GAMIFY_LITE
+                ? "Search tracks, albums, artists, or type a command…"
+                : 'Search or filter: bpm:120..140 key:8A codec:flac lyrics:"phrase"…'
+            }
             className="min-w-0 flex-1 bg-transparent text-base text-white placeholder-zinc-500 outline-none sm:text-sm"
           />
           <button

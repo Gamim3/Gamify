@@ -20,14 +20,15 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Plug,
   Plus,
   Radio,
   Search,
   Server,
   Settings,
-  Terminal,
   X,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { fuzzyMatchAny } from "../lib/fuzzySearch";
 import {
   createLocalPlaylist,
@@ -42,12 +43,7 @@ import {
 } from "../lib/localPlaylists";
 import { detectRuntimePlatform } from "../lib/nativeBridge";
 import { gamifyPluginRegistry } from "../lib/pluginRegistry";
-import {
-  DEV_INSPECTOR_NAV_TAB,
-  DEV_INSPECTOR_PLUGIN_ID,
-} from "../plugins/devInspectorPlugin";
 import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
-import { YUBAL_PLUGIN_ID } from "../plugins/yubalIngestPlugin";
 import { useViewportProfile } from "../hooks/useViewportProfile";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
@@ -122,36 +118,25 @@ export function SidebarNav() {
   const serverVersion = useEmifyStore((s) => s.serverVersion);
   const connectionStatus = useEmifyStore((s) => s.connectionStatus);
   const companionConnected = useEmifyStore((s) => s.companionConnected);
-  const spotidromeConfig = useEmifyStore((s) => s.spotidromeConfig);
-  const jamidromeConfig = useEmifyStore((s) => s.jamidromeConfig);
   const wsStatus = useEmifyStore((s) => s.wsStatus);
   const jamSession = useEmifyStore((s) => s.jamSession);
   const pluginSnapshot = useSyncExternalStore(
     (cb) => gamifyPluginRegistry.subscribe(cb),
     () => gamifyPluginRegistry.getSnapshotVersion()
   );
-  const yubalPluginEnabled = gamifyPluginRegistry.isPluginEnabled(YUBAL_PLUGIN_ID);
   const picardPluginEnabled = gamifyPluginRegistry.isPluginEnabled(PICARD_TAGGER_PLUGIN_ID);
-  const devInspectorPluginEnabled = gamifyPluginRegistry.isPluginEnabled(DEV_INSPECTOR_PLUGIN_ID);
   const hasCompanionFeatures =
     Boolean(serverConfig.companionUrl?.trim()) ||
     companionConnected ||
     sessionStatus === "demo" ||
-    Boolean(jamSession) ||
-    spotidromeConfig.enabled ||
-    jamidromeConfig.enabled;
+    Boolean(jamSession);
   const visibleLibraryItems = useMemo(() => {
     const base = hasCompanionFeatures
       ? LIBRARY_ITEMS
       : LIBRARY_ITEMS.filter((item) => item.id !== "connect");
     const extra: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
-    if (yubalPluginEnabled) {
-      const slotLabel =
-        gamifyPluginRegistry
-          .getUiSlots("sidebar-nav")
-          .find((s) => s.pluginId === YUBAL_PLUGIN_ID || s.navTabId === "ingest")?.label ??
-        "Discover";
-      extra.push({ id: "ingest", label: slotLabel, icon: Compass });
+    if (!IS_GAMIFY_LITE) {
+      extra.push({ id: "ingest", label: "Discover", icon: Compass });
     }
     if (picardPluginEnabled) {
       const slotLabel =
@@ -161,29 +146,20 @@ export function SidebarNav() {
         "Tag Studio";
       extra.push({ id: "tagger", label: slotLabel, icon: Tag });
     }
-    const devTail: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
-    if (devInspectorPluginEnabled) {
-      const slotLabel =
-        gamifyPluginRegistry
-          .getUiSlots("sidebar-nav")
-          .find(
-            (s) => s.pluginId === DEV_INSPECTOR_PLUGIN_ID || s.navTabId === DEV_INSPECTOR_NAV_TAB
-          )?.label ?? "Dev Inspector";
-      devTail.push({ id: DEV_INSPECTOR_NAV_TAB, label: slotLabel, icon: Terminal });
+    for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
+      extra.push({
+        id: `plugin:${p.id}`,
+        label: p.uiView?.navLabel ?? p.name,
+        icon: Plug,
+      });
     }
-    if (extra.length === 0 && devTail.length === 0) return base;
+    if (extra.length === 0) return base;
     const connectIdx = base.findIndex((item) => item.id === "connect");
     if (connectIdx >= 0) {
-      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx), ...devTail];
+      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx)];
     }
-    return [...base, ...extra, ...devTail];
-  }, [
-    hasCompanionFeatures,
-    yubalPluginEnabled,
-    picardPluginEnabled,
-    devInspectorPluginEnabled,
-    pluginSnapshot,
-  ]);
+    return [...base, ...extra];
+  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot]);
   const setServerModalOpen = useEmifyStore((s) => s.setServerModalOpen);
   const setSettingsModalOpen = useEmifyStore((s) => s.setSettingsModalOpen);
   const logout = useEmifyStore((s) => s.logout);
@@ -983,35 +959,24 @@ export function LandscapeIconRail({ onOpenSearch }: { onOpenSearch?: () => void 
   const viewport = useViewportProfile();
   const serverConfig = useEmifyStore((s) => s.serverConfig);
   const companionConnected = useEmifyStore((s) => s.companionConnected);
-  const spotidromeConfig = useEmifyStore((s) => s.spotidromeConfig);
-  const jamidromeConfig = useEmifyStore((s) => s.jamidromeConfig);
   const sessionStatus = useEmifyStore((s) => s.sessionStatus);
   const pluginSnapshot = useSyncExternalStore(
     (cb) => gamifyPluginRegistry.subscribe(cb),
     () => gamifyPluginRegistry.getSnapshotVersion()
   );
-  const yubalPluginEnabled = gamifyPluginRegistry.isPluginEnabled(YUBAL_PLUGIN_ID);
   const picardPluginEnabled = gamifyPluginRegistry.isPluginEnabled(PICARD_TAGGER_PLUGIN_ID);
-  const devInspectorPluginEnabled = gamifyPluginRegistry.isPluginEnabled(DEV_INSPECTOR_PLUGIN_ID);
   const hasCompanionFeatures =
     Boolean(serverConfig.companionUrl?.trim()) ||
     companionConnected ||
     sessionStatus === "demo" ||
-    Boolean(jamSession) ||
-    spotidromeConfig.enabled ||
-    jamidromeConfig.enabled;
+    Boolean(jamSession);
   const railItems = useMemo(() => {
     const base = hasCompanionFeatures
       ? LIBRARY_ITEMS
       : LIBRARY_ITEMS.filter((item) => item.id !== "connect");
     const extra: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
-    if (yubalPluginEnabled) {
-      const slotLabel =
-        gamifyPluginRegistry
-          .getUiSlots("sidebar-nav")
-          .find((s) => s.pluginId === YUBAL_PLUGIN_ID || s.navTabId === "ingest")?.label ??
-        "Discover";
-      extra.push({ id: "ingest", label: slotLabel, icon: Compass });
+    if (!IS_GAMIFY_LITE) {
+      extra.push({ id: "ingest", label: "Discover", icon: Compass });
     }
     if (picardPluginEnabled) {
       const slotLabel =
@@ -1021,29 +986,20 @@ export function LandscapeIconRail({ onOpenSearch }: { onOpenSearch?: () => void 
         "Tag Studio";
       extra.push({ id: "tagger", label: slotLabel, icon: Tag });
     }
-    const devTail: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
-    if (devInspectorPluginEnabled) {
-      const slotLabel =
-        gamifyPluginRegistry
-          .getUiSlots("sidebar-nav")
-          .find(
-            (s) => s.pluginId === DEV_INSPECTOR_PLUGIN_ID || s.navTabId === DEV_INSPECTOR_NAV_TAB
-          )?.label ?? "Dev Inspector";
-      devTail.push({ id: DEV_INSPECTOR_NAV_TAB, label: slotLabel, icon: Terminal });
+    for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
+      extra.push({
+        id: `plugin:${p.id}`,
+        label: p.uiView?.navLabel ?? p.name,
+        icon: Plug,
+      });
     }
-    if (extra.length === 0 && devTail.length === 0) return base;
+    if (extra.length === 0) return base;
     const connectIdx = base.findIndex((item) => item.id === "connect");
     if (connectIdx >= 0) {
-      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx), ...devTail];
+      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx)];
     }
-    return [...base, ...extra, ...devTail];
-  }, [
-    hasCompanionFeatures,
-    yubalPluginEnabled,
-    picardPluginEnabled,
-    devInspectorPluginEnabled,
-    pluginSnapshot,
-  ]);
+    return [...base, ...extra];
+  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot]);
 
   if (viewport.posture === "foldable_unfolded") {
     return null;

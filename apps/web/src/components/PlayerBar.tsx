@@ -26,9 +26,9 @@ import {
   X,
 } from "lucide-react";
 import { useViewportProfile } from "../hooks/useViewportProfile";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { audioEngine } from "../lib/audioEngine";
 import { emitPlayerSheetDrag } from "../lib/playerSheetDrag";
-import { generateTunableRadio } from "../lib/radioEngine";
 import { selectPrimaryRemoteSession } from "../store/slices/connectJamSlice";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
@@ -52,15 +52,21 @@ const MODE_LABELS: Record<TransitionMode, string> = {
   gapless: "GAPLESS",
   smart_crossfade: "SMART FADE",
   auto_mix: "AUTO MIX",
+  myxer: "MYXER",
 };
 
-const MODE_ORDER: TransitionMode[] = ["auto_mix", "smart_crossfade", "gapless", "off"];
+const MODE_ORDER: TransitionMode[] = IS_GAMIFY_LITE
+  ? ["auto_mix", "smart_crossfade", "gapless", "off"]
+  : ["myxer", "auto_mix", "smart_crossfade", "gapless", "off"];
 
 export function PlayerBar() {
   const localTrack = useEmifyStore((s) => s.currentTrack);
   const localIsPlaying = useEmifyStore((s) => s.isPlaying);
   const isTransitioning = useEmifyStore((s) => s.isTransitioning);
   const autoMixStatus = useEmifyStore((s) => s.autoMixStatus);
+  const smartSkipTarget = useEmifyStore((s) => s.smartSkipTarget);
+  const smartSkipInstantArmed = useEmifyStore((s) => s.smartSkipInstantArmed);
+  const instantSkipNow = useEmifyStore((s) => s.instantSkipNow);
   const activeDeck = useEmifyStore((s) => s.activeDeck);
   const localCurrentTime = useEmifyStore((s) => s.currentTime);
   const localDuration = useEmifyStore((s) => s.duration);
@@ -259,9 +265,6 @@ export function PlayerBar() {
   const isDesktopDockedQueue = viewport.width >= 1024;
   const queueActive = isDesktopDockedQueue ? rightPaneOpen : mobileQueueOpen;
   const playerBarControls = useEmifyStore((s) => s.playerBarControls);
-  const companionUrl = useEmifyStore((s) => s.serverConfig.companionUrl);
-  const companionConnected = useEmifyStore((s) => s.companionConnected);
-  const playTrack = useEmifyStore((s) => s.playTrack);
   const openShareModal = useEmifyStore((s) => s.openShareModal);
 
   const [dragVolume, setDragVolume] = useState<number | null>(null);
@@ -430,14 +433,9 @@ export function PlayerBar() {
     setNowPlayingOpen(true);
   };
 
-  const handleStartRadio = async () => {
+  const handleStartRadio = () => {
     if (!track) return;
-    const allTracks = useEmifyStore.getState().tracks;
-    const res = await generateTunableRadio(track, "Blend", allTracks, companionUrl, companionConnected);
-    if (res.tracks.length > 0) {
-      playTrack(res.tracks[0], res.tracks);
-      notify(`Started ${track.title} Radio (${res.tracks.length} tracks)`);
-    }
+    useEmifyStore.getState().startRadio(track, "Blend");
   };
 
   const openTrackMenu = (x: number, y: number) => {
@@ -952,6 +950,26 @@ export function PlayerBar() {
         </div>
       )}
 
+      {/* Slim top-edge animated Smart Skip / AutoMix progress bar (mobile & desktop mini-player) */}
+      {(isTransitioning || smartSkipTarget) && (
+        <div
+          data-testid="playerbar-smart-skip-progress"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[2.5px] overflow-hidden bg-white/10"
+        >
+          <div
+            className={`h-full transition-all duration-200 ${
+              smartSkipInstantArmed
+                ? "bg-gradient-to-r from-amber-400 to-orange-400"
+                : "bg-gradient-to-r from-violet-400 via-fuchsia-400 to-cyan-300"
+            }`}
+            style={{
+              width: `${Math.max(15, Math.min(100, autoMixStatus?.progressPct ?? 35))}%`,
+            }}
+          />
+        </div>
+      )}
+
       {/* Mobile horizontal swipe directional feedback overlays */}
       {isMobileFloating && dragOffset.x < -12 && (
         <div
@@ -1119,10 +1137,32 @@ export function PlayerBar() {
                   >
                     <LocalizedText kind="track" text={track.title} artist={track.artist} />
                   </button>
-                  {isTransitioning && (
-                    <span className="shrink-0 rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-300">
-                      {autoMixStatus ? `Mixing ${autoMixStatus.progressPct}%` : "Mixing"}
-                    </span>
+                  {(isTransitioning || smartSkipTarget) && (
+                    <button
+                      type="button"
+                      data-testid="playerbar-smart-skip-pill"
+                      data-touch-target="inline"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        instantSkipNow();
+                      }}
+                      title="Smart Skip in progress — click to Instant Skip now"
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition active:scale-95 ${
+                        smartSkipInstantArmed
+                          ? "bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/50"
+                          : "bg-violet-500/20 text-violet-200 hover:bg-violet-500/35"
+                      }`}
+                    >
+                      {smartSkipInstantArmed
+                        ? "Skip Now"
+                        : smartSkipTarget
+                          ? autoMixStatus
+                            ? `Smart Skip ${autoMixStatus.progressPct}%`
+                            : "Smart Skipping…"
+                          : autoMixStatus
+                            ? `Mixing ${autoMixStatus.progressPct}%`
+                            : "Mixing"}
+                    </button>
                   )}
                   {playerBarControls.signalPath && (
                     <button
@@ -1313,8 +1353,8 @@ export function PlayerBar() {
             <button
               type="button"
               onClick={() => void handleStartRadio()}
-              aria-label="Start Song Radio"
-              title="Start Song Radio"
+              aria-label="Start Endless Queue"
+              title="Start Endless Queue"
               className="hidden h-8 w-8 items-center justify-center rounded-full text-zinc-400 transition hover:bg-white/[0.08] hover:text-violet-300 lg:inline-flex"
             >
               <Radio className="h-3.5 w-3.5" />
@@ -1407,7 +1447,7 @@ export function PlayerBar() {
               onClick={cycleTransition}
               title={`Dual-Deck Engine (Deck ${activeDeck}) — Click to cycle transition mode`}
               className={`hidden h-7 items-center justify-center rounded-full border px-2.5 text-[10px] font-semibold tracking-wider transition lg:inline-flex ${
-                transitionMode === "auto_mix"
+                transitionMode === "auto_mix" || transitionMode === "myxer"
                   ? "border-violet-400/35 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25"
                   : "border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
               }`}
@@ -1504,7 +1544,7 @@ export function PlayerBar() {
             type="button"
             disabled={!track}
             aria-label="Track actions menu"
-            title="More actions (Radio, Jamify, Share, Playlist…)"
+            title="More actions (Endless Queue, Jamify, Share, Playlist…)"
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
               openTrackMenu(r.right, r.top - 8);

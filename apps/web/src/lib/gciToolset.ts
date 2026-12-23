@@ -26,8 +26,8 @@ export const GCI_TOOLSET_FEATURES: readonly GciFeatureItem[] = [
   },
   {
     id: "ingest",
-    label: "Music Ingest & Discovery",
-    summary: "YouTube Music / Yubal downloads, Tracked Playlists & Discover releases",
+    label: "Direct Local Upload & Discovery",
+    summary: "Direct audio file uploads into your music library & Discover releases",
   },
   {
     id: "disk_tools",
@@ -42,7 +42,6 @@ export const GCI_TOOLSET_FEATURES: readonly GciFeatureItem[] = [
 ] as const;
 
 export type GciModuleId =
-  | "yubal-ingest"
   | "cast-dlna"
   | "local-discovery"
   | "rich-scrobble"
@@ -56,12 +55,6 @@ export interface GciModuleDescriptor {
 }
 
 export const GCI_MODULES: readonly GciModuleDescriptor[] = [
-  {
-    id: "yubal-ingest",
-    label: "Yubal Music Ingest",
-    description: "Download tracks, albums & tracked playlists locally into your music folder",
-    defaultEnabled: true,
-  },
   {
     id: "cast-dlna",
     label: "Chromecast & DLNA / UPnP",
@@ -92,7 +85,6 @@ export type GciModuleStates = Record<GciModuleId, boolean>;
 
 export function getDefaultGciModules(): GciModuleStates {
   return {
-    "yubal-ingest": true,
     "cast-dlna": true,
     "local-discovery": true,
     "rich-scrobble": true,

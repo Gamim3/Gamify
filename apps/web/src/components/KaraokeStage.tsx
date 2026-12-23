@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Languages, Mic2, RotateCcw, Sliders, Sparkles, Upload } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Languages, Mic2, PictureInPicture2, RotateCcw, Sliders, Sparkles, Upload } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { audioEngine, type DspTelemetrySnapshot } from "../lib/audioEngine";
 import {
   cycleLyricsSourceForTrack,
@@ -9,11 +10,23 @@ import {
   saveLyricOffsetSec,
   type LyricsSourceId,
 } from "../lib/lyricsPlusClient";
-import { hasNonLatinScript, parseLyricsAuto, romanizeLyricText } from "../lib/lyricsParser";
+import {
+  hasNonLatinScript,
+  parseLyricsAuto,
+  romanizeLyricText,
+  type ParsedLyricLine,
+  type ParsedLyricWord,
+} from "../lib/lyricsParser";
 import {
   requestLyricsLocalization,
   type LocalizedLyricsPayload,
 } from "../lib/localizationStore";
+import {
+  getDesktopShellState,
+  getNativeBridge,
+  subscribeDesktopShellState,
+  type FloatingLyricFrame,
+} from "../lib/nativeBridge";
 import { saveCachedLyrics } from "../lib/offlineCache";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
@@ -150,6 +163,98 @@ export function computeLyricTiming(
   };
 }
 
+let rootFloatingLyricControllerMounted = false;
+
+export function setRootFloatingLyricControllerMounted(mounted: boolean): void {
+  rootFloatingLyricControllerMounted = mounted;
+}
+
+export function buildFloatingLyricFrame(params: {
+  lyricsResult: ParsedLyricsResult;
+  timing: LyricTimingSnapshot;
+  track: Track | null;
+  isPlaying: boolean;
+  showRomanization: boolean;
+  showTranslation: boolean;
+  remoteLocalization?: LocalizedLyricsPayload | null;
+}): FloatingLyricFrame {
+  const {
+    lyricsResult,
+    timing,
+    track,
+    isPlaying,
+    showRomanization,
+    showTranslation,
+    remoteLocalization,
+  } = params;
+
+  const activeLine =
+    lyricsResult.mode === "synced" && timing.activeIndex >= 0
+      ? (lyricsResult.lines[timing.activeIndex] as ParsedLyricLine | undefined)
+      : undefined;
+
+  if (!activeLine) {
+    return {
+      trackTitle: track?.title,
+      trackArtist: track?.artist,
+      lineText: track ? `${track.title} — ${track.artist}` : "♪",
+      isPlaying,
+    };
+  }
+
+  const romajiText = showRomanization
+    ? activeLine.romanization ??
+      remoteLocalization?.romanizedLines[timing.activeIndex] ??
+      romanizeLyricText(activeLine.text) ??
+      undefined
+    : undefined;
+  const translationText = showTranslation
+    ? activeLine.translation ??
+      remoteLocalization?.translatedLines[timing.activeIndex] ??
+      undefined
+    : undefined;
+
+  let activeWordIndex: number | undefined;
+  const wordsPayload = activeLine.words?.map((word, wIdx) => {
+    const nextWord = activeLine.words?.[wIdx + 1];
+    const fallbackLineEnd =
+      activeLine.endSec ??
+      lyricsResult.lines[timing.activeIndex + 1]?.timeSec ??
+      activeLine.timeSec + 4;
+    const wStart = word.startTimeSec ?? word.timeSec;
+    const wEnd = word.endSec ?? nextWord?.startTimeSec ?? nextWord?.timeSec ?? fallbackLineEnd;
+    const span = Math.max(0.08, wEnd - wStart);
+    const progress = Math.min(1, Math.max(0, (timing.adjustedTimeSec - wStart) / span));
+    if (timing.adjustedTimeSec >= wStart) {
+      activeWordIndex = wIdx;
+    }
+    return {
+      text: word.text,
+      progress,
+      isBackground: word.isBackground,
+    };
+  });
+
+  return {
+    trackTitle: track?.title,
+    trackArtist: track?.artist,
+    lineText: activeLine.text,
+    romajiText:
+      romajiText && romajiText.trim().toLowerCase() !== activeLine.text.trim().toLowerCase()
+        ? romajiText
+        : undefined,
+    translationText:
+      translationText &&
+      translationText.trim().toLowerCase() !== activeLine.text.trim().toLowerCase()
+        ? translationText
+        : undefined,
+    activeWordIndex,
+    words: wordsPayload,
+    singer: activeLine.singer,
+    isPlaying,
+  };
+}
+
 function readActiveDeckTime(fallbackSec: number): number {
   const maybeGetCurrentTime = (audioEngine as unknown as { getCurrentTime?: () => number })
     .getCurrentTime;
@@ -223,6 +328,14 @@ export function KaraokeStage({
   const showTranslation = lyricsOverlayMode === "translated" || lyricsOverlayMode === "both";
   const [remoteLocalization, setRemoteLocalization] = useState<LocalizedLyricsPayload | null>(null);
   const [localizingLyrics, setLocalizingLyrics] = useState(false);
+  const floatingLyricOpen = useSyncExternalStore(
+    subscribeDesktopShellState,
+    () => getDesktopShellState().floatingLyricOpen,
+    () => false
+  );
+  const lastFloatingFrameSentRef = useRef(0);
+  const nativeBridge = useMemo(() => getNativeBridge(), []);
+  const canUseFloatingLyrics = !IS_GAMIFY_LITE && nativeBridge.isDesktop;
   const lrcFileInputRef = useRef<HTMLInputElement | null>(null);
   const [dspSnapshot, setDspSnapshot] = useState<DspTelemetrySnapshot>(() =>
     audioEngine.getDspSnapshot()
@@ -238,7 +351,7 @@ export function KaraokeStage({
   });
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const lineRefs = useRef<(HTMLElement | null)[]>([]);
   const programmaticScrollUntilRef = useRef(0);
   const lastScrolledLineRef = useRef<number>(-1);
   const [activeDeckTime, setActiveDeckTime] = useState<number>(() =>
@@ -406,6 +519,19 @@ export function KaraokeStage({
     [lyricsResult.lines]
   );
 
+  const hasMultipleSingers = useMemo(() => {
+    if (IS_GAMIFY_LITE) return false;
+    const distinctSingers = new Set<string>();
+    for (const rawLine of lyricsResult.lines) {
+      const s = (rawLine as ParsedLyricLine).singer;
+      if (!s) continue;
+      if (s === "v2" || s === "duet") return true;
+      distinctSingers.add(s);
+      if (distinctSingers.size >= 2) return true;
+    }
+    return false;
+  }, [lyricsResult.lines]);
+
   // Smooth 60fps time interpolation ONLY when real word-by-word lyrics are active
   const [smoothTimeSec, setSmoothTimeSec] = useState(activeDeckTime);
   useEffect(() => {
@@ -531,6 +657,53 @@ export function KaraokeStage({
     setManualScrollPaused(false);
     seek(Math.max(0, lineTimeSec - lyricsOffsetSec));
   };
+
+  const handleToggleFloatingLyrics = useCallback(async () => {
+    if (!canUseFloatingLyrics || !nativeBridge.setFloatingLyricOpen) return;
+    const nextOpen = !floatingLyricOpen;
+    await nativeBridge.setFloatingLyricOpen(nextOpen, {
+      clickThrough: getDesktopShellState().floatingLyricClickThrough,
+    });
+  }, [canUseFloatingLyrics, nativeBridge, floatingLyricOpen]);
+
+  // Fallback frame streamer when KaraokeStage is mounted standalone (e.g. in unit tests);
+  // when App.tsx root controller is mounted, App.tsx streams frames even after NowPlaying closes.
+  useEffect(() => {
+    if (
+      rootFloatingLyricControllerMounted ||
+      !canUseFloatingLyrics ||
+      !floatingLyricOpen ||
+      !nativeBridge.pushFloatingLyricFrame
+    ) {
+      return;
+    }
+    const now = nowMs();
+    if (now - lastFloatingFrameSentRef.current < 50) return;
+    lastFloatingFrameSentRef.current = now;
+
+    void nativeBridge.pushFloatingLyricFrame(
+      buildFloatingLyricFrame({
+        lyricsResult,
+        timing,
+        track,
+        isPlaying,
+        showRomanization,
+        showTranslation,
+        remoteLocalization,
+      })
+    );
+  }, [
+    canUseFloatingLyrics,
+    floatingLyricOpen,
+    nativeBridge,
+    lyricsResult,
+    timing,
+    track,
+    isPlaying,
+    showRomanization,
+    showTranslation,
+    remoteLocalization,
+  ]);
 
   const handleResync = () => {
     setManualScrollPaused(false);
@@ -960,6 +1133,23 @@ export function KaraokeStage({
                   <Upload className="h-3 w-3" />
                   <span>Import ELRC/TTML</span>
                 </button>
+                {canUseFloatingLyrics && (
+                  <button
+                    type="button"
+                    data-testid="floating-lyric-toggle"
+                    aria-pressed={floatingLyricOpen}
+                    onClick={() => void handleToggleFloatingLyrics()}
+                    title="Toggle Always-on-Top Desktop Floating Lyric / Romaji Overlay Bar"
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                      floatingLyricOpen
+                        ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                        : "border-white/[0.08] bg-white/[0.05] text-zinc-300 hover:bg-white/[0.1] hover:text-white"
+                    }`}
+                  >
+                    <PictureInPicture2 className="h-3 w-3" />
+                    <span>{floatingLyricOpen ? "Overlay On" : "Floating Bar"}</span>
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -1015,76 +1205,236 @@ export function KaraokeStage({
               />
             )}
 
-            {lyricsResult.lines.map((line, idx) => {
+            {lyricsResult.lines.map((rawLine, idx) => {
+              const line = rawLine as ParsedLyricLine;
               const isCurrent = idx === timing.activeIndex;
               const isPast = timing.activeIndex >= 0 && idx < timing.activeIndex;
               const isNext = idx === timing.activeIndex + 1;
               const sweepPct = Math.round(timing.lineProgress * 100);
+              const singer = !IS_GAMIFY_LITE ? line.singer : undefined;
+              const effectiveSinger = singer ?? "v1";
+              const isBgLine = !IS_GAMIFY_LITE && Boolean(line.isBackground);
+              const showDuetStyle = hasMultipleSingers && !IS_GAMIFY_LITE;
 
-              return (
-                <div key={`${line.timeSec}-${idx}`} className="space-y-2">
-                  <button
-                    ref={(el) => {
-                      lineRefs.current[idx] = el;
-                    }}
-                    type="button"
-                    data-active={isCurrent ? "true" : "false"}
-                    onClick={() => handleSeekLine(line.timeSec)}
-                    className={`group block w-full text-left transition-all duration-300 focus-visible:outline-none ${
-                      immersive
-                        ? isCurrent
-                          ? "py-1 text-2xl font-bold leading-snug tracking-tight drop-shadow-[0_0_24px_rgba(167,139,250,0.4)] sm:text-[28px]"
-                          : isPast
-                            ? "py-0.5 text-lg font-semibold leading-snug text-white/25 hover:text-white/60 sm:text-xl"
-                            : isNext
-                              ? "py-0.5 text-xl font-semibold leading-snug text-white/60 hover:text-white/90 sm:text-2xl"
-                              : "py-0.5 text-lg font-semibold leading-snug text-white/40 hover:text-white/75 sm:text-xl"
-                        : `min-h-[44px] rounded-2xl px-3 py-2 focus-visible:outline-2 focus-visible:outline-violet-400 ${
-                            isCurrent
-                              ? "bg-white/[0.05] text-2xl font-bold leading-snug tracking-tight sm:text-3xl"
-                              : isPast
-                                ? "text-lg font-semibold leading-snug text-white/35 hover:bg-white/[0.03] hover:text-white/65 sm:text-2xl"
-                                : isNext
-                                  ? "text-xl font-semibold leading-snug text-white/70 hover:bg-white/[0.03] hover:text-white/90 sm:text-2xl"
-                                  : "text-xl font-semibold leading-snug text-white/50 hover:bg-white/[0.03] hover:text-white/80 sm:text-2xl"
-                          }`
-                    }`}
-                  >
-                    {isCurrent && line.words && line.words.length > 0 && !prefersReducedMotion ? (
-                      <span className="inline-flex flex-wrap gap-x-0">
-                        {line.words.map((word, wIdx) => {
-                          const nextWord = line.words?.[wIdx + 1];
-                          const fallbackLineEnd =
-                            line.endSec ??
-                            lyricsResult.lines[idx + 1]?.timeSec ??
-                            line.timeSec + 4;
-                          const wordEnd = word.endSec ?? nextWord?.timeSec ?? fallbackLineEnd;
-                          const wordSpan = Math.max(0.08, wordEnd - word.timeSec);
-                          const wordPct = Math.round(
-                            Math.min(1, Math.max(0, (timing.adjustedTimeSec - word.timeSec) / wordSpan)) *
-                              100
-                          );
-                          return (
-                            <span
-                              key={`${word.timeSec}-${wIdx}`}
-                              className="whitespace-pre-wrap"
-                              style={{
-                                backgroundImage: `linear-gradient(90deg, #ffffff ${wordPct}%, rgba(196, 181, 253, 0.42) ${wordPct}%)`,
+              const singerAccentSweep = !showDuetStyle
+                ? "rgba(196, 181, 253, 0.42)"
+                : effectiveSinger === "v2"
+                  ? "rgba(56, 189, 248, 0.48)"
+                  : effectiveSinger === "duet"
+                    ? "rgba(251, 191, 36, 0.42)"
+                    : "rgba(196, 181, 253, 0.42)";
+              const singerActiveColor = !showDuetStyle
+                ? "#ffffff"
+                : effectiveSinger === "v2"
+                  ? "#7dd3fc"
+                  : effectiveSinger === "duet"
+                    ? "#fde68a"
+                    : "#ffffff";
+              const duetAccentBarClass = !showDuetStyle
+                ? ""
+                : effectiveSinger === "v2"
+                  ? `border-l-2 pl-3 ${isCurrent ? "border-sky-300" : "border-sky-400/60"}`
+                  : effectiveSinger === "duet"
+                    ? `border-l-2 pl-3 ${isCurrent ? "border-amber-300/70" : "border-amber-400/45"}`
+                    : `border-l-2 pl-3 ${isCurrent ? "border-violet-300" : "border-violet-400/50"}`;
+
+              const renderInteractiveWords = (
+                wordList: ParsedLyricWord[],
+                isBackingRow = false
+              ) => (
+                <span className="inline-flex flex-wrap justify-start gap-x-0">
+                  {wordList.map((word, wIdx) => {
+                    const nextWord = wordList[wIdx + 1];
+                    const fallbackLineEnd =
+                      line.endSec ??
+                      lyricsResult.lines[idx + 1]?.timeSec ??
+                      line.timeSec + 4;
+                    const wordStart = word.startTimeSec ?? word.timeSec;
+                    const wordEnd =
+                      word.endSec ?? nextWord?.startTimeSec ?? nextWord?.timeSec ?? fallbackLineEnd;
+                    const wordSpan = Math.max(0.08, wordEnd - wordStart);
+                    const wordPct = Math.round(
+                      Math.min(1, Math.max(0, (timing.adjustedTimeSec - wordStart) / wordSpan)) *
+                        100
+                    );
+                    const applyGradient = isCurrent && !prefersReducedMotion;
+                    return (
+                      <span
+                        key={`${wordStart}-${wIdx}`}
+                        role={!IS_GAMIFY_LITE ? "button" : undefined}
+                        tabIndex={!IS_GAMIFY_LITE ? 0 : undefined}
+                        data-testid={!IS_GAMIFY_LITE ? "lyric-word-seek" : undefined}
+                        data-word-time={wordStart}
+                        onClick={
+                          !IS_GAMIFY_LITE
+                            ? (e) => {
+                                e.stopPropagation();
+                                handleSeekLine(wordStart);
+                              }
+                            : undefined
+                        }
+                        onKeyDown={
+                          !IS_GAMIFY_LITE
+                            ? (e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  handleSeekLine(wordStart);
+                                }
+                              }
+                            : undefined
+                        }
+                        onKeyUp={
+                          !IS_GAMIFY_LITE
+                            ? (e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                }
+                              }
+                            : undefined
+                        }
+                        className={`whitespace-pre-wrap rounded transition-colors ${
+                          !IS_GAMIFY_LITE ? "cursor-pointer hover:bg-white/10" : ""
+                        } ${isBackingRow ? "italic" : ""}`}
+                        style={
+                          applyGradient
+                            ? {
+                                backgroundImage: `linear-gradient(90deg, ${singerActiveColor} ${wordPct}%, ${singerAccentSweep} ${wordPct}%)`,
                                 WebkitBackgroundClip: "text",
                                 backgroundClip: "text",
                                 color: "transparent",
-                              }}
-                            >
-                              {word.text}
-                            </span>
-                          );
-                        })}
+                              }
+                            : undefined
+                        }
+                      >
+                        {word.text}
                       </span>
+                    );
+                  })}
+                </span>
+              );
+
+              const hasInteractiveWords =
+                !IS_GAMIFY_LITE &&
+                Boolean(
+                  (line.words && line.words.length > 0) ||
+                    (line.backgroundWords && line.backgroundWords.length > 0)
+                );
+              const LineTag = hasInteractiveWords ? "div" : "button";
+
+              return (
+                <div key={`${line.timeSec}-${idx}`} className="space-y-2">
+                  <LineTag
+                    ref={(el: HTMLElement | null) => {
+                      lineRefs.current[idx] = el;
+                    }}
+                    {...(hasInteractiveWords
+                      ? { role: "button", tabIndex: 0 }
+                      : { type: "button" as const })}
+                    data-active={isCurrent ? "true" : "false"}
+                    data-singer={effectiveSinger}
+                    data-background={isBgLine ? "true" : "false"}
+                    onClick={(e) => {
+                      if (
+                        (e.target as HTMLElement | null)?.closest?.(
+                          '[data-testid="lyric-word-seek"]'
+                        )
+                      ) {
+                        return;
+                      }
+                      handleSeekLine(line.timeSec);
+                    }}
+                    onKeyDown={
+                      hasInteractiveWords
+                        ? (e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              handleSeekLine(line.timeSec);
+                            }
+                          }
+                        : undefined
+                    }
+                    className={`group block w-full cursor-pointer text-left transition-all duration-300 focus-visible:outline-none ${duetAccentBarClass} ${
+                      isBgLine
+                        ? isCurrent
+                          ? "py-0.5 text-sm font-medium italic text-violet-200/80 sm:text-base"
+                          : "py-0.5 text-xs font-medium italic text-white/35 hover:text-white/65 sm:text-sm"
+                        : immersive
+                          ? isCurrent
+                            ? `py-1 text-2xl font-bold leading-snug tracking-tight ${
+                                showDuetStyle && effectiveSinger === "v2"
+                                  ? "text-sky-200 drop-shadow-[0_0_24px_rgba(56,189,248,0.48)]"
+                                  : showDuetStyle && effectiveSinger === "duet"
+                                    ? "text-amber-200 drop-shadow-[0_0_24px_rgba(251,191,36,0.42)]"
+                                    : "text-white drop-shadow-[0_0_24px_rgba(196,181,253,0.42)]"
+                              } sm:text-[28px]`
+                            : isPast
+                              ? `py-0.5 text-lg font-semibold leading-snug ${
+                                  showDuetStyle && effectiveSinger === "v2"
+                                    ? "text-sky-300/35 hover:text-sky-200/70"
+                                    : showDuetStyle && effectiveSinger === "duet"
+                                      ? "text-amber-200/35 hover:text-amber-100/70"
+                                      : "text-white/25 hover:text-white/60"
+                                } sm:text-xl`
+                              : isNext
+                                ? `py-0.5 text-xl font-semibold leading-snug ${
+                                    showDuetStyle && effectiveSinger === "v2"
+                                      ? "text-sky-200/55 hover:text-sky-100"
+                                      : showDuetStyle && effectiveSinger === "duet"
+                                        ? "text-amber-100/60 hover:text-amber-100"
+                                        : "text-white/60 hover:text-white/90"
+                                  } sm:text-2xl`
+                                : `py-0.5 text-lg font-semibold leading-snug ${
+                                    showDuetStyle && effectiveSinger === "v2"
+                                      ? "text-sky-200/55 hover:text-sky-100"
+                                      : showDuetStyle && effectiveSinger === "duet"
+                                        ? "text-amber-100/60 hover:text-amber-100"
+                                        : "text-white/40 hover:text-white/75"
+                                  } sm:text-xl`
+                          : `min-h-[44px] rounded-2xl px-3 py-2 focus-visible:outline-2 focus-visible:outline-violet-400 ${
+                              isCurrent
+                                ? `${
+                                    showDuetStyle && effectiveSinger === "v2"
+                                      ? "bg-sky-400/[0.08] text-sky-200"
+                                      : showDuetStyle && effectiveSinger === "duet"
+                                        ? "bg-amber-400/[0.08] text-amber-200"
+                                        : "bg-white/[0.05] text-white"
+                                  } text-2xl font-bold leading-snug tracking-tight sm:text-3xl`
+                                : isPast
+                                  ? `text-lg font-semibold leading-snug ${
+                                      showDuetStyle && effectiveSinger === "v2"
+                                        ? "text-sky-300/35 hover:bg-sky-400/[0.04] hover:text-sky-200/70"
+                                        : showDuetStyle && effectiveSinger === "duet"
+                                          ? "text-amber-200/35 hover:bg-amber-400/[0.04] hover:text-amber-100/70"
+                                          : "text-white/35 hover:bg-white/[0.03] hover:text-white/65"
+                                    } sm:text-2xl`
+                                  : isNext
+                                    ? `text-xl font-semibold leading-snug ${
+                                        showDuetStyle && effectiveSinger === "v2"
+                                          ? "text-sky-200/55 hover:bg-sky-400/[0.05] hover:text-sky-100"
+                                          : showDuetStyle && effectiveSinger === "duet"
+                                            ? "text-amber-100/60 hover:bg-amber-400/[0.05] hover:text-amber-100"
+                                            : "text-white/70 hover:bg-white/[0.03] hover:text-white/90"
+                                      } sm:text-2xl`
+                                    : `text-xl font-semibold leading-snug ${
+                                        showDuetStyle && effectiveSinger === "v2"
+                                          ? "text-sky-200/55 hover:bg-sky-400/[0.05] hover:text-sky-100"
+                                          : showDuetStyle && effectiveSinger === "duet"
+                                            ? "text-amber-100/60 hover:bg-amber-400/[0.05] hover:text-amber-100"
+                                            : "text-white/50 hover:bg-white/[0.03] hover:text-white/80"
+                                      } sm:text-2xl`
+                            }`
+                    }`}
+                  >
+                    {line.words && line.words.length > 0 && (!IS_GAMIFY_LITE || (isCurrent && !prefersReducedMotion)) ? (
+                      renderInteractiveWords(line.words, isBgLine)
                     ) : isCurrent && !immersive && !prefersReducedMotion ? (
                       <span
                         className="block"
                         style={{
-                          backgroundImage: `linear-gradient(90deg, #ffffff ${sweepPct}%, rgba(196, 181, 253, 0.45) ${sweepPct}%)`,
+                          backgroundImage: `linear-gradient(90deg, ${singerActiveColor} ${sweepPct}%, ${singerAccentSweep} ${sweepPct}%)`,
                           WebkitBackgroundClip: "text",
                           backgroundClip: "text",
                           color: "transparent",
@@ -1093,7 +1443,32 @@ export function KaraokeStage({
                         {line.text}
                       </span>
                     ) : (
-                      <span className={isCurrent ? "text-white" : undefined}>{line.text}</span>
+                      <span
+                        className={
+                          isCurrent
+                            ? showDuetStyle && effectiveSinger === "v2"
+                              ? "text-sky-200"
+                              : showDuetStyle && effectiveSinger === "duet"
+                                ? "text-amber-200"
+                                : "text-white"
+                            : undefined
+                        }
+                      >
+                        {line.text}
+                      </span>
+                    )}
+
+                    {!IS_GAMIFY_LITE && line.backgroundText && (
+                      <span
+                        data-testid="lyric-backing-vocal"
+                        className={`mt-0.5 block text-xs font-medium italic sm:text-sm ${
+                          isCurrent ? "text-violet-200/75" : "text-white/35"
+                        }`}
+                      >
+                        {line.backgroundWords && line.backgroundWords.length > 0
+                          ? renderInteractiveWords(line.backgroundWords, true)
+                          : `(${line.backgroundText})`}
+                      </span>
                     )}
 
                     {showRomanization && (() => {
@@ -1138,7 +1513,7 @@ export function KaraokeStage({
                         />
                       </span>
                     )}
-                  </button>
+                  </LineTag>
 
                   {isCurrent && timing.interlude.active && (
                     <InterludePill
@@ -1196,7 +1571,7 @@ export function KaraokeStage({
                 No synced `.lrc` lyrics found for this track yet.
               </p>
               <p className="text-xs text-zinc-400">
-                Gamify Connect automatically fetches LRCLIB synced lyrics during Yubal ingestion.
+                Gamify Connect automatically fetches LRCLIB synced lyrics during local uploads.
                 Vocal attenuation still works in real time above.
               </p>
             </div>

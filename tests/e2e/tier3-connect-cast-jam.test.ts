@@ -266,7 +266,7 @@ describe("Tier 3 — Integration & Multi-Context Pairwise Journeys (F5–F16)", 
       }
     });
 
-    it("T3-19: Radio Song Path + Yubal Ingest live job progression + Subscription delete chain", async () => {
+    it("T3-19: Radio Song Path + Discover Direct Local Upload live job progression", async () => {
       harness.mock.reset();
       const ctx = await harness.newIsolatedContext();
       try {
@@ -279,11 +279,14 @@ describe("Tier 3 — Integration & Multi-Context Pairwise Journeys (F5–F16)", 
         await page.getByText("AudioMuse-AI Vectors").waitFor({ state: "visible", timeout: 8000 });
         await page.getByRole("button", { name: /Play Path with AutoMix/i }).click();
 
-        await page.locator("aside").getByRole("button", { name: "Yubal Ingest", exact: true }).click();
-        await page.getByPlaceholder(/Paste YouTube Music/i).fill("https://music.youtube.com/playlist?list=PL_T3_PAIR");
-        await page.getByRole("button", { name: /Download & Tag/i }).click();
-        await page.getByText("PL_T3_PAIR").first().waitFor({ state: "visible", timeout: 8000 });
-        await page.locator('button[title="Remove subscription"]').first().click();
+        await page.locator("aside").getByRole("button", { name: "Discover", exact: true }).click();
+        await page.locator('[data-testid="discover-tab-ingest"]').click();
+        await page.locator('main input[type="file"]').setInputFiles({
+          name: "t3-pair-upload.flac",
+          mimeType: "audio/flac",
+          buffer: Buffer.from("fLaC\x00\x00\x00\x22mock"),
+        });
+        await page.getByText(/Uploaded 1 file|t3-pair-upload\.flac/i).first().waitFor({ state: "visible", timeout: 8000 });
 
         monitor.assertNoErrors("T3-19");
       } finally {

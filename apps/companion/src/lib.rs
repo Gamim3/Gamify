@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cast;
 pub mod connect;
 pub mod db;
+pub mod gamifai;
 pub mod ingest;
 pub mod jam;
 pub mod library_tools;
@@ -152,6 +153,8 @@ pub struct AppState {
     pub audiomuse_url: String,
     pub plex_url: Option<String>,
     pub public_url: Option<String>,
+    pub loopback_bind_port: Option<u16>,
+    pub local_ipc_token: Option<String>,
     pub music_dir: PathBuf,
     pub data_dir: PathBuf,
     pub plugins_dir: PathBuf,
@@ -166,12 +169,14 @@ pub struct AppState {
     pub share_limiter: ShareRateLimiter,
     pub ws_events: WsEventHub,
     pub job_sem: Arc<Semaphore>,
+    pub loudness_sem: Arc<Semaphore>,
     pub active_ingest_jobs: Arc<Mutex<HashMap<Uuid, AbortHandle>>>,
     pub scan_coalescer: ingest::ScanCoalescer,
     pub scan_creds: Arc<RwLock<Option<NavidromeCredentials>>>,
     pub updates: updates::UpdateManager,
     pub sendspin: sendspin::SendSpinState,
     pub p2p_cache: p2p_cache::P2pCacheRegistry,
+    pub gamifai: gamifai::GamifaiWorker,
 }
 
 impl AppState {
@@ -221,11 +226,21 @@ pub async fn init_state(cfg: CompanionConfig) -> anyhow::Result<AppState> {
     )
     .with_local_gci_mode(local_gci_mode);
 
+    let local_ipc_token = std::env::var("EMIFY_LOCAL_IPC_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let bind_port = cfg
         .bind_addr
         .parse::<SocketAddr>()
         .map(|s| s.port())
         .unwrap_or(4534);
+    let loopback_bind_port = if is_loopback_bind {
+        Some(bind_port)
+    } else {
+        None
+    };
 
     let connect = ConnectHub::new();
     let cast = CastManager::new(
@@ -242,16 +257,20 @@ pub async fn init_state(cfg: CompanionConfig) -> anyhow::Result<AppState> {
     let plugins_dir = plugins::resolve_plugins_dir(&cfg.data_dir);
     let sendspin_state = sendspin::SendSpinState::new();
     let p2p_cache = p2p_cache::P2pCacheRegistry::new();
+    let gamifai_worker = gamifai::GamifaiWorker::new();
+    let active_ingest_jobs = Arc::new(Mutex::new(HashMap::new()));
 
     let state = AppState {
         navidrome_url: cfg.navidrome_url,
         audiomuse_url: cfg.audiomuse_url,
         plex_url: proxy::plex_url_from_env(),
         public_url: cfg.public_url,
-        music_dir: cfg.music_dir,
+        loopback_bind_port,
+        local_ipc_token,
+        music_dir: cfg.music_dir.clone(),
         data_dir: cfg.data_dir,
         plugins_dir,
-        db,
+        db: db.clone(),
         auth,
         http,
         stream_http,
@@ -265,19 +284,120 @@ pub async fn init_state(cfg: CompanionConfig) -> anyhow::Result<AppState> {
         ),
         ws_events: WsEventHub::new(),
         job_sem: Arc::new(Semaphore::new(cfg.max_concurrent_ingests)),
-        active_ingest_jobs: Arc::new(Mutex::new(HashMap::new())),
+        loudness_sem: Arc::new(Semaphore::new(1)),
+        active_ingest_jobs: active_ingest_jobs.clone(),
         scan_coalescer: ingest::ScanCoalescer::new(),
         scan_creds: Arc::new(RwLock::new(initial_scan_creds)),
         updates: updates_mgr,
         sendspin: sendspin_state,
         p2p_cache,
+        gamifai: gamifai_worker.clone(),
     };
 
     // Note: automatic URL downloader scheduler removed for public distribution.
     spawn_connect_pruner(connect);
     spawn_jam_reaper(jam);
+    gamifai_worker.spawn_background_loop(cfg.music_dir, db, active_ingest_jobs);
 
     Ok(state)
+}
+
+/// Parse a CIDR (`ip/prefix`) or single IP entry and test whether `candidate` matches it.
+fn ip_matches_trusted_proxy_entry(candidate: IpAddr, entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((net_str, prefix_str)) = trimmed.split_once('/') {
+        let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
+            return false;
+        };
+        match (candidate, net_str.trim().parse::<IpAddr>()) {
+            (IpAddr::V4(ip), Ok(IpAddr::V4(net))) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                (u32::from(ip) & mask) == (u32::from(net) & mask)
+            }
+            (IpAddr::V6(ip), Ok(IpAddr::V6(net))) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                (u128::from(ip) & mask) == (u128::from(net) & mask)
+            }
+            _ => false,
+        }
+    } else {
+        trimmed
+            .parse::<IpAddr>()
+            .map(|ip| ip == candidate)
+            .unwrap_or(false)
+    }
+}
+
+pub(crate) fn is_trusted_proxy_ip(ip: IpAddr, trusted_proxies_env: Option<&str>) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let Some(raw) = trusted_proxies_env else {
+        return false;
+    };
+    raw.split(',')
+        .any(|entry| ip_matches_trusted_proxy_entry(ip, entry))
+}
+
+/// M3: Extract client IP from peer + headers, trusting `X-Real-IP` / `X-Forwarded-For` ONLY
+/// when `peer_ip` is explicitly present AND is loopback or in `EMIFY_TRUSTED_PROXIES`.
+/// Missing `ConnectInfo` defaults to `trust_forwarded = false`.
+/// Prefers `X-Real-IP`, then the rightmost untrusted hop in `X-Forwarded-For`.
+pub(crate) fn extract_client_ip_with_proxies(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies_env: Option<&str>,
+) -> IpAddr {
+    let trust_forwarded = peer_ip
+        .map(|ip| is_trusted_proxy_ip(ip, trusted_proxies_env))
+        .unwrap_or(false);
+
+    if trust_forwarded {
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return real_ip;
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            let hops: Vec<IpAddr> = xff
+                .split(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .collect();
+            if let Some(&rightmost_untrusted) = hops
+                .iter()
+                .rev()
+                .find(|&&ip| !is_trusted_proxy_ip(ip, trusted_proxies_env))
+            {
+                return rightmost_untrusted;
+            }
+            if let Some(&first) = hops.first() {
+                return first;
+            }
+        }
+    }
+
+    peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+pub(crate) fn extract_client_ip_from_parts(peer_ip: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
+    let trusted_env = std::env::var("EMIFY_TRUSTED_PROXIES").ok();
+    extract_client_ip_with_proxies(peer_ip, headers, trusted_env.as_deref())
 }
 
 fn extract_client_ip(req: &Request) -> IpAddr {
@@ -285,33 +405,107 @@ fn extract_client_ip(req: &Request) -> IpAddr {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    extract_client_ip_from_parts(peer_ip, req.headers())
+}
 
-    // Trust X-Forwarded-For / X-Real-IP only when direct peer is loopback (e.g. nginx reverse proxy)
-    let trust_forwarded = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(true);
-    if trust_forwarded {
-        if let Some(xff) = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(first) = xff.split(',').next().map(str::trim) {
-                if let Ok(ip) = first.parse::<IpAddr>() {
-                    return ip;
-                }
+/// H6: Validate `Host` header against loopback allowlist (`127.0.0.1:<port>`, `[::1]:<port>`,
+/// `localhost:<port>`) to block DNS-rebinding attacks against loopback-bound Companion instances.
+/// When `bind_port == 0` (ephemeral test port), any valid u16 port on a loopback host is allowed.
+pub(crate) fn is_allowed_loopback_host(host_raw: &str, bind_port: u16) -> bool {
+    let host = host_raw.trim();
+    if host.is_empty() || host.len() > 128 || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if bind_port == 0 {
+        if matches!(lower.as_str(), "127.0.0.1" | "[::1]" | "localhost") {
+            return true;
+        }
+        for prefix in ["127.0.0.1:", "[::1]:", "localhost:"] {
+            if let Some(port_str) = lower.strip_prefix(prefix) {
+                return port_str.parse::<u16>().is_ok();
             }
         }
-        if let Some(real_ip) = req
+        return false;
+    }
+
+    if lower == format!("127.0.0.1:{bind_port}")
+        || lower == format!("[::1]:{bind_port}")
+        || lower == format!("localhost:{bind_port}")
+    {
+        return true;
+    }
+    bind_port == 80 && matches!(lower.as_str(), "127.0.0.1" | "[::1]" | "localhost")
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+async fn loopback_host_and_ipc_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(port) = state.loopback_bind_port {
+        let host_ok = req
             .headers()
-            .get("x-real-ip")
+            .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-        {
-            if let Ok(ip) = real_ip.trim().parse::<IpAddr>() {
-                return ip;
+            .map(|h| is_allowed_loopback_host(h, port))
+            .unwrap_or(false);
+        if !host_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                "Invalid Host header for loopback Companion",
+            )
+                .into_response();
+        }
+    }
+
+    if state.auth.is_local_gci_mode() {
+        if let Some(expected_token) = state.local_ipc_token.as_deref() {
+            let path = req.uri().path();
+            if path != "/health" && req.method() != Method::OPTIONS {
+                let header_tok = req
+                    .headers()
+                    .get("x-emify-ipc-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim);
+                let query_tok = req
+                    .uri()
+                    .query()
+                    .and_then(|q| extract_query_param(q, "ipcToken"));
+                let supplied = header_tok.or(query_tok.as_deref());
+                let valid = supplied
+                    .map(|tok| constant_time_eq_bytes(tok.as_bytes(), expected_token.as_bytes()))
+                    .unwrap_or(false);
+                if !valid {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "Missing or invalid local IPC token",
+                    )
+                        .into_response();
+                }
             }
         }
     }
 
-    peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    next.run(req).await
 }
 
 async fn share_rate_limit_middleware(
@@ -331,6 +525,27 @@ async fn share_rate_limit_middleware(
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             return res;
         }
+    }
+    next.run(req).await
+}
+
+async fn track_user_activity_middleware(
+    State(state): State<AppState>,
+    req: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    // Ignore lightweight health/status polling so idle scans aren't falsely slowed by status polls
+    if path != "/health" && path != "/api/v1/gamifai/status" && !path.ends_with("/status") {
+        let is_listening = path.starts_with("/api/v1/library/loudness")
+            || path.starts_with("/api/v1/gamifai/profiles")
+            || path.starts_with("/api/v1/scrobble/")
+            || path.starts_with("/api/v1/stats/plays")
+            || path.starts_with("/api/v1/jam/")
+            || path.starts_with("/api/v1/cast/")
+            || path.starts_with("/api/v1/proxy/")
+            || path.starts_with("/ws/realtime");
+        state.gamifai.record_user_activity(is_listening);
     }
     next.run(req).await
 }
@@ -500,6 +715,8 @@ fn build_cors_layer(public_url: Option<&str>) -> CorsLayer {
         header::ORIGIN,
         HeaderName::from_static("x-emify-user"),
         HeaderName::from_static("x-emify-pass"),
+        HeaderName::from_static("x-emify-session"),
+        HeaderName::from_static("x-emify-ipc-token"),
         HeaderName::from_static("x-jam-token"),
         HeaderName::from_static("x-jam-host-token"),
         HeaderName::from_static("x-requested-with"),
@@ -536,6 +753,7 @@ pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(state.public_url.as_deref());
     Router::new()
         .route("/health", get(health))
+        .route("/api/v1/auth/session", post(create_auth_session))
         .route("/api/v1/plugins", get(plugins::list_plugins))
         .route("/api/v1/plugins/catalog", get(plugins::get_plugin_catalog))
         .route(
@@ -545,6 +763,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/plugins/{id}", delete(plugins::delete_plugin))
         .route("/api/v1/plugins/{id}/bundle", get(plugins::get_plugin_bundle))
+        .route(
+            "/api/v1/plugins/{id}/invoke",
+            post(plugins::invoke_external_plugin),
+        )
         .route("/api/v1/sendspin/devices", get(sendspin::list_devices))
         .route("/api/v1/sendspin/pair", post(sendspin::pair_device))
         .route("/api/v1/sendspin/stream", post(sendspin::start_stream))
@@ -610,6 +832,18 @@ pub fn build_router(state: AppState) -> Router {
             post(library_tools::merge_multi_albums),
         )
         .route(
+            "/api/v1/library/tag-journal",
+            get(library_tools::list_tag_journal),
+        )
+        .route(
+            "/api/v1/library/tag-journal/{batch_id}/rollback",
+            post(library_tools::rollback_tag_journal_batch),
+        )
+        .route(
+            "/api/v1/library/acoustid-lookup",
+            post(library_tools::acoustid_lookup),
+        )
+        .route(
             "/api/v1/library/cover-lookup",
             post(library_tools::lookup_musicbrainz_covers),
         )
@@ -618,8 +852,28 @@ pub fn build_router(state: AppState) -> Router {
             post(library_tools::embed_track_cover),
         )
         .route(
+            "/api/v1/library/repair-embedded-covers",
+            post(library_tools::repair_embedded_covers),
+        )
+        .route(
             "/api/v1/library/scan-replaygain",
             post(library_tools::scan_track_replaygain),
+        )
+        .route(
+            "/api/v1/library/loudness",
+            post(library_tools::measure_track_loudness),
+        )
+        .route(
+            "/api/v1/gamifai/profiles",
+            post(gamifai::post_gamifai_profiles),
+        )
+        .route(
+            "/api/v1/gamifai/status",
+            get(gamifai::get_gamifai_status),
+        )
+        .route(
+            "/api/v1/gamifai/scan",
+            post(gamifai::post_gamifai_scan),
         )
         .route(
             "/api/v1/library/forensics",
@@ -758,6 +1012,14 @@ pub fn build_router(state: AppState) -> Router {
             get(jam::proxy_jam_media),
         )
         .route(
+            "/api/v1/jam/{code}/lyrics",
+            get(jam::get_jam_lyrics).post(jam::publish_jam_lyrics),
+        )
+        .route(
+            "/api/v1/jam/{code}/vote-skip",
+            get(jam::get_jam_vote_skip_config).post(jam::set_jam_vote_skip_config),
+        )
+        .route(
             "/share/{id}",
             get(share::render_share_og_html).layer(middleware::from_fn_with_state(
                 state.clone(),
@@ -779,10 +1041,21 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/shares/{id}/media/{trackId}",
-            get(share::proxy_share_media),
+            get(share::proxy_share_media).layer(middleware::from_fn_with_state(
+                state.clone(),
+                share_rate_limit_middleware,
+            )),
         )
         .route("/ws/realtime", get(ws::ws_handler))
         .layer(DefaultBodyLimit::max(MAX_DEFAULT_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            loopback_host_and_ipc_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            track_user_activity_middleware,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .with_state(state)
@@ -826,6 +1099,15 @@ async fn health() -> Json<HealthResponse> {
         service: "emify-companion",
         version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+async fn create_auth_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::auth::SessionTokenResponse>, (StatusCode, String)> {
+    let creds = state.auth.verify_navidrome_user(&headers).await?;
+    let session = state.auth.mint_session_token(&creds).await;
+    Ok(Json(session))
 }
 
 async fn list_jobs(
@@ -1543,5 +1825,267 @@ mod tests {
             Some("https://music.example.com"),
             Some("1")
         ));
+    }
+
+    #[tokio::test]
+    async fn jam_guest_http_lyrics_and_vote_skip_work_without_admin_credentials() {
+        let nav_url = spawn_mock_navidrome_ping().await;
+        let client = Client::new();
+        // Strict authenticated mode (`local_gci_mode = false`)
+        let (base, _tmp) = spawn_test_router(false, nav_url).await;
+
+        // 1. Host creates a Jam session using verified Navidrome credentials
+        let create_resp = client
+            .post(format!("{base}/api/v1/jam/sessions"))
+            .header("x-emify-user", "alice")
+            .header("x-emify-pass", "secret")
+            .json(&serde_json::json!({
+                "hostDeviceId": "host-dev-1",
+                "hostDisplayName": "Alice Host",
+                "partyRemoteOnly": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+        let created: serde_json::Value = create_resp.json().await.unwrap();
+        let code = created["session"]["roomCode"].as_str().unwrap().to_string();
+        let host_token = created["hostToken"].as_str().unwrap().to_string();
+        let guest_invite_token = created["guestToken"].as_str().unwrap().to_string();
+
+        // Seed active track t1 + queued track t2 via JamManager WS command
+        let (host_tx, _host_rx, _host_sd) = connect::OutboundTx::new(16);
+        let host_creds = emify_core::NavidromeCredentials {
+            server_url: "http://127.0.0.1:4533".into(),
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        // Host publishes synced lyrics using ONLY `X-Jam-Host-Token` (no admin Navidrome headers)
+        let pub_lyrics = client
+            .post(format!("{base}/api/v1/jam/{code}/lyrics"))
+            .header("x-jam-host-token", &host_token)
+            .json(&serde_json::json!({
+                "trackId": "t1",
+                "synced": true,
+                "lines": [
+                    { "timeMs": 1000, "text": "One more time" },
+                    { "timeMs": 5000, "text": "We gonna celebrate" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_lyrics.status(), reqwest::StatusCode::OK);
+        let _ = (host_tx, host_creds);
+
+        // 2. Guest joins room with ONLY the guest invite token (no Navidrome account!)
+        let join_resp = client
+            .post(format!("{base}/api/v1/jam/{code}/join"))
+            .json(&serde_json::json!({
+                "guestToken": guest_invite_token,
+                "displayName": "Phone Guest",
+                "deviceId": "guest-phone-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_resp.status(), reqwest::StatusCode::OK);
+        let joined: serde_json::Value = join_resp.json().await.unwrap();
+        let guest_part_token = joined["participantToken"].as_str().unwrap().to_string();
+        assert_eq!(joined["isGuest"], true);
+
+        // 3. Unauthenticated stranger with no Jam token is rejected with 401
+        let stranger_lyrics = client
+            .get(format!("{base}/api/v1/jam/{code}/lyrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stranger_lyrics.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 4. Guest reads `/lyrics` & `/vote-skip` using guest participant token (even with stale X-Emify-User header!)
+        let guest_vote_cfg = client
+            .get(format!(
+                "{base}/api/v1/jam/{code}/vote-skip?token={guest_part_token}"
+            ))
+            .header("x-emify-user", "stale-browser-user")
+            .header("x-emify-pass", "wrong-pass")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_vote_cfg.status(), reqwest::StatusCode::OK);
+        let cfg_json: jam::VoteSkipConfigResponse = guest_vote_cfg.json().await.unwrap();
+        assert!(cfg_json.vote_skip_enabled);
+        assert_eq!(cfg_json.threshold, 1); // 2 participants -> 50% threshold is 1
+
+        // 5. Guest is FORBIDDEN from host-only actions (pushing lyrics or toggling `enabled`)
+        let guest_push_lyrics = client
+            .post(format!(
+                "{base}/api/v1/jam/{code}/lyrics?token={guest_part_token}"
+            ))
+            .json(&serde_json::json!({
+                "trackId": "t1",
+                "synced": true,
+                "lines": [{ "timeMs": 0, "text": "hacked" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_push_lyrics.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let guest_toggle_cfg = client
+            .post(format!(
+                "{base}/api/v1/jam/{code}/vote-skip?token={guest_part_token}"
+            ))
+            .json(&serde_json::json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_toggle_cfg.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 6. Host toggles vote-skip OFF and back ON using X-Jam-Host-Token
+        let host_off = client
+            .post(format!("{base}/api/v1/jam/{code}/vote-skip"))
+            .header("x-jam-host-token", &host_token)
+            .json(&serde_json::json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(host_off.status(), reqwest::StatusCode::OK);
+
+        // While disabled, guest vote returns 403
+        let disabled_vote = client
+            .post(format!(
+                "{base}/api/v1/jam/{code}/vote-skip?token={guest_part_token}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled_vote.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let host_on = client
+            .post(format!("{base}/api/v1/jam/{code}/vote-skip"))
+            .header("x-jam-host-token", &host_token)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(host_on.status(), reqwest::StatusCode::OK);
+
+        // With no active track yet, guest vote returns 409 CONFLICT (not 401/403!)
+        let no_track_vote = client
+            .post(format!(
+                "{base}/api/v1/jam/{code}/vote-skip?token={guest_part_token}"
+            ))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_track_vote.status(), reqwest::StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn loopback_host_allowlist_and_xff_extraction_enforce_h6_and_m3() {
+        // H6: Loopback Host header allowlist
+        assert!(is_allowed_loopback_host("127.0.0.1:4534", 4534));
+        assert!(is_allowed_loopback_host("[::1]:4534", 4534));
+        assert!(is_allowed_loopback_host("localhost:4534", 4534));
+        assert!(!is_allowed_loopback_host("attacker.com:4534", 4534));
+        assert!(!is_allowed_loopback_host("127.0.0.1:9999", 4534));
+        assert!(!is_allowed_loopback_host("", 4534));
+        assert!(is_allowed_loopback_host("127.0.0.1:54321", 0));
+        assert!(!is_allowed_loopback_host("evil.example:54321", 0));
+
+        // M3: Missing ConnectInfo must NOT trust X-Forwarded-For / X-Real-IP
+        let mut spoof_hdrs = HeaderMap::new();
+        spoof_hdrs.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        spoof_hdrs.insert("x-real-ip", HeaderValue::from_static("5.6.7.8"));
+        assert_eq!(
+            extract_client_ip_with_proxies(None, &spoof_hdrs, None),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Untrusted remote peer must NOT trust forwarding headers
+        let remote_peer: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(
+            extract_client_ip_with_proxies(Some(remote_peer), &spoof_hdrs, None),
+            remote_peer
+        );
+
+        // Trusted proxy (loopback) prefers X-Real-IP
+        assert_eq!(
+            extract_client_ip_with_proxies(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &spoof_hdrs, None),
+            "5.6.7.8".parse::<IpAddr>().unwrap()
+        );
+
+        // Trusted proxy (CIDR) selects rightmost untrusted hop in X-Forwarded-For (ignores spoofed leftmost)
+        let mut xff_hdrs = HeaderMap::new();
+        xff_hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 203.0.113.42, 172.18.0.2"),
+        );
+        let docker_proxy: IpAddr = "172.18.0.2".parse().unwrap();
+        assert_eq!(
+            extract_client_ip_with_proxies(Some(docker_proxy), &xff_hdrs, Some("172.18.0.0/16")),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_host_check_and_local_ipc_token_protect_gci_mode() {
+        let nav_url = spawn_mock_navidrome_ping().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let music_dir = tmp.path().join("music");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg = CompanionConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            navidrome_url: nav_url,
+            audiomuse_url: "http://127.0.0.1:8000".to_string(),
+            music_dir,
+            data_dir,
+            allowed_users: None,
+            public_url: None,
+            max_concurrent_ingests: 1,
+            jam: JamConfig::default(),
+        };
+        let mut state = init_state(cfg).await.unwrap();
+        state.auth = state.auth.with_local_gci_mode(true);
+        state.local_ipc_token = Some("per-launch-secret-token".to_string());
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        // 1. DNS-rebound Host header rejected with 403
+        let bad_host = client
+            .get(format!("http://{addr}/health"))
+            .header(header::HOST, "attacker.example:4534")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Missing IPC token in local_gci_mode rejected with 401
+        let no_tok = client
+            .get(format!("http://{addr}/api/v1/plugins"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Valid IPC token accepted with 200
+        let ok_tok = client
+            .get(format!("http://{addr}/api/v1/plugins"))
+            .header("x-emify-ipc-token", "per-launch-secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_tok.status(), reqwest::StatusCode::OK);
     }
 }

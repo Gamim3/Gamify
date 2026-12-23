@@ -15,6 +15,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { EQ_PRESETS, audioEngine } from "../lib/audioEngine";
+import { toSafeDownloadUrl } from "../lib/safeUrl";
 import type { EqSettings, Track, TransitionMode } from "../types/music";
 
 interface PublicShareTrack {
@@ -583,18 +584,24 @@ export function PublicShareView({ shareId }: { shareId: string }) {
                   )}
 
                   {/* Mobile-only Download pill (playback controls live in the floating bottom playhead on phone) */}
-                  {share.allowDownload && activeTrack.downloadUrl && (
-                    <div className="mt-3 sm:hidden">
-                      <a
-                        href={activeTrack.downloadUrl}
-                        download
-                        className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-4 text-xs font-semibold text-zinc-100 transition hover:bg-white/[0.15]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Download
-                      </a>
-                    </div>
-                  )}
+                  {(() => {
+                    const safeDownloadUrl = share.allowDownload
+                      ? toSafeDownloadUrl(activeTrack.downloadUrl)
+                      : undefined;
+                    if (!safeDownloadUrl) return null;
+                    return (
+                      <div className="mt-3 sm:hidden">
+                        <a
+                          href={safeDownloadUrl}
+                          download
+                          className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-4 text-xs font-semibold text-zinc-100 transition hover:bg-white/[0.15]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download
+                        </a>
+                      </div>
+                    );
+                  })()}
 
                   {/* Desktop/Tablet Inline Controls */}
                   <div className="mt-5 hidden flex-wrap items-center justify-center gap-3 sm:flex sm:justify-start">
@@ -663,16 +670,22 @@ export function PublicShareView({ shareId }: { shareId: string }) {
                       </button>
                     )}
 
-                    {share.allowDownload && activeTrack.downloadUrl && (
-                      <a
-                        href={activeTrack.downloadUrl}
-                        download
-                        className="inline-flex h-10 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-4 text-xs font-semibold text-zinc-100 transition hover:bg-white/[0.15]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Download
-                      </a>
-                    )}
+                    {(() => {
+                      const safeDownloadUrl = share.allowDownload
+                        ? toSafeDownloadUrl(activeTrack.downloadUrl)
+                        : undefined;
+                      if (!safeDownloadUrl) return null;
+                      return (
+                        <a
+                          href={safeDownloadUrl}
+                          download
+                          className="inline-flex h-10 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-4 text-xs font-semibold text-zinc-100 transition hover:bg-white/[0.15]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download
+                        </a>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -768,17 +781,23 @@ export function PublicShareView({ shareId }: { shareId: string }) {
                           {formatTime(t.durationSec)}
                         </span>
 
-                        {share.allowDownload && t.downloadUrl && (
-                          <a
-                            href={t.downloadUrl}
-                            download
-                            onClick={(e) => e.stopPropagation()}
-                            title={`Download ${t.title}`}
-                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-zinc-300 transition hover:bg-white/[0.15] hover:text-white"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                          </a>
-                        )}
+                        {(() => {
+                          const safeTrackDownloadUrl = share.allowDownload
+                            ? toSafeDownloadUrl(t.downloadUrl)
+                            : undefined;
+                          if (!safeTrackDownloadUrl) return null;
+                          return (
+                            <a
+                              href={safeTrackDownloadUrl}
+                              download
+                              onClick={(e) => e.stopPropagation()}
+                              title={`Download ${t.title}`}
+                              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-zinc-300 transition hover:bg-white/[0.15] hover:text-white"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                            </a>
+                          );
+                        })()}
                       </div>
                     );
                   })}

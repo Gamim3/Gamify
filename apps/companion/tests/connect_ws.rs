@@ -16,6 +16,7 @@ async fn connect_multi_client_auth_device_list_and_user_isolation() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -36,6 +37,7 @@ async fn connect_multi_client_auth_device_list_and_user_isolation() {
             platform: DevicePlatform::Android,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -65,6 +67,7 @@ async fn connect_multi_client_auth_device_list_and_user_isolation() {
             platform: DevicePlatform::Linux,
             user: Some("bob".into()),
             password: Some("bobpass".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -111,6 +114,7 @@ async fn connect_remote_command_and_live_playback_transfer() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -125,6 +129,7 @@ async fn connect_remote_command_and_live_playback_transfer() {
             platform: DevicePlatform::Android,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -336,6 +341,7 @@ async fn connect_cast_toggle_and_transfer_error_propagation() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -438,4 +444,66 @@ async fn connect_cast_toggle_and_transfer_error_propagation() {
             "Stop".to_string(),
         ]
     );
+}
+
+#[tokio::test]
+async fn session_token_works_across_http_and_ws_auth_hello() {
+    let nav = MockNavidromeServer::start().await;
+    let comp = spawn_companion(nav.url.clone(), None).await;
+    let http = reqwest::Client::new();
+
+    // 1. Exchange Navidrome credentials once for a signed session token
+    let sess_resp = http
+        .post(format!("{}/api/v1/auth/session", comp.base_url))
+        .header("x-emify-user", "alice")
+        .header("x-emify-pass", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), reqwest::StatusCode::OK);
+    let sess: serde_json::Value = sess_resp.json().await.unwrap();
+    let token = sess["token"].as_str().expect("token string").to_string();
+    assert_eq!(sess["user"].as_str(), Some("alice"));
+    assert_eq!(sess["canMutate"].as_bool(), Some(true));
+    assert!(sess["expiresAt"].as_i64().unwrap_or(0) > 0);
+
+    // 2. Use Authorization: Bearer <token> on protected HTTP route without X-Emify-Pass
+    let jobs_resp = http
+        .get(format!("{}/api/v1/ingest/jobs", comp.base_url))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jobs_resp.status(), reqwest::StatusCode::OK);
+
+    // 3. Use sessionToken in WebSocket auth_hello without user/password
+    let (mut sink, mut src) = connect_ws_auth(
+        &comp.ws_url,
+        RealtimeMessage::AuthHello {
+            device_id: "sess-dev-1".into(),
+            device_name: "Session Device".into(),
+            platform: DevicePlatform::Web,
+            user: None,
+            password: None,
+            session_token: Some(token),
+            guest_token: None,
+            room_code: None,
+        },
+    )
+    .await;
+
+    let dev_list = recv_until(&mut src, |m| matches!(m, RealtimeMessage::DeviceList { .. })).await;
+    match dev_list {
+        RealtimeMessage::DeviceList { devices } => {
+            assert!(devices.iter().any(|d| d.device_id == "sess-dev-1"));
+        }
+        other => panic!("expected DeviceList, got {other:?}"),
+    }
+
+    send_rt(&mut sink, &RealtimeMessage::Ping { client_ts_ms: 42 }).await;
+    let pong = recv_until(&mut src, |m| {
+        matches!(m, RealtimeMessage::Pong { client_ts_ms: 42, .. })
+    })
+    .await;
+    assert!(matches!(pong, RealtimeMessage::Pong { .. }));
 }

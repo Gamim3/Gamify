@@ -158,33 +158,79 @@ enum SessionIdentity {
 }
 
 fn extract_client_ip(peer: IpAddr, headers: &axum::http::HeaderMap) -> IpAddr {
-    // Only trust forwarding headers when the direct peer is a local reverse proxy (e.g. nginx)
-    if peer.is_loopback() {
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return real_ip;
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff
-                .split(',')
-                .next()
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return first;
-            }
-        }
-    }
-    peer
+    crate::extract_client_ip_from_parts(Some(peer), headers)
 }
 
 static WS_PREAUTH_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
     std::sync::OnceLock::new();
+static WS_PREAUTH_PER_IP: std::sync::OnceLock<Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>> =
+    std::sync::OnceLock::new();
 const MAX_WS_PREAUTH_CONNS: usize = 64;
+const MAX_WS_PREAUTH_CONNS_PER_IP: usize = 4;
 
-fn is_ws_origin_allowed(origin_raw: &str, public_url: Option<&str>) -> bool {
+struct WsPreauthPermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    ip: IpAddr,
+    per_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for WsPreauthPermit {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.per_ip.lock() {
+            if let Some(count) = map.get_mut(&self.ip) {
+                if *count <= 1 {
+                    map.remove(&self.ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn try_acquire_ws_preauth_permit(ip: IpAddr) -> Option<WsPreauthPermit> {
+    let per_ip = WS_PREAUTH_PER_IP
+        .get_or_init(|| Arc::new(std::sync::Mutex::new(HashMap::new())))
+        .clone();
+    {
+        let mut map = per_ip.lock().ok()?;
+        let current = map.get(&ip).copied().unwrap_or(0);
+        if current >= MAX_WS_PREAUTH_CONNS_PER_IP {
+            return None;
+        }
+        map.insert(ip, current + 1);
+    }
+
+    let preauth_sem = WS_PREAUTH_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_WS_PREAUTH_CONNS)))
+        .clone();
+    match preauth_sem.try_acquire_owned() {
+        Ok(global) => Some(WsPreauthPermit {
+            _global: global,
+            ip,
+            per_ip,
+        }),
+        Err(_) => {
+            if let Ok(mut map) = per_ip.lock() {
+                if let Some(count) = map.get_mut(&ip) {
+                    if *count <= 1 {
+                        map.remove(&ip);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+fn is_ws_origin_allowed_with_env(
+    origin_raw: &str,
+    public_url: Option<&str>,
+    allowed_origins_env: Option<&str>,
+    allow_insecure_cors_env: Option<&str>,
+) -> bool {
     let origin = origin_raw.trim().trim_end_matches('/');
     if origin.is_empty() {
         return true;
@@ -193,15 +239,30 @@ fn is_ws_origin_allowed(origin_raw: &str, public_url: Option<&str>) -> bool {
     if crate::is_loopback_desktop_origin(origin) {
         return true;
     }
-    if let Ok(raw) = std::env::var("EMIFY_ALLOWED_ORIGINS") {
-        let mut has_entries = false;
+    if let Some(raw) = allowed_origins_env {
+        let mut requested_wildcard = false;
+        let mut explicit_entries = Vec::new();
         for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            has_entries = true;
-            if item == "*" || item.trim_end_matches('/').eq_ignore_ascii_case(origin) {
-                return true;
+            if item == "*" {
+                requested_wildcard = true;
+            } else {
+                explicit_entries.push(item.trim_end_matches('/'));
             }
         }
-        if has_entries {
+        if crate::should_allow_wildcard_cors(
+            requested_wildcard,
+            public_url,
+            allow_insecure_cors_env,
+        ) {
+            return true;
+        }
+        if explicit_entries
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(origin))
+        {
+            return true;
+        }
+        if !explicit_entries.is_empty() {
             return false;
         }
     }
@@ -232,6 +293,17 @@ fn is_ws_origin_allowed(origin_raw: &str, public_url: Option<&str>) -> bool {
     false
 }
 
+fn is_ws_origin_allowed(origin_raw: &str, public_url: Option<&str>) -> bool {
+    let allowed_origins = std::env::var("EMIFY_ALLOWED_ORIGINS").ok();
+    let allow_insecure = std::env::var("EMIFY_ALLOW_INSECURE_CORS").ok();
+    is_ws_origin_allowed_with_env(
+        origin_raw,
+        public_url,
+        allowed_origins.as_deref(),
+        allow_insecure.as_deref(),
+    )
+}
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -253,10 +325,7 @@ pub async fn ws_handler(
             .into_response();
     }
 
-    let preauth_sem = WS_PREAUTH_SEM
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_WS_PREAUTH_CONNS)))
-        .clone();
-    let Ok(preauth_permit) = preauth_sem.try_acquire_owned() else {
+    let Some(preauth_permit) = try_acquire_ws_preauth_permit(client_ip) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "Too many pending WebSocket handshakes",
@@ -279,7 +348,7 @@ async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) -> bool {
 async fn handle_socket(
     socket: WebSocket,
     state: AppState,
-    preauth_permit: tokio::sync::OwnedSemaphorePermit,
+    preauth_permit: WsPreauthPermit,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (outbound, mut rx, mut writer_shutdown_rx) = OutboundTx::new(WS_OUTBOUND_CAPACITY);
@@ -702,6 +771,7 @@ async fn authenticate_ws(
                     platform,
                     user,
                     password,
+                    session_token,
                     guest_token,
                     room_code,
                 }) => {
@@ -711,6 +781,7 @@ async fn authenticate_ws(
                         platform,
                         user,
                         password,
+                        session_token,
                         guest_token,
                         room_code,
                     )
@@ -734,7 +805,8 @@ async fn authenticate_ws(
         }
     };
 
-    let (device_id, device_name, platform, user, password, guest_token, room_code) = hello;
+    let (device_id, device_name, platform, user, password, session_token, guest_token, room_code) =
+        hello;
     if device_id.trim().is_empty() || device_id.len() > 128 || device_name.len() > 128 {
         outbound.send_msg(&RealtimeMessage::AuthAck {
             ok: false,
@@ -746,13 +818,22 @@ async fn authenticate_ws(
         return None;
     }
 
-    // Case 1: Authenticated Navidrome user (or local GCI loopback user with zero credentials)
+    // Case 1: Authenticated Navidrome user via sessionToken, user/password, or local GCI loopback
+    let trimmed_session_token = session_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let has_user_creds = user.is_some() && password.is_some();
     let use_local_gci = state.auth.is_local_gci_mode() && guest_token.is_none();
-    if has_user_creds || use_local_gci {
-        let u = user.as_deref().unwrap_or("");
-        let p = password.as_deref().unwrap_or("");
-        match state.auth.verify_user(u, p).await {
+    if trimmed_session_token.is_some() || has_user_creds || use_local_gci {
+        let auth_result = if let Some(tok) = trimmed_session_token {
+            state.auth.verify_session_token(tok).await
+        } else {
+            let u = user.as_deref().unwrap_or("");
+            let p = password.as_deref().unwrap_or("");
+            state.auth.verify_user(u, p).await
+        };
+        match auth_result {
             Ok(creds) => {
                 let server_ts_ms = Utc::now().timestamp_millis();
                 let ack_msg = RealtimeMessage::AuthAck {
@@ -906,4 +987,59 @@ async fn authenticate_ws(
         error: Some("Missing Navidrome credentials or Jam guest token".to_string()),
     });
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_origin_wildcard_respects_public_url_guardrail_m4() {
+        // When EMIFY_PUBLIC_URL is set, `*` must NOT allow arbitrary origins unless explicitly overridden
+        assert!(!is_ws_origin_allowed_with_env(
+            "https://evil.example.com",
+            Some("https://music.example.com"),
+            Some("*"),
+            None,
+        ));
+        // Public URL itself is still allowed when `*` is rejected
+        assert!(is_ws_origin_allowed_with_env(
+            "https://music.example.com",
+            Some("https://music.example.com"),
+            Some("*"),
+            None,
+        ));
+        // Explicit override allows wildcard
+        assert!(is_ws_origin_allowed_with_env(
+            "https://evil.example.com",
+            Some("https://music.example.com"),
+            Some("*"),
+            Some("1"),
+        ));
+        // Without public_url, wildcard is allowed (matching lib.rs)
+        assert!(is_ws_origin_allowed_with_env(
+            "https://any.example.com",
+            None,
+            Some("*"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn ws_preauth_per_ip_cap_enforces_limit_and_releases_on_drop() {
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..MAX_WS_PREAUTH_CONNS_PER_IP {
+            permits.push(
+                try_acquire_ws_preauth_permit(ip)
+                    .expect("permit within per-IP cap should succeed"),
+            );
+        }
+        assert!(try_acquire_ws_preauth_permit(ip).is_none());
+
+        // Dropping one permit frees a slot for the same IP
+        permits.pop();
+        let reused = try_acquire_ws_preauth_permit(ip);
+        assert!(reused.is_some());
+    }
 }

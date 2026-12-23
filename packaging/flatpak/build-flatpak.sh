@@ -58,15 +58,21 @@ if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
   mkdir -p "${XDG_RUNTIME_DIR}/app/dev.emify.client/tmp"
   export TMPDIR="${XDG_RUNTIME_DIR}/app/dev.emify.client/tmp"
 fi
-exec /app/lib/gamify/gamify \
-  --no-sandbox \
-  --autoplay-policy=no-user-gesture-required \
-  --ozone-platform-hint=auto \
-  --enable-features=UseOzonePlatform,WaylandWindowDecorations \
-  --disable-features=HardwareMediaKeyHandling,MediaSessionService \
-  --enable-gpu-rasterization \
-  --enable-zero-copy \
-  "$@"
+ELECTRON_ARGS=(
+  --autoplay-policy=no-user-gesture-required
+  --ozone-platform-hint=auto
+  --enable-features=UseOzonePlatform,WaylandWindowDecorations
+  --disable-features=HardwareMediaKeyHandling,MediaSessionService
+  --enable-gpu-rasterization
+  --enable-zero-copy
+)
+if command -v zypak-wrapper >/dev/null 2>&1; then
+  exec zypak-wrapper /app/lib/gamify/gamify "${ELECTRON_ARGS[@]}" "$@"
+else
+  # Flatpak's bubblewrap sandbox isolates the app; without Electron2.BaseApp's
+  # zypak-wrapper, Chromium's SUID chrome-sandbox cannot run inside /app.
+  exec /app/lib/gamify/gamify --no-sandbox "${ELECTRON_ARGS[@]}" "$@"
+fi
 EOF
 chmod 755 "${SCRIPT_DIR}/build-dir/files/bin/gamify"
 

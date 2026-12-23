@@ -407,3 +407,23 @@ pub async fn connect_ws_auth(ws_url: &str, hello: RealtimeMessage) -> (WsSink, W
         other => panic!("expected AuthAck ok=true, got {other:?}"),
     }
 }
+
+#[allow(dead_code)]
+pub async fn connect_ws_auth_with_ip(
+    ws_url: &str,
+    client_ip: &str,
+    hello: RealtimeMessage,
+) -> (WsSink, WsSource) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = ws_url.into_client_request().expect("valid ws url");
+    req.headers_mut()
+        .insert("x-real-ip", client_ip.parse().expect("valid ip header"));
+    let (ws, _) = connect_async(req).await.expect("WS connect failed");
+    let (mut sink, mut source) = ws.split();
+    send_rt(&mut sink, &hello).await;
+    let ack = recv_rt(&mut source).await;
+    match ack {
+        RealtimeMessage::AuthAck { ok: true, .. } => (sink, source),
+        other => panic!("expected AuthAck ok=true, got {other:?}"),
+    }
+}

@@ -1,6 +1,9 @@
 mod common;
 
-use common::{connect_ws_auth, recv_until, send_rt, spawn_companion, MockNavidromeServer};
+use common::{
+    connect_ws_auth, connect_ws_auth_with_ip, recv_until, send_rt, spawn_companion,
+    MockNavidromeServer,
+};
 use chrono::Utc;
 use emify_protocol::{DevicePlatform, IngestJob, IngestKind, IngestStatus, RealtimeMessage};
 use futures_util::SinkExt;
@@ -20,14 +23,17 @@ async fn ws_disconnect_reconnect_storm_stability() {
         for i in 0..10 {
             let ws_url = comp.ws_url.clone();
             handles.push(tokio::spawn(async move {
-                let (mut sink, _src) = connect_ws_auth(
+                let ip = format!("198.51.100.{}", 10 + i);
+                let (mut sink, _src) = connect_ws_auth_with_ip(
                     &ws_url,
+                    &ip,
                     RealtimeMessage::AuthHello {
                         device_id: format!("storm-{wave}-{i}"),
                         device_name: format!("Storm {i}"),
                         platform: DevicePlatform::Web,
                         user: Some("alice".into()),
                         password: Some("secret".into()),
+                        session_token: None,
                         guest_token: None,
                         room_code: None,
                     },
@@ -59,6 +65,7 @@ async fn ws_disconnect_reconnect_storm_stability() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -86,6 +93,7 @@ async fn ws_malformed_json_and_unknown_type_resilience() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -100,6 +108,7 @@ async fn ws_malformed_json_and_unknown_type_resilience() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -281,6 +290,7 @@ async fn ws_slow_consumer_evicted_and_removed_from_device_list() {
         platform: DevicePlatform::Web,
         user: Some("alice".into()),
         password: Some("secret".into()),
+        session_token: None,
         guest_token: None,
         room_code: None,
     })
@@ -316,6 +326,7 @@ async fn ws_slow_consumer_evicted_and_removed_from_device_list() {
             platform: DevicePlatform::Web,
             user: Some("alice".into()),
             password: Some("secret".into()),
+            session_token: None,
             guest_token: None,
             room_code: None,
         },
@@ -369,6 +380,7 @@ async fn ws_slow_consumer_evicted_and_removed_from_device_list() {
                 platform: DevicePlatform::Linux,
                 user: Some("alice".into()),
                 password: Some("secret".into()),
+                session_token: None,
                 guest_token: None,
                 room_code: None,
             },
@@ -444,14 +456,17 @@ async fn ws_upgrade_50_simultaneous_connections_allowed() {
     for i in 0..50 {
         let ws_url = comp.ws_url.clone();
         handles.push(tokio::spawn(async move {
-            connect_ws_auth(
+            let ip = format!("198.51.100.{}", 100 + i);
+            connect_ws_auth_with_ip(
                 &ws_url,
+                &ip,
                 RealtimeMessage::AuthHello {
                     device_id: format!("burst-dev-{i}"),
                     device_name: format!("Burst {i}"),
                     platform: DevicePlatform::Web,
                     user: Some("alice".into()),
                     password: Some("secret".into()),
+                    session_token: None,
                     guest_token: None,
                     room_code: None,
                 },

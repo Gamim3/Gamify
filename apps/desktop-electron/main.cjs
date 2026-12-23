@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, Tray, Menu, globalShortcut, nativeImage, dialog, session } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, globalShortcut, nativeImage, dialog, session, Notification } = require("electron");
 const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -7,6 +7,7 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { DiscordRpcClient } = require("./discordRpc.cjs");
 const { NativeAudioDaemonClient } = require("./audioDaemon.cjs");
+const { readAudioFileMetadata, readAudioEmbeddedCover } = require("./localTagReader.cjs");
 
 // Allow renderer audio (including Native Rust MPRIS2/SMTC keepalive & remote/tray auto-advance)
 // to start without requiring a fresh renderer user gesture.
@@ -52,6 +53,64 @@ function resolveWebDistDir() {
 }
 
 let activeServerPort = 45399;
+const localIpcToken = crypto.randomBytes(32).toString("hex");
+
+const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+const MAX_OFFLINE_SAVE_BYTES = 256 * 1024 * 1024; // 256 MiB cap
+const ELECTRON_HTML_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' https: http: ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const SANDBOX_ASSET_CSP = "default-src 'none'; sandbox";
+const ALLOWED_PERMISSIONS = new Set([
+  "notifications",
+  "fullscreen",
+  "mediaKeySystem",
+  "clipboard-sanitized-write",
+]);
+
+function getAppOrigin() {
+  return `http://127.0.0.1:${activeServerPort}`;
+}
+
+function isAppOriginUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  try {
+    return new URL(rawUrl).origin === getAppOrigin();
+  } catch {
+    return false;
+  }
+}
+
+function safeOpenExternal(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      void shell.openExternal(parsed.href);
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+}
+
+function assertTrustedIpcSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error("IPC rejected: main window unavailable");
+  }
+  if (!event || event.sender !== mainWindow.webContents) {
+    throw new Error("IPC rejected: untrusted sender");
+  }
+  const frameUrl = event.senderFrame?.url || event.sender?.getURL?.() || "";
+  if (!isAppOriginUrl(frameUrl)) {
+    throw new Error("IPC rejected: untrusted sender origin");
+  }
+}
+
+function handleTrustedIpc(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedIpcSender(event);
+    return handler(event, ...args);
+  });
+}
 
 const LINKED_AUDIO_MIMES = {
   ".mp3": "audio/mpeg",
@@ -66,8 +125,140 @@ const LINKED_AUDIO_MIMES = {
   ".wma": "audio/x-ms-wma",
 };
 
+const LINKED_ASSET_MIMES = {
+  ".pdf": "application/pdf",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+};
+
+const LINKED_COVER_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
+
 const linkedFilesMap = new Map();
 const linkedAssetsMap = new Map();
+const linkedFolderWatchers = new Map();
+let linkedFoldersRescanTimer = null;
+
+function notifyLinkedFoldersChanged(count) {
+  try {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.webContents &&
+      !mainWindow.webContents.isDestroyed()
+    ) {
+      mainWindow.webContents.send("emify-local-folders-changed", { count });
+    }
+  } catch {
+    // ignore if window is closing
+  }
+}
+
+function scheduleLinkedFoldersRescan() {
+  if (linkedFoldersRescanTimer) {
+    clearTimeout(linkedFoldersRescanTimer);
+  }
+  linkedFoldersRescanTimer = setTimeout(() => {
+    linkedFoldersRescanTimer = null;
+    try {
+      const res = scanLinkedFoldersSync();
+      notifyLinkedFoldersChanged(res.tracks.length);
+    } catch {
+      // ignore transient filesystem errors during move/delete
+    }
+  }, 600);
+}
+
+function syncLinkedFolderWatchers(folders) {
+  const desired = new Set();
+  const collectDirs = (dir, depth) => {
+    if (depth > 3 || desired.size >= 120) return;
+    desired.add(dir);
+    if (process.platform !== "linux") return; // macOS/Windows support recursive: true natively
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
+      collectDirs(path.join(dir, entry.name), depth + 1);
+    }
+  };
+
+  for (const folder of folders) {
+    if (fs.existsSync(folder)) {
+      collectDirs(folder, 0);
+    }
+  }
+
+  for (const [watchedDir, watcher] of linkedFolderWatchers.entries()) {
+    if (!desired.has(watchedDir)) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+      linkedFolderWatchers.delete(watchedDir);
+    }
+  }
+
+  for (const dir of desired) {
+    if (linkedFolderWatchers.has(dir)) continue;
+    try {
+      const watcher = fs.watch(
+        dir,
+        { recursive: process.platform !== "linux" },
+        () => {
+          scheduleLinkedFoldersRescan();
+        }
+      );
+      watcher.on("error", () => {
+        try {
+          watcher.close();
+        } catch {
+          // ignore
+        }
+        linkedFolderWatchers.delete(dir);
+        scheduleLinkedFoldersRescan();
+      });
+      linkedFolderWatchers.set(dir, watcher);
+    } catch {
+      // ignore unwatched directories (e.g., permission or SMB quirks; window focus still reconciles)
+    }
+  }
+}
+
+function getLinkedMetaCachePath() {
+  return path.join(app.getPath("userData"), "linked-meta-cache.json");
+}
+
+function loadLinkedMetaCache() {
+  try {
+    const raw = fs.readFileSync(getLinkedMetaCachePath(), "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
+      return parsed.entries;
+    }
+  } catch {
+    // cache not created yet
+  }
+  return {};
+}
+
+function saveLinkedMetaCache(entries) {
+  try {
+    fs.writeFileSync(
+      getLinkedMetaCachePath(),
+      JSON.stringify({ version: 1, entries }, null, 0),
+      "utf8"
+    );
+  } catch {
+    // ignore cache write errors
+  }
+}
 
 function getLinkedFoldersPath() {
   return path.join(app.getPath("userData"), "linked-folders.json");
@@ -102,6 +293,8 @@ function scanLinkedFoldersSync() {
   const booklets = [];
   const seenPaths = new Set();
   const dirBooklets = new Map();
+  const metaCache = loadLinkedMetaCache();
+  let metaCacheDirty = false;
 
   const pickDirBooklet = (dir, entries) => {
     const pdfs = [];
@@ -126,7 +319,32 @@ function scanLinkedFoldersSync() {
     return record;
   };
 
-  const walk = (dir, rootFolder, depth, parentBooklet) => {
+  const pickDirCover = (dir, entries) => {
+    const images = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || !entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!LINKED_COVER_EXTS.has(ext)) continue;
+      const fullPath = path.join(dir, entry.name);
+      const lower = entry.name.toLowerCase();
+      const priority = /^(cover|folder|front|album|artwork|thumb)\b/.test(lower)
+        ? 0
+        : /cover|front|folder|album|art/.test(lower)
+          ? 1
+          : 2;
+      images.push({ priority, lower, name: entry.name, fullPath });
+    }
+    if (images.length === 0) return null;
+    images.sort((a, b) => a.priority - b.priority || a.lower.localeCompare(b.lower));
+    const chosen = images[0];
+    const hash = crypto.createHash("sha1").update(chosen.fullPath).digest("hex").slice(0, 16);
+    const id = `asset-${hash}`;
+    linkedAssetsMap.set(id, chosen.fullPath);
+    const url = `http://127.0.0.1:${activeServerPort}/__local-linked-asset/${id}`;
+    return { id, name: chosen.name, url, dir };
+  };
+
+  const walk = (dir, rootFolder, depth, parentBooklet, parentCover) => {
     if (depth > 8) return;
     let entries;
     try {
@@ -135,11 +353,12 @@ function scanLinkedFoldersSync() {
       return;
     }
     const currentBooklet = pickDirBooklet(dir, entries) || parentBooklet || null;
+    const currentCover = pickDirCover(dir, entries) || parentCover || null;
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath, rootFolder, depth + 1, currentBooklet);
+        walk(fullPath, rootFolder, depth + 1, currentBooklet, currentCover);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
         if (!LINKED_AUDIO_MIMES[ext]) continue;
@@ -154,28 +373,60 @@ function scanLinkedFoldersSync() {
         const parts = rel.split(path.sep).filter(Boolean);
         const fileName = parts[parts.length - 1] || entry.name;
         const stem = fileName.slice(0, fileName.length - ext.length).replace(/^\d+\s*[-._]\s*/, "");
-        const album =
+        const fallbackAlbum =
           parts.length >= 2 ? parts[parts.length - 2] : path.basename(rootFolder) || "Local Library";
-        let artist = parts.length >= 3 ? parts[parts.length - 3] : "Local Artist";
-        let title = stem || fileName;
+        let fallbackArtist = parts.length >= 3 ? parts[parts.length - 3] : "Local Artist";
+        let fallbackTitle = stem || fileName;
         if (stem.includes(" - ")) {
           const split = stem.split(" - ");
-          artist = split[0].trim() || artist;
-          title = split.slice(1).join(" - ").trim() || title;
+          fallbackArtist = split[0].trim() || fallbackArtist;
+          fallbackTitle = split.slice(1).join(" - ").trim() || fallbackTitle;
         }
+
+        let embedded = {};
+        try {
+          const stat = fs.statSync(fullPath);
+          const cached = metaCache[fullPath];
+          if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.meta) {
+            embedded = cached.meta;
+          } else {
+            embedded = readAudioFileMetadata(fullPath) || {};
+            metaCache[fullPath] = { mtimeMs: stat.mtimeMs, size: stat.size, meta: embedded };
+            metaCacheDirty = true;
+          }
+        } catch {
+          embedded = {};
+        }
+
+        const title = embedded.title || fallbackTitle;
+        const artist = embedded.artist || embedded.albumArtist || fallbackArtist;
+        const album = embedded.album || fallbackAlbum;
         const suffix = ext.slice(1);
         const trackRecord = {
           id,
           title,
           artist,
           album,
-          durationSecs: 0,
+          durationSecs: embedded.durationSecs || 0,
           suffix,
           path: fullPath,
           source: "local_private",
           streamUrl: `http://127.0.0.1:${activeServerPort}/__local-linked/${id}`,
           palette: ["#4f46e5", "#11121c", "#7c3aed"],
         };
+        if (embedded.trackNumber) trackRecord.trackNumber = embedded.trackNumber;
+        if (embedded.discNumber) trackRecord.discNumber = embedded.discNumber;
+        if (embedded.year) trackRecord.year = embedded.year;
+        if (embedded.genre) trackRecord.genre = embedded.genre;
+        if (embedded.bpm) trackRecord.bpm = embedded.bpm;
+        if (Array.isArray(embedded.breaksSec) && embedded.breaksSec.length > 0) {
+          trackRecord.breaksSec = embedded.breaksSec;
+        }
+        if (embedded.hasEmbeddedCover) {
+          trackRecord.coverArtUrl = `http://127.0.0.1:${activeServerPort}/__local-linked-cover/${id}`;
+        } else if (currentCover) {
+          trackRecord.coverArtUrl = currentCover.url;
+        }
         if (currentBooklet) {
           trackRecord.bookletUrl = currentBooklet.url;
           trackRecord.bookletName = currentBooklet.name;
@@ -186,8 +437,22 @@ function scanLinkedFoldersSync() {
   };
 
   for (const folder of folders) {
-    walk(folder, folder, 0, null);
+    walk(folder, folder, 0, null, null);
   }
+
+  // Prune stale metadata cache entries for files that were deleted or moved on disk
+  for (const cachedPath of Object.keys(metaCache)) {
+    if (!seenPaths.has(cachedPath)) {
+      delete metaCache[cachedPath];
+      metaCacheDirty = true;
+    }
+  }
+
+  if (metaCacheDirty) {
+    saveLinkedMetaCache(metaCache);
+  }
+
+  syncLinkedFolderWatchers(folders);
 
   return { folders, tracks, booklets };
 }
@@ -206,11 +471,36 @@ function safeOfflineKey(trackId) {
 
 function startStaticServer(distDir) {
   const indexHtml = path.join(distDir, "index.html");
+  let boundPort = 45399;
   const server = http.createServer((req, res) => {
+    const rawHost = String(req.headers.host || "").trim().toLowerCase();
+    const expectedHosts = new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`]);
+    if (!expectedHosts.has(rawHost)) {
+      res.writeHead(403, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end("Forbidden: invalid Host header");
+      return;
+    }
+
     const rawUrl = (req.url || "/").split("?")[0];
 
     // Never serve index.html for /api/* routes: proxy to local GCI - Toolset if running, else return JSON 503
     if (rawUrl.startsWith("/api/")) {
+      const originHeader = String(req.headers.origin || "").trim().toLowerCase();
+      const allowedOrigins = new Set([`http://127.0.0.1:${boundPort}`, `http://localhost:${boundPort}`]);
+      if (originHeader && !allowedOrigins.has(originHeader)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Forbidden: cross-origin API request rejected" }));
+        return;
+      }
+      const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+      if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Forbidden: cross-site API request rejected" }));
+        return;
+      }
       if (companionProc && !companionProc.killed) {
         const proxyReq = http.request(
           {
@@ -218,7 +508,11 @@ function startStaticServer(distDir) {
             port: 4534,
             path: req.url,
             method: req.method,
-            headers: { ...req.headers, host: "127.0.0.1:4534" },
+            headers: {
+              ...req.headers,
+              host: "127.0.0.1:4534",
+              "x-emify-ipc-token": localIpcToken,
+            },
           },
           (proxyRes) => {
             res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
@@ -248,6 +542,8 @@ function startStaticServer(distDir) {
         filePath = linkedFilesMap.get(trackId);
       }
       if (!filePath || !fs.existsSync(filePath)) {
+        // File was deleted or moved on disk: trigger immediate background rescan so UI prunes it
+        scheduleLinkedFoldersRescan();
         res.writeHead(404, { "X-Content-Type-Options": "nosniff" });
         res.end("Not found");
         return;
@@ -269,6 +565,8 @@ function startStaticServer(distDir) {
               "Content-Range": `bytes ${start}-${end}/${total}`,
               "Accept-Ranges": "bytes",
               "Cache-Control": "no-store",
+              "Content-Security-Policy": SANDBOX_ASSET_CSP,
+              "X-Frame-Options": "DENY",
               "X-Content-Type-Options": "nosniff",
             });
             fs.createReadStream(filePath, { start, end }).pipe(res);
@@ -281,13 +579,57 @@ function startStaticServer(distDir) {
         "Content-Length": total,
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
+        "Content-Security-Policy": SANDBOX_ASSET_CSP,
+        "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
       });
       fs.createReadStream(filePath).pipe(res);
       return;
     }
 
-    // Linked folder PDF liner-notes booklets via opaque map lookup only
+    // On-demand embedded cover art extraction for linked local audio tracks
+    if (rawUrl.startsWith("/__local-linked-cover/")) {
+      const trackId = rawUrl.slice("/__local-linked-cover/".length);
+      if (!/^[a-zA-Z0-9_-]+$/.test(trackId)) {
+        res.writeHead(400, { "X-Content-Type-Options": "nosniff" });
+        res.end("Bad request");
+        return;
+      }
+      let filePath = linkedFilesMap.get(trackId);
+      if (!filePath) {
+        scanLinkedFoldersSync();
+        filePath = linkedFilesMap.get(trackId);
+      }
+      if (!filePath || !fs.existsSync(filePath)) {
+        // File was deleted or moved on disk: trigger immediate background rescan so UI prunes it
+        scheduleLinkedFoldersRescan();
+        res.writeHead(404, { "X-Content-Type-Options": "nosniff" });
+        res.end("Not found");
+        return;
+      }
+      const cover = readAudioEmbeddedCover(filePath);
+      if (!cover || !cover.data || cover.data.length === 0 || !ALLOWED_COVER_MIMES.has(cover.mime)) {
+        res.writeHead(404, { "X-Content-Type-Options": "nosniff" });
+        res.end("Not found");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": cover.mime,
+        "Content-Length": cover.data.length,
+        "Cache-Control": "public, max-age=86400",
+        "Content-Security-Policy": SANDBOX_ASSET_CSP,
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+      });
+      if (req.method === "HEAD") {
+        res.end();
+        return;
+      }
+      res.end(cover.data);
+      return;
+    }
+
+    // Linked folder PDF booklets & album cover images via opaque map lookup only
     if (rawUrl.startsWith("/__local-linked-asset/")) {
       const assetId = rawUrl.slice("/__local-linked-asset/".length);
       if (!/^[a-zA-Z0-9_-]+$/.test(assetId)) {
@@ -300,11 +642,9 @@ function startStaticServer(distDir) {
         scanLinkedFoldersSync();
         filePath = linkedAssetsMap.get(assetId);
       }
-      if (
-        !filePath ||
-        path.extname(filePath).toLowerCase() !== ".pdf" ||
-        !fs.existsSync(filePath)
-      ) {
+      const assetExt = filePath ? path.extname(filePath).toLowerCase() : "";
+      const assetMime = LINKED_ASSET_MIMES[assetExt];
+      if (!filePath || !assetMime || !fs.existsSync(filePath)) {
         res.writeHead(404, { "X-Content-Type-Options": "nosniff" });
         res.end("Not found");
         return;
@@ -316,9 +656,11 @@ function startStaticServer(distDir) {
         return;
       }
       res.writeHead(200, {
-        "Content-Type": "application/pdf",
+        "Content-Type": assetMime,
         "Content-Length": stat.size,
-        "Cache-Control": "no-store",
+        "Cache-Control": assetExt === ".pdf" ? "no-store" : "public, max-age=86400",
+        "Content-Security-Policy": SANDBOX_ASSET_CSP,
+        "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
       });
       if (req.method === "HEAD") {
@@ -373,6 +715,7 @@ function startStaticServer(distDir) {
               "Content-Range": `bytes ${start}-${end}/${total}`,
               "Accept-Ranges": "bytes",
               "Content-Length": end - start + 1,
+              "Content-Security-Policy": SANDBOX_ASSET_CSP,
               "X-Content-Type-Options": "nosniff",
               "X-Frame-Options": "DENY",
             });
@@ -385,6 +728,7 @@ function startStaticServer(distDir) {
         "Content-Type": mimeType,
         "Accept-Ranges": "bytes",
         "Content-Length": total,
+        "Content-Security-Policy": SANDBOX_ASSET_CSP,
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
       });
@@ -411,12 +755,16 @@ function startStaticServer(distDir) {
         : indexHtml;
 
     const ext = path.extname(safePath).toLowerCase();
-    res.writeHead(200, {
+    const staticHeaders = {
       "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
       "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=31536000, immutable",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
-    });
+    };
+    if (ext === ".html") {
+      staticHeaders["Content-Security-Policy"] = ELECTRON_HTML_CSP;
+    }
+    res.writeHead(200, staticHeaders);
     fs.createReadStream(safePath).pipe(res);
   });
 
@@ -425,17 +773,24 @@ function startStaticServer(distDir) {
     server.once("error", () => {
       server.listen(0, "127.0.0.1", () => {
         const addr = server.address();
+        boundPort = addr.port;
         resolve({ server, port: addr.port });
       });
     });
     server.listen(45399, "127.0.0.1", () => {
       const addr = server.address();
+      boundPort = addr.port;
       resolve({ server, port: addr.port });
     });
   });
 }
 
 let mainWindow = null;
+let floatingLyricWindow = null;
+let floatingLyricClickThrough = false;
+let isMiniPlayerMode = false;
+let savedNormalBounds = null;
+let savedWasMaximized = false;
 let staticServer = null;
 const discordRpc = new DiscordRpcClient();
 
@@ -468,31 +823,375 @@ async function createWindow() {
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
-      void shell.openExternal(url);
+      safeOpenExternal(url);
     }
     return { action: "deny" };
+  });
+
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!isAppOriginUrl(url)) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) {
+        safeOpenExternal(url);
+      }
+    }
+  });
+
+  mainWindow.webContents.on("will-redirect", (event, url) => {
+    if (!isAppOriginUrl(url)) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) {
+        safeOpenExternal(url);
+      }
+    }
+  });
+
+  mainWindow.webContents.on("will-attach-webview", (event) => {
+    event.preventDefault();
   });
 
   await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
 
   mainWindow.on("closed", () => {
+    closeFloatingLyricWindow();
     mainWindow = null;
   });
 }
 
+// ============================================================================
+// v2.7.1: Desktop Mini-Player Mode, Custom Global Hotkeys & Floating Lyric Bar
+// ============================================================================
+
+const DEFAULT_CUSTOM_SHORTCUTS = {
+  starTrack: "CommandOrControl+Alt+S",
+  toggleFloatingLyrics: "CommandOrControl+Alt+L",
+};
+const registeredCustomShortcuts = new Set();
+
+function showDesktopNotification(title, body) {
+  try {
+    if (Notification && typeof Notification.isSupported === "function" && Notification.isSupported()) {
+      const n = new Notification({
+        title: String(title || "Gamify"),
+        body: String(body || ""),
+        silent: true,
+      });
+      n.show();
+    }
+  } catch {
+    // ignore notification errors on headless/restricted desktop environments
+  }
+}
+
+function setMiniPlayerWindowMode(enabled, alwaysOnTop = true) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return { enabled: false, alwaysOnTop: false };
+  }
+  const want = Boolean(enabled);
+  if (want === isMiniPlayerMode) {
+    if (want) {
+      mainWindow.setAlwaysOnTop(Boolean(alwaysOnTop), "floating");
+    }
+    return { enabled: isMiniPlayerMode, alwaysOnTop: want ? Boolean(alwaysOnTop) : false };
+  }
+
+  if (want) {
+    savedWasMaximized = mainWindow.isMaximized();
+    if (savedWasMaximized) {
+      mainWindow.unmaximize();
+    }
+    savedNormalBounds = mainWindow.getBounds();
+    mainWindow.setMinimumSize(320, 128);
+    mainWindow.setBounds(
+      {
+        x: savedNormalBounds.x,
+        y: savedNormalBounds.y,
+        width: 380,
+        height: 156,
+      },
+      true
+    );
+    mainWindow.setResizable(false);
+    mainWindow.setAlwaysOnTop(Boolean(alwaysOnTop), "floating");
+    isMiniPlayerMode = true;
+  } else {
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(960, 640);
+    if (savedNormalBounds) {
+      mainWindow.setBounds(savedNormalBounds, true);
+    } else {
+      mainWindow.setSize(1320, 860, true);
+    }
+    if (savedWasMaximized) {
+      mainWindow.maximize();
+    }
+    isMiniPlayerMode = false;
+  }
+
+  sendMediaCommand("mini_player_changed", { enabled: isMiniPlayerMode });
+  return { enabled: isMiniPlayerMode, alwaysOnTop: isMiniPlayerMode ? Boolean(alwaysOnTop) : false };
+}
+
+function buildFloatingLyricHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    user-select: none;
+  }
+  .bar {
+    box-sizing: border-box;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    padding: 10px 22px;
+    border-radius: 22px;
+    background: rgba(14, 15, 24, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(18px);
+    -webkit-app-region: drag;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    text-align: center;
+  }
+  .line {
+    font-size: 21px;
+    font-weight: 700;
+    line-height: 1.25;
+    color: #ffffff;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  }
+  .line.v2 { color: #e0f2fe; }
+  .sub {
+    margin-top: 3px;
+    font-size: 13px;
+    font-weight: 500;
+    color: rgba(196, 181, 253, 0.9);
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .word {
+    white-space: pre;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+</style>
+</head>
+<body>
+  <div class="bar" id="bar">
+    <div class="line" id="line">♪ Gamify Floating Lyrics</div>
+    <div class="sub" id="sub"></div>
+  </div>
+  <script>
+    window.__updateLyricFrame = function(frame) {
+      if (!frame || typeof frame !== "object") return;
+      var lineEl = document.getElementById("line");
+      var subEl = document.getElementById("sub");
+      if (!lineEl || !subEl) return;
+      lineEl.className = frame.singer === "v2" ? "line v2" : "line";
+      if (Array.isArray(frame.words) && frame.words.length > 0) {
+        lineEl.textContent = "";
+        var activeColor = frame.singer === "v2" ? "#e0f2fe" : "#ffffff";
+        var dimColor = frame.singer === "v2" ? "rgba(56,189,248,0.45)" : "rgba(196,181,253,0.42)";
+        for (var i = 0; i < frame.words.length; i++) {
+          var w = frame.words[i];
+          var span = document.createElement("span");
+          span.className = "word";
+          var pct = Math.round(Math.max(0, Math.min(1, Number(w.progress) || 0)) * 100);
+          span.style.backgroundImage = "linear-gradient(90deg, " + activeColor + " " + pct + "%, " + dimColor + " " + pct + "%)";
+          span.textContent = String(w.text || "");
+          lineEl.appendChild(span);
+        }
+      } else {
+        lineEl.textContent = String(frame.lineText || "♪");
+      }
+      var subParts = [];
+      if (frame.romajiText) subParts.push(String(frame.romajiText));
+      if (frame.translationText) subParts.push(String(frame.translationText));
+      subEl.textContent = subParts.join(" · ");
+      subEl.style.display = subParts.length > 0 ? "block" : "none";
+    };
+  </script>
+</body>
+</html>`;
+}
+
+function closeFloatingLyricWindow() {
+  if (floatingLyricWindow && !floatingLyricWindow.isDestroyed()) {
+    try {
+      floatingLyricWindow.close();
+    } catch {
+      // ignore
+    }
+  }
+  floatingLyricWindow = null;
+}
+
+function setFloatingLyricWindowOpen(open, clickThrough = false) {
+  const wantOpen = Boolean(open);
+  if (!wantOpen) {
+    closeFloatingLyricWindow();
+    floatingLyricClickThrough = false;
+    return { open: false, clickThrough: false };
+  }
+  if (!floatingLyricWindow || floatingLyricWindow.isDestroyed()) {
+    floatingLyricWindow = new BrowserWindow({
+      width: 740,
+      height: 88,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      hasShadow: false,
+      focusable: false,
+      backgroundColor: "#00000000",
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    if (!floatingLyricWindow.isDestroyed()) {
+      floatingLyricWindow.setAlwaysOnTop(true, "screen-saver");
+      floatingLyricWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      floatingLyricWindow.webContents.on("will-navigate", (event, url) => {
+        if (!url.startsWith("data:text/html;charset=utf-8,")) {
+          event.preventDefault();
+        }
+      });
+      floatingLyricWindow.webContents.on("will-redirect", (event) => {
+        event.preventDefault();
+      });
+      floatingLyricWindow.webContents.on("will-attach-webview", (event) => {
+        event.preventDefault();
+      });
+      const htmlUrl = "data:text/html;charset=utf-8," + encodeURIComponent(buildFloatingLyricHtml());
+      void floatingLyricWindow.loadURL(htmlUrl);
+      floatingLyricWindow.on("closed", () => {
+        floatingLyricWindow = null;
+      });
+    }
+  }
+  floatingLyricClickThrough = Boolean(clickThrough);
+  if (floatingLyricWindow && !floatingLyricWindow.isDestroyed()) {
+    floatingLyricWindow.setIgnoreMouseEvents(floatingLyricClickThrough, { forward: true });
+    floatingLyricWindow.showInactive();
+    return { open: true, clickThrough: floatingLyricClickThrough };
+  }
+  return { open: false, clickThrough: false };
+}
+
+function pushFloatingLyricFrameToWindow(frame) {
+  if (
+    !floatingLyricWindow ||
+    floatingLyricWindow.isDestroyed() ||
+    !floatingLyricWindow.webContents ||
+    floatingLyricWindow.webContents.isDestroyed() ||
+    !frame
+  ) {
+    return;
+  }
+  try {
+    const serialized = JSON.stringify(frame);
+    void floatingLyricWindow.webContents
+      .executeJavaScript(`window.__updateLyricFrame && window.__updateLyricFrame(${serialized});`, false)
+      .catch(() => {});
+  } catch {
+    // ignore serialization or closing-window errors
+  }
+}
+
+function registerCustomGlobalShortcuts(bindings) {
+  for (const accel of registeredCustomShortcuts) {
+    try {
+      globalShortcut.unregister(accel);
+    } catch {
+      // ignore
+    }
+  }
+  registeredCustomShortcuts.clear();
+
+  const merged = {
+    ...DEFAULT_CUSTOM_SHORTCUTS,
+    ...(bindings && typeof bindings === "object" ? bindings : {}),
+  };
+  const registered = {};
+
+  const tryBind = (key, accel, handler) => {
+    const clean = typeof accel === "string" ? accel.trim() : "";
+    if (!clean) {
+      registered[key] = false;
+      return;
+    }
+    try {
+      const ok = globalShortcut.register(clean, handler);
+      registered[key] = Boolean(ok);
+      if (ok) registeredCustomShortcuts.add(clean);
+    } catch {
+      registered[key] = false;
+    }
+  };
+
+  tryBind("starTrack", merged.starTrack, () => {
+    sendMediaCommand("star_current_track");
+  });
+
+  tryBind("toggleFloatingLyrics", merged.toggleFloatingLyrics, () => {
+    const isOpen = Boolean(floatingLyricWindow && !floatingLyricWindow.isDestroyed());
+    const next = setFloatingLyricWindowOpen(!isOpen, floatingLyricClickThrough);
+    sendMediaCommand("floating_lyric_changed", next);
+  });
+
+  if (merged.toggleMiniPlayer) {
+    tryBind("toggleMiniPlayer", merged.toggleMiniPlayer, () => {
+      setMiniPlayerWindowMode(!isMiniPlayerMode, true);
+    });
+  }
+
+  return { ok: true, registered, bindings: merged };
+}
+
 ipcMain.on("device_info_sync", (event) => {
+  try {
+    assertTrustedIpcSender(event);
+  } catch {
+    event.returnValue = null;
+    return;
+  }
   event.returnValue = {
     hostname: os.hostname(),
     osPlatform: process.platform,
   };
 });
 
-ipcMain.handle("window_minimize", () => {
-  mainWindow?.minimize();
+handleTrustedIpc("window_minimize", () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.minimize();
+  }
 });
 
-ipcMain.handle("window_toggle_maximize", () => {
-  if (!mainWindow) return false;
+handleTrustedIpc("window_toggle_maximize", () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
   if (mainWindow.isMaximized()) {
     mainWindow.unmaximize();
     return false;
@@ -501,37 +1200,52 @@ ipcMain.handle("window_toggle_maximize", () => {
   return true;
 });
 
-ipcMain.handle("window_close", () => {
-  mainWindow?.close();
+handleTrustedIpc("window_close", () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.close();
+  }
 });
 
-ipcMain.handle("window_start_dragging", () => {
+handleTrustedIpc("window_start_dragging", () => {
   // Handled natively by CSS -webkit-app-region: drag in Electron
 });
 
-ipcMain.handle("window_set_title", (_event, args) => {
-  if (mainWindow && args && typeof args.title === "string") {
+handleTrustedIpc("window_set_title", (_event, args) => {
+  if (mainWindow && !mainWindow.isDestroyed() && args && typeof args.title === "string") {
     mainWindow.setTitle(args.title);
   }
 });
 
-ipcMain.handle("discord_rpc_update", (_event, args) => {
+handleTrustedIpc("discord_rpc_update", (_event, args) => {
   return discordRpc.update(args?.payload || args || {});
 });
 
-ipcMain.handle("discord_rpc_clear", () => {
+handleTrustedIpc("discord_rpc_clear", () => {
   return discordRpc.clear();
 });
 
-ipcMain.handle("discord_rpc_status", () => {
+handleTrustedIpc("discord_rpc_status", () => {
   return discordRpc.status();
 });
 
-ipcMain.handle("offline_fs_save", (_event, args) => {
+handleTrustedIpc("offline_fs_save", (_event, args) => {
   const key = safeOfflineKey(args?.trackId);
   if (!key) throw new Error("Invalid trackId");
+  const rawBytes = args?.bytes;
+  const declaredLength =
+    rawBytes && typeof rawBytes.length === "number"
+      ? rawBytes.length
+      : rawBytes && typeof rawBytes.byteLength === "number"
+        ? rawBytes.byteLength
+        : 0;
+  if (declaredLength > MAX_OFFLINE_SAVE_BYTES) {
+    throw new Error(`Offline payload exceeds maximum allowed size (${MAX_OFFLINE_SAVE_BYTES} bytes)`);
+  }
   const cacheDir = getOfflineCacheDir();
-  const buf = Buffer.from(args?.bytes || []);
+  const buf = Buffer.from(rawBytes || []);
+  if (buf.length > MAX_OFFLINE_SAVE_BYTES) {
+    throw new Error(`Offline payload exceeds maximum allowed size (${MAX_OFFLINE_SAVE_BYTES} bytes)`);
+  }
   fs.writeFileSync(path.join(cacheDir, `${key}.bin`), buf);
   fs.writeFileSync(
     path.join(cacheDir, `${key}.json`),
@@ -540,7 +1254,7 @@ ipcMain.handle("offline_fs_save", (_event, args) => {
   return `http://127.0.0.1:${activeServerPort}/__offline/${encodeURIComponent(key)}`;
 });
 
-ipcMain.handle("offline_fs_read_url", (_event, args) => {
+handleTrustedIpc("offline_fs_read_url", (_event, args) => {
   const key = safeOfflineKey(args?.trackId);
   if (!key) return null;
   const cacheDir = getOfflineCacheDir();
@@ -548,7 +1262,7 @@ ipcMain.handle("offline_fs_read_url", (_event, args) => {
   return `http://127.0.0.1:${activeServerPort}/__offline/${encodeURIComponent(key)}`;
 });
 
-ipcMain.handle("offline_fs_delete", (_event, args) => {
+handleTrustedIpc("offline_fs_delete", (_event, args) => {
   const key = safeOfflineKey(args?.trackId);
   if (!key) return;
   const cacheDir = getOfflineCacheDir();
@@ -564,7 +1278,7 @@ ipcMain.handle("offline_fs_delete", (_event, args) => {
   }
 });
 
-ipcMain.handle("offline_fs_list", () => {
+handleTrustedIpc("offline_fs_list", () => {
   const cacheDir = getOfflineCacheDir();
   const ids = [];
   for (const name of fs.readdirSync(cacheDir)) {
@@ -579,7 +1293,7 @@ ipcMain.handle("offline_fs_list", () => {
   return ids;
 });
 
-ipcMain.handle("offline_fs_usage", () => {
+handleTrustedIpc("offline_fs_usage", () => {
   const cacheDir = getOfflineCacheDir();
   let total = 0;
   for (const name of fs.readdirSync(cacheDir)) {
@@ -614,12 +1328,105 @@ function appendCompanionLogs(streamLabel, chunk) {
   }
 }
 
+function getGciAllowedDirsPath() {
+  return path.join(app.getPath("userData"), "gci-allowed-dirs.json");
+}
+
+function loadGciAllowedDirs() {
+  const result = { musicDirs: new Set(), updatesDirs: new Set() };
+  try {
+    const raw = fs.readFileSync(getGciAllowedDirsPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.musicDirs)) {
+      for (const p of parsed.musicDirs) {
+        if (typeof p === "string" && p.trim() && path.isAbsolute(p.trim())) {
+          result.musicDirs.add(path.resolve(p.trim()));
+        }
+      }
+    }
+    if (Array.isArray(parsed?.updatesDirs)) {
+      for (const p of parsed.updatesDirs) {
+        if (typeof p === "string" && p.trim() && path.isAbsolute(p.trim())) {
+          result.updatesDirs.add(path.resolve(p.trim()));
+        }
+      }
+    }
+  } catch {
+    // not created yet
+  }
+  return result;
+}
+
+function saveGciAllowedDirs(dirs) {
+  try {
+    fs.writeFileSync(
+      getGciAllowedDirsPath(),
+      JSON.stringify(
+        {
+          musicDirs: Array.from(dirs.musicDirs),
+          updatesDirs: Array.from(dirs.updatesDirs),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  } catch {
+    // ignore
+  }
+}
+
+let gciAllowedDirs = null;
+function getGciAllowedDirs() {
+  if (!gciAllowedDirs) {
+    gciAllowedDirs = loadGciAllowedDirs();
+  }
+  return gciAllowedDirs;
+}
+
+function allowGciPickedDir(kind, dirPath) {
+  if (typeof dirPath !== "string" || !dirPath.trim() || !path.isAbsolute(dirPath.trim())) return;
+  const resolved = path.resolve(dirPath.trim());
+  const dirs = getGciAllowedDirs();
+  if (kind === "music") {
+    dirs.musicDirs.add(resolved);
+  } else if (kind === "updates") {
+    dirs.updatesDirs.add(resolved);
+  }
+  saveGciAllowedDirs(dirs);
+}
+
+function resolveAllowedGciDir(rawDir, kind, defaultDir) {
+  const resolvedDefault = path.resolve(defaultDir);
+  if (typeof rawDir !== "string" || !rawDir.trim() || rawDir.includes("\0")) {
+    return resolvedDefault;
+  }
+  const trimmed = rawDir.trim();
+  if (!path.isAbsolute(trimmed)) return resolvedDefault;
+  const resolved = path.resolve(trimmed);
+  if (resolved === resolvedDefault) return resolved;
+
+  const userDataRoot = path.resolve(app.getPath("userData"));
+  if (resolved.startsWith(userDataRoot + path.sep)) {
+    return resolved;
+  }
+
+  const dirs = getGciAllowedDirs();
+  const allowedSet = kind === "music" ? dirs.musicDirs : dirs.updatesDirs;
+  if (allowedSet.has(resolved)) {
+    return resolved;
+  }
+  return resolvedDefault;
+}
+
 function findCompanionBinary() {
   const binName = process.platform === "win32" ? "emify-companion.exe" : "emify-companion";
+  const bundled = path.join(process.resourcesPath || "", "bin", binName);
+  if (app.isPackaged) {
+    return bundled && fs.existsSync(bundled) ? bundled : null;
+  }
   const candidates = [
-    path.join(process.resourcesPath || "", "bin", binName),
-    path.join(app.getPath("userData"), "gci-toolset", binName),
-    path.join(app.getPath("appData"), "Gamify", "gci-toolset", binName),
+    bundled,
     path.join(__dirname, "bin", binName),
     path.join(__dirname, "..", "..", "target", "release", binName),
     path.join(__dirname, "..", "..", "target", "debug", binName),
@@ -644,7 +1451,7 @@ function stopCompanionSidecar() {
   }
 }
 
-ipcMain.handle("companion_sidecar_start", (_event, args) => {
+handleTrustedIpc("companion_sidecar_start", (_event, args) => {
   const bin = findCompanionBinary();
   if (!bin) {
     companionLastError =
@@ -661,14 +1468,7 @@ ipcMain.handle("companion_sidecar_start", (_event, args) => {
   }
   companionLastError = null;
   const defaultMusicDir = path.join(app.getPath("music"), "Gamify");
-  const requestedMusicDir =
-    typeof args?.musicDir === "string" &&
-    args.musicDir.trim() &&
-    !args.musicDir.includes("\0") &&
-    !args.musicDir.includes("..") &&
-    path.isAbsolute(args.musicDir.trim())
-      ? args.musicDir.trim()
-      : defaultMusicDir;
+  const requestedMusicDir = resolveAllowedGciDir(args?.musicDir, "music", defaultMusicDir);
   const safeNavidromeUrl =
     typeof args?.navidromeUrl === "string" &&
     /^https?:\/\/[^\s\r\n\0]+$/i.test(args.navidromeUrl.trim())
@@ -676,14 +1476,7 @@ ipcMain.handle("companion_sidecar_start", (_event, args) => {
       : "";
   const dataDir = path.join(app.getPath("userData"), "gci-data");
   const defaultUpdatesDir = path.join(dataDir, "updates");
-  const requestedUpdatesDir =
-    typeof args?.updatesDir === "string" &&
-    args.updatesDir.trim() &&
-    !args.updatesDir.includes("\0") &&
-    !args.updatesDir.includes("..") &&
-    path.isAbsolute(args.updatesDir.trim())
-      ? args.updatesDir.trim()
-      : defaultUpdatesDir;
+  const requestedUpdatesDir = resolveAllowedGciDir(args?.updatesDir, "updates", defaultUpdatesDir);
   try {
     fs.mkdirSync(requestedMusicDir, { recursive: true });
     fs.mkdirSync(dataDir, { recursive: true });
@@ -696,6 +1489,7 @@ ipcMain.handle("companion_sidecar_start", (_event, args) => {
       env: {
         ...process.env,
         EMIFY_GCI_MODE: "1",
+        EMIFY_LOCAL_IPC_TOKEN: localIpcToken,
         EMIFY_BIND: "127.0.0.1:4534",
         BIND_ADDR: "127.0.0.1:4534",
         DATA_DIR: process.env.DATA_DIR || dataDir,
@@ -742,14 +1536,14 @@ ipcMain.handle("companion_sidecar_start", (_event, args) => {
   }
 });
 
-ipcMain.handle("companion_sidecar_stop", () => {
+handleTrustedIpc("companion_sidecar_stop", () => {
   stopCompanionSidecar();
   appendCompanionLogs("sys", "Stopped GCI sidecar");
   const bin = findCompanionBinary();
   return { installed: Boolean(bin), running: false, url: COMPANION_SIDECAR_URL };
 });
 
-ipcMain.handle("companion_sidecar_status", () => {
+handleTrustedIpc("companion_sidecar_status", () => {
   const bin = findCompanionBinary();
   return {
     installed: Boolean(bin),
@@ -762,14 +1556,14 @@ ipcMain.handle("companion_sidecar_status", () => {
   };
 });
 
-ipcMain.handle("companion_sidecar_logs", () => {
+handleTrustedIpc("companion_sidecar_logs", () => {
   return {
     lines: companionLogRing.slice(-COMPANION_LOG_MAX_LINES),
     running: Boolean(companionProc && !companionProc.killed),
   };
 });
 
-ipcMain.handle("companion_sidecar_pick_updates_dir", async () => {
+handleTrustedIpc("companion_sidecar_pick_updates_dir", async () => {
   const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
   const defaultPath = path.join(app.getPath("userData"), "gci-data", "updates");
   const res = await dialog.showOpenDialog(win, {
@@ -780,7 +1574,9 @@ ipcMain.handle("companion_sidecar_pick_updates_dir", async () => {
   if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
     return null;
   }
-  return res.filePaths[0];
+  const chosen = res.filePaths[0];
+  allowGciPickedDir("updates", chosen);
+  return chosen;
 });
 
 const LOCAL_UPDATE_SHA256_RE = /^[a-f0-9]{64}$/i;
@@ -816,6 +1612,36 @@ function isAllowedPlaintextUpdateHost(hostname) {
   return false;
 }
 
+function parseSemverTuple(raw) {
+  const m = /(\d+)\.(\d+)\.(\d+)(?:-dev-(\d+))?/i.exec(String(raw || ""));
+  if (!m) return null;
+  return {
+    major: Number.parseInt(m[1], 10),
+    minor: Number.parseInt(m[2], 10),
+    patch: Number.parseInt(m[3], 10),
+    dev: m[4] !== undefined ? Number.parseInt(m[4], 10) : null,
+  };
+}
+
+function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  // Release (dev === null) is newer than any -dev-N pre-release of the same X.Y.Z
+  if (a.dev === null && b.dev === null) return 0;
+  if (a.dev === null) return 1;
+  if (b.dev === null) return -1;
+  return a.dev - b.dev;
+}
+
+function isLoopbackUpdateHost(hostname) {
+  const host = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host.startsWith("127.");
+}
+
 function validateLocalUpdateArgs(args) {
   if (!args || typeof args !== "object") {
     return { ok: false, error: "Invalid update arguments" };
@@ -849,6 +1675,26 @@ function validateLocalUpdateArgs(args) {
     };
   }
 
+  if (isLoopbackUpdateHost(parsedUrl.hostname)) {
+    const portNum = parsedUrl.port
+      ? Number.parseInt(parsedUrl.port, 10)
+      : parsedUrl.protocol === "https:"
+        ? 443
+        : 80;
+    if (portNum === activeServerPort) {
+      return {
+        ok: false,
+        error: "Refusing update download from the application's own local HTTP server",
+      };
+    }
+    if (parsedUrl.pathname.startsWith("/__offline/") || parsedUrl.pathname.startsWith("/__local-")) {
+      return {
+        ok: false,
+        error: "Refusing update download from internal local cache/media route",
+      };
+    }
+  }
+
   const sha256 = typeof args.sha256 === "string" ? args.sha256.trim().toLowerCase() : "";
   if (!LOCAL_UPDATE_SHA256_RE.test(sha256)) {
     return { ok: false, error: "Invalid update sha256: expected a 64-character hex digest" };
@@ -880,15 +1726,35 @@ function validateLocalUpdateArgs(args) {
     };
   }
 
+  const currentVer = parseSemverTuple(app.getVersion());
+  const candidateVer = parseSemverTuple(args.version) || parseSemverTuple(filename);
+  if (currentVer && candidateVer && compareSemver(candidateVer, currentVer) < 0) {
+    return {
+      ok: false,
+      error: `Refusing update downgrade: installer version is older than installed version ${app.getVersion()}`,
+    };
+  }
+
+  const signature =
+    typeof args.signature === "string" && args.signature.trim()
+      ? args.signature.trim()
+      : undefined;
+  const signaturePayload =
+    typeof args.signaturePayload === "string" && args.signaturePayload.length > 0
+      ? args.signaturePayload
+      : undefined;
+
   return {
     ok: true,
     url: parsedUrl.href,
     sha256,
     filename,
+    signature,
+    signaturePayload,
   };
 }
 
-ipcMain.handle("local_update_download_and_install", async (_event, args) => {
+handleTrustedIpc("local_update_download_and_install", async (_event, args) => {
   const validated = validateLocalUpdateArgs(args);
   if (!validated.ok) {
     return { ok: false, error: validated.error };
@@ -919,15 +1785,32 @@ ipcMain.handle("local_update_download_and_install", async (_event, args) => {
     url: validated.url,
     sha256: validated.sha256,
     filename: validated.filename,
+    signature: validated.signature,
+    signaturePayload: validated.signaturePayload,
     userDataDir: app.getPath("userData"),
+    blockedPorts: [activeServerPort],
+    confirmLaunch: async ({ filename, host, sha256 }) => {
+      const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const choice = await dialog.showMessageBox(win, {
+        type: "question",
+        buttons: ["Install Update", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: "Confirm Gamify Update Installation",
+        message: `Launch downloaded installer "${filename}"?`,
+        detail: `Source host: ${host}\nSHA-256: ${sha256}\n\nOnly proceed if you initiated this update from a trusted server.`,
+      });
+      return choice.response === 0;
+    },
   });
 });
 
-ipcMain.handle("local_folders_list", () => {
+handleTrustedIpc("local_folders_list", () => {
   return scanLinkedFoldersSync();
 });
 
-ipcMain.handle("local_folders_pick_and_link", async () => {
+handleTrustedIpc("local_folders_pick_and_link", async () => {
   const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
   const res = await dialog.showOpenDialog(win, {
     title: "Link Music Folder (Zero-Copy)",
@@ -946,75 +1829,82 @@ ipcMain.handle("local_folders_pick_and_link", async () => {
   return { canceled: false, addedFolder: chosen, ...scanLinkedFoldersSync() };
 });
 
-ipcMain.handle("local_folders_unlink", (_event, args) => {
+handleTrustedIpc("local_folders_unlink", (_event, args) => {
   const target = typeof args?.folder === "string" ? args.folder : "";
   const folders = loadLinkedFolders().filter((f) => f !== target);
   saveLinkedFolders(folders);
   return scanLinkedFoldersSync();
 });
 
-ipcMain.handle("companion_sidecar_pick_music_dir", async () => {
+handleTrustedIpc("companion_sidecar_pick_music_dir", async () => {
   const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
   const res = await dialog.showOpenDialog(win, {
-    title: "Choose Gamify Local Library & Download Folder",
+    title: "Choose Gamify Local Library Folder",
     defaultPath: path.join(app.getPath("music"), "Gamify"),
     properties: ["openDirectory", "createDirectory"],
   });
   if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
     return null;
   }
-  return res.filePaths[0];
+  const chosen = res.filePaths[0];
+  allowGciPickedDir("music", chosen);
+  return chosen;
 });
 
 const nativeAudio = new NativeAudioDaemonClient((event) => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.webContents &&
+    !mainWindow.webContents.isDestroyed()
+  ) {
     mainWindow.webContents.send("emify-audio-event", event);
   }
 });
 
-ipcMain.handle("native_audio_state", () => nativeAudio.call("get_state"));
-ipcMain.handle("native_audio_get_fft", () => nativeAudio.call("get_fft"));
-ipcMain.handle("native_audio_list_devices", () => nativeAudio.call("list_output_devices"));
-ipcMain.handle("native_audio_load_and_play", (_event, args) =>
+handleTrustedIpc("native_audio_state", () => nativeAudio.call("get_state"));
+handleTrustedIpc("native_audio_get_fft", () => nativeAudio.call("get_fft"));
+handleTrustedIpc("native_audio_list_devices", () => nativeAudio.call("list_output_devices"));
+handleTrustedIpc("native_audio_load_and_play", (_event, args) =>
   nativeAudio.call("load_and_play", args?.request || args || {})
 );
-ipcMain.handle("native_audio_preload_next", (_event, args) =>
+handleTrustedIpc("native_audio_preload_next", (_event, args) =>
   nativeAudio.call("preload_next", args?.request || args || {})
 );
-ipcMain.handle("native_audio_play", () => nativeAudio.call("play"));
-ipcMain.handle("native_audio_pause", () => nativeAudio.call("pause"));
-ipcMain.handle("native_audio_stop", () => nativeAudio.call("stop"));
-ipcMain.handle("native_audio_seek", (_event, args) =>
+handleTrustedIpc("native_audio_play", () => nativeAudio.call("play"));
+handleTrustedIpc("native_audio_pause", () => nativeAudio.call("pause"));
+handleTrustedIpc("native_audio_stop", () => nativeAudio.call("stop"));
+handleTrustedIpc("native_audio_seek", (_event, args) =>
   nativeAudio.call("seek", { positionSecs: Number(args?.positionSecs ?? args?.position_secs ?? 0) })
 );
-ipcMain.handle("native_audio_set_volume", (_event, args) =>
+handleTrustedIpc("native_audio_set_volume", (_event, args) =>
   nativeAudio.call("set_volume", { volume: Number(args?.volume ?? 1) })
 );
-ipcMain.handle("native_audio_set_muted", (_event, args) =>
+handleTrustedIpc("native_audio_set_muted", (_event, args) =>
   nativeAudio.call("set_muted", { muted: Boolean(args?.muted) })
 );
-ipcMain.handle("native_audio_set_speed", (_event, args) =>
+handleTrustedIpc("native_audio_set_speed", (_event, args) =>
   nativeAudio.call("set_playback_speed", { speed: Number(args?.speed ?? 1) })
 );
-ipcMain.handle("native_audio_set_eq", (_event, args) =>
+handleTrustedIpc("native_audio_set_eq", (_event, args) =>
   nativeAudio.call("set_eq", args?.config || args || {})
 );
-ipcMain.handle("native_audio_set_replay_gain", (_event, args) =>
+handleTrustedIpc("native_audio_set_replay_gain", (_event, args) =>
   nativeAudio.call("set_replay_gain_mode", { mode: args?.mode || "off" })
 );
-ipcMain.handle("native_audio_set_karaoke", (_event, args) =>
+handleTrustedIpc("native_audio_set_karaoke", (_event, args) =>
   nativeAudio.call("set_karaoke", args?.config || args || {})
 );
-ipcMain.handle("native_audio_set_transition", (_event, args) =>
+handleTrustedIpc("native_audio_set_transition", (_event, args) =>
   nativeAudio.call("set_transition", args?.config || args || {})
 );
-ipcMain.handle("native_audio_set_bit_perfect", (_event, args) =>
+handleTrustedIpc("native_audio_set_bit_perfect", (_event, args) =>
   nativeAudio.call("set_bit_perfect", { enabled: Boolean(args?.enabled) })
 );
-ipcMain.handle("native_audio_set_exclusive_mode", (_event, args) =>
+handleTrustedIpc("native_audio_set_exclusive_mode", (_event, args) =>
   nativeAudio.call("set_exclusive_mode", { enabled: Boolean(args?.enabled) })
 );
-ipcMain.handle("native_audio_set_output_device", (_event, args) =>
+handleTrustedIpc("native_audio_set_output_device", (_event, args) =>
   nativeAudio.call("set_output_device", {
     deviceId: args?.deviceId ?? args?.device_id ?? null,
   })
@@ -1034,9 +1924,17 @@ function loadDesktopPrefs() {
     return {
       closeToTray: Boolean(parsed?.closeToTray),
       legacyGlobalMediaKeys: Boolean(parsed?.legacyGlobalMediaKeys),
+      globalShortcuts:
+        parsed?.globalShortcuts && typeof parsed.globalShortcuts === "object"
+          ? { ...DEFAULT_CUSTOM_SHORTCUTS, ...parsed.globalShortcuts }
+          : { ...DEFAULT_CUSTOM_SHORTCUTS },
     };
   } catch {
-    return { closeToTray: false, legacyGlobalMediaKeys: false };
+    return {
+      closeToTray: false,
+      legacyGlobalMediaKeys: false,
+      globalShortcuts: { ...DEFAULT_CUSTOM_SHORTCUTS },
+    };
   }
 }
 
@@ -1051,7 +1949,12 @@ function saveDesktopPrefs(prefs) {
 let desktopPrefs = { closeToTray: false, legacyGlobalMediaKeys: false };
 
 function sendMediaCommand(action, extra = {}) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.webContents &&
+    !mainWindow.webContents.isDestroyed()
+  ) {
     mainWindow.webContents.send("emify-media-command", { action, ...extra });
   }
 }
@@ -1130,9 +2033,10 @@ function updateLinuxMprisState(payload) {
 
 function rebuildTrayMenu() {
   if (!tray) return;
+  const isWinVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
   const menu = Menu.buildFromTemplate([
     {
-      label: mainWindow && mainWindow.isVisible() ? "Hide Gamify" : "Show Gamify",
+      label: isWinVisible ? "Hide Gamify" : "Show Gamify",
       click: () => {
         if (!mainWindow || mainWindow.isDestroyed()) {
           void createWindow();
@@ -1233,19 +2137,53 @@ function registerGlobalMediaKeys() {
   }
 }
 
-ipcMain.handle("desktop_get_prefs", () => desktopPrefs);
-ipcMain.handle("desktop_set_close_to_tray", (_event, args) => {
+handleTrustedIpc("desktop_get_prefs", () => desktopPrefs);
+handleTrustedIpc("desktop_set_close_to_tray", (_event, args) => {
   desktopPrefs = { ...desktopPrefs, closeToTray: Boolean(args?.enabled) };
   saveDesktopPrefs(desktopPrefs);
   rebuildTrayMenu();
   return desktopPrefs;
 });
 
-ipcMain.handle("desktop_mpris_state", (_event, args) => {
+handleTrustedIpc("desktop_mpris_state", (_event, args) => {
   if (args && typeof args === "object") {
     updateLinuxMprisState(args);
   }
   return { ok: true };
+});
+
+handleTrustedIpc("desktop_set_mini_player", (_event, args) => {
+  return setMiniPlayerWindowMode(Boolean(args?.enabled), args?.alwaysOnTop ?? true);
+});
+
+handleTrustedIpc("desktop_update_global_shortcuts", (_event, args) => {
+  const incoming = args?.bindings && typeof args.bindings === "object" ? args.bindings : {};
+  const result = registerCustomGlobalShortcuts(incoming);
+  desktopPrefs = { ...desktopPrefs, globalShortcuts: result.bindings };
+  saveDesktopPrefs(desktopPrefs);
+  return { ok: result.ok, registered: result.registered };
+});
+
+handleTrustedIpc("desktop_show_notification", (_event, args) => {
+  showDesktopNotification(args?.title, args?.body);
+  return { ok: true };
+});
+
+handleTrustedIpc("floating_lyric_set_open", (_event, args) => {
+  return setFloatingLyricWindowOpen(Boolean(args?.open), Boolean(args?.clickThrough));
+});
+
+handleTrustedIpc("floating_lyric_set_click_through", (_event, args) => {
+  floatingLyricClickThrough = Boolean(args?.clickThrough);
+  if (floatingLyricWindow && !floatingLyricWindow.isDestroyed()) {
+    floatingLyricWindow.setIgnoreMouseEvents(floatingLyricClickThrough, { forward: true });
+    return { open: true, clickThrough: floatingLyricClickThrough };
+  }
+  return { open: false, clickThrough: floatingLyricClickThrough };
+});
+
+handleTrustedIpc("floating_lyric_push_frame", (_event, args) => {
+  pushFloatingLyricFrameToWindow(args?.frame || args);
 });
 
 app.setName("Gamify");
@@ -1263,15 +2201,38 @@ if (!gotSingleInstanceLock) {
   });
 }
 
+function configureSessionPermissions() {
+  const defaultSess = session?.defaultSession;
+  if (!defaultSess) return;
+  if (typeof defaultSess.setPermissionRequestHandler === "function") {
+    defaultSess.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const originUrl = details?.requestingUrl || webContents?.getURL?.() || "";
+      const allowed = ALLOWED_PERMISSIONS.has(permission) && isAppOriginUrl(originUrl);
+      callback(allowed);
+    });
+  }
+  if (typeof defaultSess.setPermissionCheckHandler === "function") {
+    defaultSess.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+      const originUrl = requestingOrigin || webContents?.getURL?.() || "";
+      return ALLOWED_PERMISSIONS.has(permission) && isAppOriginUrl(originUrl);
+    });
+  }
+  if (typeof defaultSess.setDevicePermissionHandler === "function") {
+    defaultSess.setDevicePermissionHandler(() => false);
+  }
+}
+
 app.whenReady().then(() => {
+  configureSessionPermissions();
   desktopPrefs = loadDesktopPrefs();
   createSystemTray();
   registerGlobalMediaKeys();
+  registerCustomGlobalShortcuts(desktopPrefs.globalShortcuts);
   startLinuxMprisBridge();
   void createWindow().then(() => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.on("close", (event) => {
-        if (desktopPrefs.closeToTray && !isQuitting && tray) {
+        if (desktopPrefs.closeToTray && !isQuitting && tray && mainWindow && !mainWindow.isDestroyed()) {
           event.preventDefault();
           mainWindow.hide();
           rebuildTrayMenu();
@@ -1292,6 +2253,7 @@ app.whenReady().then(() => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  closeFloatingLyricWindow();
   try {
     session.defaultSession.flushStorageData();
   } catch {

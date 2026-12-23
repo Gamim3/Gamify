@@ -87,18 +87,27 @@ export function clearTrackBreaksCache(): void {
 export async function fetchTrackBreaks(
   companionBase: string,
   headers: Record<string, string>,
-  track: Track
+  track: Track,
+  durationOverrideSec?: number
 ): Promise<number[]> {
+  const effectiveDuration = Math.max(track.durationSecs || 0, durationOverrideSec || 0);
+  const embedded = normalizeBreaks(track.breaksSec, effectiveDuration);
+  if (embedded.length > 0) {
+    trackBreaksCache.set(track.id, embedded);
+    return embedded;
+  }
+
   const cached = trackBreaksCache.get(track.id);
-  if (cached) {
+  if (cached && cached.length > 0) {
     return cached;
   }
 
-  const fallback = computeFallbackIntervalBreaks(track.durationSecs);
+  const fallback = computeFallbackIntervalBreaks(effectiveDuration);
   const base = (companionBase || "").trim().replace(/\/+$/, "");
 
-  if (!base || !track.path) {
-    trackBreaksCache.set(track.id, fallback);
+  // Local-only tracks live on the client disk (not Companion's server music_dir)
+  if (!track.path || track.source === "local_private") {
+    if (fallback.length > 0) trackBreaksCache.set(track.id, fallback);
     return fallback;
   }
 
@@ -112,16 +121,16 @@ export async function fetchTrackBreaks(
       body: JSON.stringify({ path: track.path }),
     });
     if (!res.ok) {
-      trackBreaksCache.set(track.id, fallback);
+      if (fallback.length > 0) trackBreaksCache.set(track.id, fallback);
       return fallback;
     }
     const data = (await res.json()) as { breaksSec?: unknown; breaks?: unknown };
-    const parsed = normalizeBreaks(data.breaksSec ?? data.breaks, track.durationSecs);
+    const parsed = normalizeBreaks(data.breaksSec ?? data.breaks, effectiveDuration);
     const resolved = parsed.length > 0 ? parsed : fallback;
-    trackBreaksCache.set(track.id, resolved);
+    if (resolved.length > 0) trackBreaksCache.set(track.id, resolved);
     return resolved;
   } catch {
-    trackBreaksCache.set(track.id, fallback);
+    if (fallback.length > 0) trackBreaksCache.set(track.id, fallback);
     return fallback;
   }
 }

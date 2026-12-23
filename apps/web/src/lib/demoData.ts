@@ -362,9 +362,8 @@ export const DEMO_DEVICES: ConnectDevice[] = [
 export const DEMO_INGEST_JOBS: IngestJob[] = [
   {
     id: "job-1",
-    sourceLabel: "https://music.youtube.com/playlist?list=PL_Synthwave_2026",
-    kind: "youtube",
-    autoSync: true,
+    sourceLabel: "Mira Solis - Glass Cathedral.flac",
+    kind: "upload",
     status: "completed",
     progressPct: 100,
     createdAt: "2h ago",

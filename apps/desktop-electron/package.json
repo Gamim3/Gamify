@@ -1,6 +1,6 @@
 {
   "name": "@emify/desktop-electron",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Gamify — Full Chromium Desktop Client with Native Rust Symphonia + cpal Audio Engine",
@@ -23,6 +23,7 @@
     "files": [
       "main.cjs",
       "preload.cjs",
+      "localTagReader.cjs",
       "updaterBridge.cjs",
       "discordRpc.cjs",
       "audioDaemon.cjs",
@@ -30,9 +31,17 @@
       {
         "from": "../web/dist",
         "to": "web-dist",
-        "filter": ["**/*"]
+        "filter": ["**/*", "!**/*.map", "!**/*.test.*"]
       }
     ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    },
     "extraResources": [
       {
         "from": "mprisBridge.py",
@@ -80,7 +89,7 @@
     }
   },
   "devDependencies": {
-    "electron": "^42.11.16",
+    "electron": "^45.8.2",
     "electron-builder": "^26.0.12"
   }
 }

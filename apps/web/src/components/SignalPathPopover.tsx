@@ -52,7 +52,14 @@ export function SignalPathPopover({
       icon: Sparkles,
       title: "Dual-Deck Transition Engine",
       detail: `Deck ${activeDeck} · ${transitionMode.replace("_", " ").toUpperCase()}${track.bpm ? ` · ${track.bpm} BPM` : ""}`,
-      status: transitionMode === "auto_mix" ? "AutoMix" : transitionMode === "gapless" ? "Gapless" : "Ready",
+      status:
+        transitionMode === "myxer"
+          ? "Myxer"
+          : transitionMode === "auto_mix"
+            ? "AutoMix"
+            : transitionMode === "gapless"
+              ? "Gapless"
+              : "Ready",
       active: transitionMode !== "off",
     },
     ...(karaokeEnabled

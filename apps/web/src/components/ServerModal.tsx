@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, HardDrive, Loader2, LogOut, Plus, Server, Trash2, X } from "lucide-react";
+import { isInsecureRemoteCompanionUrl } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { detectRuntimePlatform } from "../lib/nativeBridge";
 import type { MusicProviderType } from "../types/music";
@@ -360,7 +361,7 @@ export function ServerModal() {
           <div>
             <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-zinc-300">
               <span>Gamify Link URL (Optional)</span>
-              <span className="text-[11px] text-zinc-500">Unlocks Yubal, Connect &amp; Jam</span>
+              <span className="text-[11px] text-zinc-500">Unlocks Uploads, Connect &amp; Jam</span>
             </label>
             <input
               type="url"
@@ -369,6 +370,19 @@ export function ServerModal() {
               placeholder="http://localhost:4534"
               className="min-h-[44px] w-full rounded-xl border border-white/10 bg-white/5 px-3.5 py-2.5 text-base text-white placeholder-zinc-500 outline-none focus:border-violet-500/60 sm:text-sm"
             />
+            {isInsecureRemoteCompanionUrl(companionUrl) && (
+              <div
+                role="status"
+                data-testid="insecure-companion-url-warning"
+                className="mt-2 flex items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-500/[0.08] px-3 py-2 text-[11px] leading-relaxed text-amber-200"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                <span>
+                  Plain HTTP on a remote host sends session credentials unencrypted over the network.
+                  Use <strong className="font-semibold text-amber-100">HTTPS</strong> behind a reverse proxy (e.g. nginx or Caddy) for non-local connections.
+                </span>
+              </div>
+            )}
           </div>
 
           <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 select-none">

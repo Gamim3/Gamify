@@ -54,6 +54,12 @@ const ALLOWED_COMMANDS = new Set([
   "desktop_get_prefs",
   "desktop_set_close_to_tray",
   "desktop_mpris_state",
+  "desktop_set_mini_player",
+  "desktop_update_global_shortcuts",
+  "desktop_show_notification",
+  "floating_lyric_set_open",
+  "floating_lyric_set_click_through",
+  "floating_lyric_push_frame",
 ]);
 
 function safeInvoke(cmd, args = {}) {
@@ -117,6 +123,15 @@ contextBridge.exposeInMainWorld("__GAMIFY_NATIVE__", {
     list: () => safeInvoke("local_folders_list"),
     pickAndLink: () => safeInvoke("local_folders_pick_and_link"),
     unlink: (folder) => safeInvoke("local_folders_unlink", { folder }),
+    onChanged: (cb) => {
+      const listener = (_evt, payload) => {
+        if (typeof cb === "function") cb(payload);
+      };
+      ipcRenderer.on("emify-local-folders-changed", listener);
+      return () => {
+        ipcRenderer.removeListener("emify-local-folders-changed", listener);
+      };
+    },
   },
   audioEngine: {
     available: true,
@@ -153,6 +168,25 @@ contextBridge.exposeInMainWorld("__GAMIFY_NATIVE__", {
     getPrefs: () => safeInvoke("desktop_get_prefs"),
     setCloseToTray: (enabled) => safeInvoke("desktop_set_close_to_tray", { enabled }),
     updateMprisState: (state) => safeInvoke("desktop_mpris_state", state),
+    setMiniPlayerMode: (enabled, opts) =>
+      safeInvoke("desktop_set_mini_player", {
+        enabled: Boolean(enabled),
+        alwaysOnTop: opts?.alwaysOnTop,
+      }),
+    updateGlobalShortcuts: (bindings) =>
+      safeInvoke("desktop_update_global_shortcuts", { bindings: bindings || {} }),
+    showOsNotification: (title, body) =>
+      safeInvoke("desktop_show_notification", { title, body }),
+    setFloatingLyricOpen: (open, opts) =>
+      safeInvoke("floating_lyric_set_open", {
+        open: Boolean(open),
+        clickThrough: opts?.clickThrough,
+      }),
+    setFloatingLyricClickThrough: (clickThrough) =>
+      safeInvoke("floating_lyric_set_click_through", {
+        clickThrough: Boolean(clickThrough),
+      }),
+    pushFloatingLyricFrame: (frame) => safeInvoke("floating_lyric_push_frame", { frame }),
     onMediaCommand: (cb) => {
       const listener = (_evt, payload) => {
         if (typeof cb === "function") cb(payload);
@@ -163,4 +197,23 @@ contextBridge.exposeInMainWorld("__GAMIFY_NATIVE__", {
       };
     },
   },
+  setMiniPlayerMode: (enabled, opts) =>
+    safeInvoke("desktop_set_mini_player", {
+      enabled: Boolean(enabled),
+      alwaysOnTop: opts?.alwaysOnTop,
+    }),
+  updateGlobalShortcuts: (bindings) =>
+    safeInvoke("desktop_update_global_shortcuts", { bindings: bindings || {} }),
+  setFloatingLyricOpen: (open, opts) =>
+    safeInvoke("floating_lyric_set_open", {
+      open: Boolean(open),
+      clickThrough: opts?.clickThrough,
+    }),
+  setFloatingLyricClickThrough: (clickThrough) =>
+    safeInvoke("floating_lyric_set_click_through", {
+      clickThrough: Boolean(clickThrough),
+    }),
+  pushFloatingLyricFrame: (frame) => safeInvoke("floating_lyric_push_frame", { frame }),
+  showOsNotification: (title, body) =>
+    safeInvoke("desktop_show_notification", { title, body }),
 });

@@ -54,6 +54,14 @@ You **MAY**:
 
 ---
 
-## 4. Enforcement & Contact
+## 4. Third-Party Trademarks
+
+All third-party product names, service names, logos, and trademarks mentioned in Gamify's documentation, user interface, or source code — including but not limited to **Navidrome**, **Subsonic / OpenSubsonic**, **Jellyfin**, **Plex**, **MusicBrainz**, **ListenBrainz**, **Last.fm**, **Discord**, **Spotify**, **Apple Music**, **YouTube Music**, **Chromecast**, **AirPlay**, **Sonos**, **Android Auto**, and **Wear OS** — are the property of their respective owners.
+
+References to these third-party names are made strictly for **nominative identification and interoperability** (for example, indicating supported servers, cast protocols, scrobbling services, or history import formats) and do **not** imply any affiliation with, sponsorship by, or endorsement from their respective owners.
+
+---
+
+## 5. Enforcement & Contact
 
 Unauthorized use of Gamify's logos, artwork, or brand identity violates the intellectual property rights of **Gamime - Nodemi**. For trademark inquiries or takedown requests, please open a GitHub issue or contact the maintainer via the official repository at `https://github.com/Gamim3/Gamify`.

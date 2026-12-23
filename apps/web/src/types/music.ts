@@ -1,6 +1,119 @@
 export type TrackSource = "navidrome" | "downloaded" | "local_private";
 
-export type TransitionMode = "off" | "gapless" | "smart_crossfade" | "auto_mix";
+export type TransitionMode = "off" | "gapless" | "smart_crossfade" | "auto_mix" | "myxer";
+
+export type MyxerStylePreset =
+  | "dynamic"
+  | "vocal_relay"
+  | "club_smooth"
+  | "radio_tight"
+  | "velvet_fade"
+  | "power_drop";
+
+export interface MyxerTuning {
+  /** Max seconds before track end Myxer may jump in on a ramp-down (0 = never cut early, default 10). */
+  earlyMixWindowSec: number;
+  /** Target blend duration / softness in seconds (3..14, default 7). */
+  smoothnessSec: number;
+  /** Whether to trim long (>12s) instrumental intros on Track B ("auto" | "off" | "on"). */
+  trimLongIntros: "auto" | "off" | "on";
+}
+
+export type MyxerMoveKind =
+  | "gapless_album"
+  | "harmonic_blend"
+  | "vocal_relay"
+  | "energy_glide"
+  | "hard_cut"
+  | "loop_out_extend";
+
+export interface MyxerTrackAnalysis {
+  trackId: string;
+  durationSec: number;
+  bpm: number;
+  bpmSource?: "tag" | "detected";
+  beatConfidence?: number;
+  beatGridOffsetSec: number;
+  introOnsetSec?: number;
+  introPhraseEndSec: number;
+  outroPhraseStartSec: number;
+  outroRampDownSec?: number | null;
+  outroDecaySec?: number;
+  firstVocalSec: number | null;
+  lastVocalSec: number | null;
+  introEnergy?: number;
+  bodyEnergy?: number;
+  outroEnergy?: number;
+  introBrightness?: number;
+  outroBrightness?: number;
+  coldOpen: boolean;
+  abruptEnding: boolean;
+  source: "pcm" | "pcm+lyrics" | "heuristic" | "gamifai";
+  analyzedAt: number;
+}
+
+export interface GamifaiTrackProfile {
+  schemaVersion: number;
+  trackId: string;
+  durationSec: number;
+  bpm: number;
+  bpmSource: "tag" | "detected";
+  beatConfidence: number;
+  beatGridOffsetSec: number;
+  introOnsetSec: number;
+  introPhraseEndSec: number;
+  outroPhraseStartSec: number;
+  outroRampDownSec?: number | null;
+  outroDecaySec: number;
+  firstVocalSec: number | null;
+  lastVocalSec: number | null;
+  introEnergy: number;
+  bodyEnergy: number;
+  outroEnergy: number;
+  introBrightness: number;
+  outroBrightness: number;
+  coldOpen: boolean;
+  abruptEnding: boolean;
+  source: string;
+  analyzedAt: number;
+}
+
+export interface GamifaiStatus {
+  analyzedCount: number;
+  queuedCount: number;
+  scanning: boolean;
+  sidecarEnabled: boolean;
+}
+
+export interface MyxerTransitionPlan {
+  move: MyxerMoveKind;
+  preset: MyxerStylePreset;
+  label: string;
+  crossfadeSecs: number;
+  mixOutSec: number;
+  cueInSec: number;
+  bassSwapAtFraction: number;
+  initialPlaybackRate: number;
+  postMixReturnBars: number;
+  bpmDeltaPct: number;
+  isHalfOrDoubleTime: boolean;
+  vocalDuckDb: number;
+  echoDelaySec: number;
+  echoFeedback: number;
+  loopBeatCount: number;
+  compatibilityScore: number;
+  harmonicDistance: number | null;
+  outgoingBpm: number | null;
+  incomingBpm: number | null;
+}
+
+export interface MyxerPreviewBadge {
+  move: MyxerMoveKind;
+  preset: MyxerStylePreset;
+  label: string;
+  bpmDeltaPct: number;
+  incomingTrackId?: string;
+}
 
 export type RepeatMode = "off" | "all" | "one";
 
@@ -20,9 +133,9 @@ export type NavTab =
   | "radio"
   | "ingest"
   | "tagger"
-  | "dev-inspector"
   | "connect"
-  | "jam_guest";
+  | "jam_guest"
+  | `plugin:${string}`;
 
 export interface RouteParams {
   id?: string;
@@ -38,10 +151,15 @@ export interface RouteEntry {
 
 export type MoodFilter = "All" | "Energize" | "Relax" | "Focus" | "Workout" | "Late Night";
 
+export type LyricSinger = "v1" | "v2" | "duet";
+
 export interface LyricWord {
   timeSec: number;
+  startTimeSec?: number;
   endSec?: number;
   text: string;
+  isBackground?: boolean;
+  singer?: LyricSinger;
 }
 
 export interface LyricLine {
@@ -51,6 +169,15 @@ export interface LyricLine {
   words?: LyricWord[];
   translation?: string;
   romanization?: string;
+  singer?: LyricSinger;
+  isBackground?: boolean;
+  backgroundText?: string;
+  backgroundWords?: LyricWord[];
+}
+
+export interface ArtistCreditRef {
+  id?: string;
+  name: string;
 }
 
 export interface Track {
@@ -58,9 +185,17 @@ export interface Track {
   title: string;
   artist: string;
   artistId?: string;
+  /** Structured multi-artist entries from OpenSubsonic `song.artists`. */
+  artists?: ArtistCreditRef[];
+  /** Display artist string from OpenSubsonic `song.displayArtist`. */
+  displayArtist?: string;
   album: string;
   albumId?: string;
   albumArtist?: string;
+  /** Structured album-artist entries from OpenSubsonic `song.albumArtists`. */
+  albumArtists?: ArtistCreditRef[];
+  /** Display album-artist string from OpenSubsonic `song.displayAlbumArtist`. */
+  displayAlbumArtist?: string;
   durationSecs: number;
   trackNumber?: number;
   discNumber?: number;
@@ -88,8 +223,11 @@ export interface Track {
   coverArtUrl?: string;
   coverArtId?: string;
   streamUrl?: string;
+  /** Optional embedded chapter / break timestamps in seconds (for Long-Listen Skip) */
+  breaksSec?: number[];
   starred?: boolean;
   bpm?: number;
+  camelotKey?: string;
   mood?: Exclude<MoodFilter, "All">;
   palette: [string, string, string];
   source: TrackSource;
@@ -108,6 +246,10 @@ export interface Album {
   name: string;
   artist: string;
   artistId?: string;
+  artists?: ArtistCreditRef[];
+  albumArtists?: ArtistCreditRef[];
+  displayArtist?: string;
+  isCompilation?: boolean;
   year?: number;
   genre?: string;
   /** Multi-genre tags from OpenSubsonic / embedded metadata. */
@@ -129,6 +271,8 @@ export interface ArtistSummary {
   name: string;
   albumCount: number;
   coverArtUrl?: string;
+  roles?: string[];
+  musicBrainzId?: string;
 }
 
 export interface PlaylistSummary {
@@ -159,7 +303,7 @@ export interface MixCard {
 export interface ParametricEqBand {
   id: string;
   enabled: boolean;
-  type: "peaking" | "lowshelf" | "highshelf";
+  type: "peaking" | "lowshelf" | "highshelf" | "highpass" | "lowpass" | "notch";
   frequency: number;
   gainDb: number;
   q: number;
@@ -416,6 +560,8 @@ export interface JamTrackRef {
   durationSec: number;
   coverUrl?: string;
   streamUrl?: string;
+  /** Optional embedded chapter / break timestamps in seconds (for Long-Listen Skip) */
+  breaksSec?: number[];
 }
 
 export interface JamQueueItem {
@@ -538,6 +684,7 @@ export type RealtimeMessage =
       deviceId: string;
       deviceName: string;
       platform: DevicePlatform;
+      sessionToken?: string;
       user?: string;
       password?: string;
       guestToken?: string;

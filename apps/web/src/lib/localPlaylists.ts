@@ -1,4 +1,5 @@
-import type { PlaylistSummary, ServerConfig, Track } from "../types/music";
+import type { PlaylistSummary, ServerConfig, Track, TransitionMode } from "../types/music";
+import { buildFlowQueueBatch, samplePlaylistAnchors } from "./smartQueueFlowEngine";
 
 export type LocalPlaylistOrigin = "local" | "imported_server";
 
@@ -491,4 +492,205 @@ export async function syncPlaylistsWithCompanion(
   } catch {
     return { synced: false, playlists: activeLocal };
   }
+}
+
+// ============================================================================
+// Upgrade #20: Per-Playlist Transition Memory & Playlist "Magic Enhance"
+// ============================================================================
+
+export type PlaylistTransitionPref = "default" | "flowmix" | "gapless";
+
+export interface PlaylistPreferencesRecord {
+  transitionMode: PlaylistTransitionPref;
+  updatedAt: number;
+}
+
+export const PLAYLIST_PREFS_STORAGE_KEY = "playlistPrefs_v1";
+
+const playlistPlaybackQueues = new WeakMap<readonly Track[], string>();
+
+/**
+ * Associates a queue array instance with its originating playlist ID so `playbackSlice`
+ * can apply per-playlist transition memory without clobbering the user's global `transitionMode`.
+ */
+export function registerPlaylistPlaybackQueue(
+  tracks: readonly Track[] | null | undefined,
+  playlistId: string | null | undefined
+): void {
+  const cleanId = playlistId?.trim();
+  if (!tracks || tracks.length === 0 || !cleanId) return;
+  playlistPlaybackQueues.set(tracks, cleanId);
+}
+
+export function peekPlaylistPlaybackQueue(
+  tracks: readonly Track[] | null | undefined
+): string | null {
+  if (!tracks) return null;
+  return playlistPlaybackQueues.get(tracks) ?? null;
+}
+
+function isValidPlaylistTransitionPref(val: unknown): val is PlaylistTransitionPref {
+  return val === "default" || val === "flowmix" || val === "gapless";
+}
+
+export function loadAllPlaylistPrefs(): Record<string, PlaylistPreferencesRecord> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(PLAYLIST_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, PlaylistPreferencesRecord> = {};
+    for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        rec &&
+        typeof rec === "object" &&
+        isValidPlaylistTransitionPref((rec as { transitionMode?: unknown }).transitionMode)
+      ) {
+        const typed = rec as { transitionMode: PlaylistTransitionPref; updatedAt?: unknown };
+        out[id] = {
+          transitionMode: typed.transitionMode,
+          updatedAt: typeof typed.updatedAt === "number" ? typed.updatedAt : 0,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function getPlaylistTransitionPref(
+  playlistId: string | null | undefined
+): PlaylistTransitionPref {
+  if (!playlistId) return "default";
+  const all = loadAllPlaylistPrefs();
+  return all[playlistId]?.transitionMode ?? "default";
+}
+
+export function setPlaylistTransitionPref(
+  playlistId: string,
+  mode: PlaylistTransitionPref
+): PlaylistTransitionPref {
+  const safeMode: PlaylistTransitionPref = isValidPlaylistTransitionPref(mode) ? mode : "default";
+  if (!playlistId || typeof localStorage === "undefined") return safeMode;
+  try {
+    const all = loadAllPlaylistPrefs();
+    if (safeMode === "default") {
+      delete all[playlistId];
+    } else {
+      all[playlistId] = { transitionMode: safeMode, updatedAt: Date.now() };
+    }
+    localStorage.setItem(PLAYLIST_PREFS_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage errors
+  }
+  return safeMode;
+}
+
+export function resolveEffectiveTransitionMode(
+  playlistPref: PlaylistTransitionPref,
+  fallbackMode: TransitionMode
+): TransitionMode {
+  if (playlistPref === "flowmix") return "auto_mix";
+  if (playlistPref === "gapless") return "gapless";
+  return fallbackMode;
+}
+
+export interface MagicEnhancedEntry {
+  track: Track;
+  isMagicSuggestion: boolean;
+  /** Original index in `playlistTracks` for non-suggestion entries, or insertion anchor index for suggestions. */
+  playlistIndex: number;
+}
+
+/**
+ * Non-destructively weaves 1 high-scoring Gamify Flow v2 suggestion after every `everyN` (default 3)
+ * playlist tracks without mutating the underlying playlist.
+ */
+export function buildMagicEnhancedPlaylist(
+  playlistTracks: readonly Track[],
+  catalog: readonly Track[],
+  options?: {
+    everyN?: number;
+    dismissedIds?: ReadonlySet<string>;
+    rolloutSeed?: number | string;
+    playlistId?: string | null;
+  }
+): MagicEnhancedEntry[] {
+  const baseEntries: MagicEnhancedEntry[] = playlistTracks.map((track, idx) => ({
+    track,
+    isMagicSuggestion: false,
+    playlistIndex: idx,
+  }));
+
+  if (playlistTracks.length === 0 || catalog.length === 0) {
+    return baseEntries;
+  }
+
+  const everyN = Math.max(1, Math.floor(options?.everyN ?? 3));
+  const neededSuggestions = Math.max(1, Math.floor(playlistTracks.length / everyN));
+  const existingIds = new Set(playlistTracks.map((t) => t.id));
+  const dismissedIds = options?.dismissedIds ?? new Set<string>();
+
+  const candidateCatalog = catalog.filter(
+    (t) => t?.id && !existingIds.has(t.id) && !dismissedIds.has(t.id)
+  );
+  if (candidateCatalog.length === 0) {
+    return baseEntries;
+  }
+
+  const anchors = samplePlaylistAnchors(playlistTracks, 5);
+  const suggestions = buildFlowQueueBatch(
+    anchors[0] ?? playlistTracks[0],
+    candidateCatalog,
+    [...playlistTracks],
+    [],
+    "balanced",
+    neededSuggestions,
+    {
+      originalSeed: anchors[0] ?? playlistTracks[0],
+      seedContext: {
+        kind: "playlist",
+        playlistId: options?.playlistId ?? null,
+        playlistAnchors: anchors,
+      },
+      rolloutSeed: options?.rolloutSeed ?? `magic-enhance:${options?.playlistId ?? "pl"}:${playlistTracks.length}`,
+      jitter: 4,
+    }
+  );
+
+  if (suggestions.length === 0) {
+    return baseEntries;
+  }
+
+  const woven: MagicEnhancedEntry[] = [];
+  let suggIdx = 0;
+
+  for (let i = 0; i < playlistTracks.length; i++) {
+    woven.push({
+      track: playlistTracks[i],
+      isMagicSuggestion: false,
+      playlistIndex: i,
+    });
+    const isWeaveSlot = (i + 1) % everyN === 0;
+    if (isWeaveSlot && suggIdx < suggestions.length) {
+      woven.push({
+        track: suggestions[suggIdx++],
+        isMagicSuggestion: true,
+        playlistIndex: i + 1,
+      });
+    }
+  }
+
+  // If playlist has < everyN tracks, append 1 suggestion at the end
+  if (suggIdx === 0 && suggestions.length > 0) {
+    woven.push({
+      track: suggestions[0],
+      isMagicSuggestion: true,
+      playlistIndex: playlistTracks.length,
+    });
+  }
+
+  return woven;
 }

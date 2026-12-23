@@ -16,6 +16,7 @@ import {
   LogOut,
   Mic2,
   Music,
+  Plug,
   Plus,
   Radio,
   Search,
@@ -23,6 +24,7 @@ import {
   Settings,
   X,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   createLocalPlaylist,
   getLocalPlaylistsAccountKey,
@@ -33,7 +35,6 @@ import {
 import { detectRuntimePlatform } from "../lib/nativeBridge";
 import { gamifyPluginRegistry } from "../lib/pluginRegistry";
 import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
-import { YUBAL_PLUGIN_ID } from "../plugins/yubalIngestPlugin";
 import { useEmifyStore } from "../store/useEmifyStore";
 import type { NavTab } from "../types/music";
 import { DownloadGamifyModal } from "./DownloadGamifyModal";
@@ -67,35 +68,25 @@ export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
   const serverVersion = useEmifyStore((s) => s.serverVersion);
   const connectionStatus = useEmifyStore((s) => s.connectionStatus);
   const companionConnected = useEmifyStore((s) => s.companionConnected);
-  const spotidromeConfig = useEmifyStore((s) => s.spotidromeConfig);
-  const jamidromeConfig = useEmifyStore((s) => s.jamidromeConfig);
   const wsStatus = useEmifyStore((s) => s.wsStatus);
   const jamSession = useEmifyStore((s) => s.jamSession);
   const pluginSnapshot = useSyncExternalStore(
     (cb) => gamifyPluginRegistry.subscribe(cb),
     () => gamifyPluginRegistry.getSnapshotVersion()
   );
-  const yubalPluginEnabled = gamifyPluginRegistry.isPluginEnabled(YUBAL_PLUGIN_ID);
   const picardPluginEnabled = gamifyPluginRegistry.isPluginEnabled(PICARD_TAGGER_PLUGIN_ID);
   const hasCompanionFeatures =
     Boolean(serverConfig.companionUrl?.trim()) ||
     companionConnected ||
     sessionStatus === "demo" ||
-    Boolean(jamSession) ||
-    spotidromeConfig.enabled ||
-    jamidromeConfig.enabled;
+    Boolean(jamSession);
   const visibleDrawerItems = useMemo(() => {
     const base = hasCompanionFeatures
       ? DRAWER_NAV_ITEMS
       : DRAWER_NAV_ITEMS.filter((item) => item.id !== "connect");
     const extra: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
-    if (yubalPluginEnabled) {
-      const slotLabel =
-        gamifyPluginRegistry
-          .getUiSlots("sidebar-nav")
-          .find((s) => s.pluginId === YUBAL_PLUGIN_ID || s.navTabId === "ingest")?.label ??
-        "Discover";
-      extra.push({ id: "ingest", label: slotLabel, icon: Compass });
+    if (!IS_GAMIFY_LITE) {
+      extra.push({ id: "ingest", label: "Discover", icon: Compass });
     }
     if (picardPluginEnabled) {
       const slotLabel =
@@ -105,13 +96,20 @@ export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
         "Tag Studio";
       extra.push({ id: "tagger", label: slotLabel, icon: Tag });
     }
+    for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
+      extra.push({
+        id: `plugin:${p.id}`,
+        label: p.uiView?.navLabel ?? p.name,
+        icon: Plug,
+      });
+    }
     if (extra.length === 0) return base;
     const connectIdx = base.findIndex((item) => item.id === "connect");
     if (connectIdx >= 0) {
       return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx)];
     }
     return [...base, ...extra];
-  }, [hasCompanionFeatures, yubalPluginEnabled, picardPluginEnabled, pluginSnapshot]);
+  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot]);
 
   const setActiveTab = useEmifyStore((s) => s.setActiveTab);
   const goBack = useEmifyStore((s) => s.goBack);

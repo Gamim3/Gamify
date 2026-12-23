@@ -9,9 +9,18 @@ import {
   Image as ImageIcon,
   Link2,
   Loader2,
+  Quote,
   Share2,
   X,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { parseLyricsAuto, romanizeLyricText } from "../lib/lyricsParser";
+import {
+  copyLyricQuoteCardToClipboard,
+  exportLyricQuoteCardPng,
+  type LyricQuoteLineInput,
+} from "../lib/recapCardExporter";
+import { companionAuthHeaders } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 import type { Track } from "../types/music";
@@ -125,6 +134,11 @@ export function ShareTrackModal() {
   const [creatingShare, setCreatingShare] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [renderingCard, setRenderingCard] = useState(false);
+  const [activeTab, setActiveTab] = useState<"share" | "quote">("share");
+  const [quoteSelectionIndices, setQuoteSelectionIndices] = useState<number[]>([]);
+  const [quoteIncludeRomaji, setQuoteIncludeRomaji] = useState(true);
+  const [quoteIncludeTranslation, setQuoteIncludeTranslation] = useState(false);
+  const [exportingQuote, setExportingQuote] = useState(false);
 
   // Reset per-target modal state whenever a different target opens
   useEffect(() => {
@@ -136,6 +150,10 @@ export function ShareTrackModal() {
     setShareError(null);
     setCopiedDirect(false);
     setCopiedPublic(false);
+    setActiveTab("share");
+    setQuoteSelectionIndices([]);
+    setQuoteIncludeRomaji(true);
+    setQuoteIncludeTranslation(false);
   }, [shareTarget]);
 
   // Close modal on Escape (must stay above early return to satisfy Rules of Hooks)
@@ -185,7 +203,119 @@ export function ShareTrackModal() {
     return `${origin}/playlist/${encodeURIComponent(shareTarget.id)}`;
   })();
 
-  const lyrics = track ? (isPlayingTrack ? activeLyrics : track.syncedLyrics ?? []) : [];
+  const lyrics = track
+    ? isPlayingTrack && activeLyrics.length > 0
+      ? activeLyrics
+      : track.syncedLyrics ?? []
+    : [];
+  const quoteCandidateLines: LyricQuoteLineInput[] = (() => {
+    if (!track) return [];
+    if (lyrics.length > 0) {
+      return lyrics
+        .filter((l) => l.text.trim().length > 0 && l.text.trim() !== "♪")
+        .map((l) => ({
+          text: l.text.trim(),
+          romanization: l.romanization ?? romanizeLyricText(l.text) ?? undefined,
+          translation: l.translation,
+        }));
+    }
+    if (track.plainLyrics?.trim()) {
+      const parsedTimed = parseLyricsAuto(track.plainLyrics);
+      if (parsedTimed.length > 0) {
+        return parsedTimed
+          .filter((l) => l.text.trim().length > 0 && l.text.trim() !== "♪")
+          .map((l) => ({
+            text: l.text.trim(),
+            romanization: l.romanization ?? romanizeLyricText(l.text) ?? undefined,
+            translation: l.translation,
+          }));
+      }
+      return track.plainLyrics
+        .split(/\r?\n/)
+        .map((raw) => raw.trim())
+        .filter(Boolean)
+        .map((text) => ({
+          text,
+          romanization: romanizeLyricText(text) ?? undefined,
+        }));
+    }
+    return [];
+  })();
+
+  const handleToggleQuoteLine = (idx: number) => {
+    setQuoteSelectionIndices((prev) => {
+      if (prev.length === 0) return [idx];
+      if (prev.includes(idx)) {
+        // Deselecting from the middle trims to contiguous slice
+        const remaining = prev.filter((i) => i !== idx);
+        if (remaining.length <= 1) return remaining;
+        const min = Math.min(...remaining);
+        const max = Math.max(...remaining);
+        if (max - min + 1 === remaining.length) return remaining;
+        return [remaining[0]];
+      }
+      const min = Math.min(...prev, idx);
+      const max = Math.max(...prev, idx);
+      if (max - min + 1 <= 4) {
+        const range: number[] = [];
+        for (let i = min; i <= max; i++) range.push(i);
+        return range;
+      }
+      // Out of 4-line contiguous span: start fresh at clicked line
+      return [idx];
+    });
+  };
+
+  const selectedQuoteLines: LyricQuoteLineInput[] = quoteSelectionIndices
+    .map((idx) => quoteCandidateLines[idx])
+    .filter((l): l is LyricQuoteLineInput => Boolean(l));
+
+  const buildQuoteCardOptions = () =>
+    track
+      ? {
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          coverArtUrl: track.coverArtUrl,
+          palette: track.palette,
+          lines: selectedQuoteLines,
+          includeRomanization: quoteIncludeRomaji,
+          includeTranslation: quoteIncludeTranslation,
+          codecBadge: track.suffix,
+          bpm: track.bpm,
+        }
+      : null;
+
+  const handleDownloadLyricQuotePng = async () => {
+    const opts = buildQuoteCardOptions();
+    if (!opts || opts.lines.length === 0) return;
+    setExportingQuote(true);
+    try {
+      const ok = await exportLyricQuoteCardPng(opts);
+      notify(ok ? "Downloaded 1080×1350 Lyric Quote PNG" : "Could not render Lyric Quote PNG", {
+        tone: ok ? "success" : "warning",
+      });
+    } finally {
+      setExportingQuote(false);
+    }
+  };
+
+  const handleCopyLyricQuotePng = async () => {
+    const opts = buildQuoteCardOptions();
+    if (!opts || opts.lines.length === 0) return;
+    setExportingQuote(true);
+    try {
+      const ok = await copyLyricQuoteCardToClipboard(opts);
+      notify(
+        ok
+          ? "Copied Lyric Quote PNG to clipboard"
+          : "Clipboard image copy unavailable — use Download PNG",
+        { tone: ok ? "success" : "warning" }
+      );
+    } finally {
+      setExportingQuote(false);
+    }
+  };
 
   const handleCopyDirectLink = async () => {
     const ok = await copyTextSafe(directUrl);
@@ -225,8 +355,7 @@ export function ShareTrackModal() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Emify-User": serverConfig.username,
-          "X-Emify-Pass": serverConfig.password,
+          ...companionAuthHeaders(serverConfig),
         },
         body: JSON.stringify({
           kind: shareTarget.kind,
@@ -308,22 +437,44 @@ export function ShareTrackModal() {
       const artX = (canvas.width - artSize) / 2;
       const artY = 92;
 
+      let drewArt = false;
       if (track.coverArtUrl) {
-        await new Promise<void>((resolve) => {
+        drewArt = await new Promise<boolean>((resolve) => {
           const img = new Image();
           img.crossOrigin = "anonymous";
           img.onload = () => {
-            ctx.save();
-            ctx.beginPath();
-            ctx.roundRect(artX, artY, artSize, artSize, 24);
-            ctx.clip();
-            ctx.drawImage(img, artX, artY, artSize, artSize);
-            ctx.restore();
-            resolve();
+            try {
+              const scratch = document.createElement("canvas");
+              scratch.width = 16;
+              scratch.height = 16;
+              const sCtx = scratch.getContext("2d");
+              if (sCtx && scratch !== canvas) {
+                sCtx.drawImage(img, 0, 0, 16, 16);
+                scratch.toDataURL("image/png");
+              }
+              ctx.save();
+              ctx.beginPath();
+              ctx.roundRect(artX, artY, artSize, artSize, 24);
+              ctx.clip();
+              ctx.drawImage(img, artX, artY, artSize, artSize);
+              ctx.restore();
+              resolve(true);
+            } catch {
+              resolve(false);
+            }
           };
-          img.onerror = () => resolve();
+          img.onerror = () => resolve(false);
           img.src = track.coverArtUrl!;
         });
+      }
+      if (!drewArt) {
+        const fallbackGrad = ctx.createLinearGradient(artX, artY, artX + artSize, artY + artSize);
+        fallbackGrad.addColorStop(0, track.palette?.[0] ?? "#4f46e5");
+        fallbackGrad.addColorStop(1, track.palette?.[1] ?? "#1e1b4b");
+        ctx.fillStyle = fallbackGrad;
+        ctx.beginPath();
+        ctx.roundRect(artX, artY, artSize, artSize, 24);
+        ctx.fill();
       }
 
       ctx.fillStyle = "#ffffff";
@@ -357,7 +508,18 @@ export function ShareTrackModal() {
         canvas.height - 76
       );
 
-      const dataUrl = canvas.toDataURL("image/png");
+      let dataUrl: string | null = null;
+      try {
+        dataUrl = canvas.toDataURL("image/png");
+      } catch {
+        dataUrl = null;
+      }
+      if (!dataUrl) {
+        notify("Could not export Share Card PNG due to cross-origin cover restrictions", {
+          tone: "warning",
+        });
+        return;
+      }
       const a = document.createElement("a");
       a.href = dataUrl;
       a.download = `${track.artist} - ${track.title} (Gamify Card).png`;
@@ -400,6 +562,170 @@ export function ShareTrackModal() {
           </button>
         </div>
 
+        {track && !IS_GAMIFY_LITE && (
+          <div
+            role="tablist"
+            aria-label="Share modal mode"
+            className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-black/35 p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "share"}
+              data-testid="share-tab-link"
+              onClick={() => setActiveTab("share")}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                activeTab === "share"
+                  ? "bg-violet-500/25 text-white ring-1 ring-violet-400/45"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              Share Link
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "quote"}
+              data-testid="share-tab-quote-card"
+              onClick={() => setActiveTab("quote")}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                activeTab === "quote"
+                  ? "bg-fuchsia-500/25 text-white ring-1 ring-fuchsia-400/45"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Quote className="h-3.5 w-3.5" />
+              Lyric Quote Card
+            </button>
+          </div>
+        )}
+
+        {track && !IS_GAMIFY_LITE && activeTab === "quote" ? (
+          <div data-testid="lyric-quote-card-panel" className="space-y-3">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-zinc-200">
+                Select 1–4 consecutive lyric lines
+              </span>
+              <span className="rounded-full bg-fuchsia-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-200">
+                {selectedQuoteLines.length} / 4 lines
+              </span>
+            </div>
+
+            {quoteCandidateLines.length === 0 ? (
+              <p className="rounded-xl border border-white/10 bg-black/25 p-3 text-[11px] text-zinc-400">
+                No lyrics loaded for this track yet. Open Lyrics / Karaoke to fetch synced lyrics first.
+              </p>
+            ) : (
+              <>
+                <div className="max-h-44 space-y-1 overflow-y-auto rounded-xl border border-white/10 bg-black/30 p-2">
+                  {quoteCandidateLines.slice(0, 80).map((line, idx) => {
+                    const selected = quoteSelectionIndices.includes(idx);
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        data-testid={`quote-line-${idx}`}
+                        aria-pressed={selected}
+                        onClick={() => handleToggleQuoteLine(idx)}
+                        className={`block w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] transition ${
+                          selected
+                            ? "bg-violet-500/30 font-semibold text-white ring-1 ring-violet-400/50"
+                            : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                        }`}
+                      >
+                        <div className="truncate">{line.text}</div>
+                        {quoteIncludeRomaji && line.romanization && (
+                          <div className="truncate text-[10px] text-violet-200/75">
+                            {line.romanization}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4 text-[11px] text-zinc-200">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                    <input
+                      type="checkbox"
+                      checked={quoteIncludeRomaji}
+                      onChange={(e) => setQuoteIncludeRomaji(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-violet-500"
+                    />
+                    Include Romaji
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                    <input
+                      type="checkbox"
+                      checked={quoteIncludeTranslation}
+                      onChange={(e) => setQuoteIncludeTranslation(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-violet-500"
+                    />
+                    Include Translation
+                  </label>
+                </div>
+
+                {selectedQuoteLines.length > 0 && (
+                  <div
+                    className="rounded-2xl border border-white/15 p-4 shadow-lg"
+                    style={{
+                      background: `linear-gradient(135deg, ${track.palette?.[0] ?? "#4f46e5"}55, ${track.palette?.[1] ?? "#1e1b4b"}99, #0b0c14)`,
+                    }}
+                  >
+                    <div className="space-y-1.5">
+                      {selectedQuoteLines.map((l, i) => (
+                        <div key={i}>
+                          <p className="text-xs font-bold leading-snug text-white">{l.text}</p>
+                          {quoteIncludeRomaji && l.romanization && (
+                            <p className="text-[10px] text-violet-200/85">{l.romanization}</p>
+                          )}
+                          {quoteIncludeTranslation && l.translation && (
+                            <p className="text-[10px] italic text-zinc-300/85">{l.translation}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="mt-3 flex items-center justify-between border-t border-white/10 pt-2 text-[10px] text-zinc-300">
+                      <span className="truncate font-semibold">
+                        {track.title} — {track.artist}
+                      </span>
+                      <span className="font-mono text-violet-300">1080×1350</span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="quote-download-png-btn"
+                    disabled={selectedQuoteLines.length === 0 || exportingQuote}
+                    onClick={() => void handleDownloadLyricQuotePng()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-600 px-3 py-2 font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"
+                  >
+                    {exportingQuote ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    Download PNG
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="quote-copy-png-btn"
+                    disabled={selectedQuoteLines.length === 0 || exportingQuote}
+                    onClick={() => void handleCopyLyricQuotePng()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-2 font-semibold text-white transition hover:bg-white/15 disabled:opacity-50"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    Copy PNG
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
         {/* 1. Login-less Public Gamify Share Page */}
         <div className="space-y-2.5 rounded-xl border border-violet-500/25 bg-violet-500/[0.06] p-3.5">
           <div className="flex items-center justify-between">
@@ -601,6 +927,8 @@ export function ShareTrackModal() {
               {renderingCard ? "Rendering Share Card…" : "Download Share Card PNG"}
             </button>
           </div>
+        )}
+          </>
         )}
       </div>
     </div>

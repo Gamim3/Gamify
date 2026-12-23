@@ -269,6 +269,65 @@ export async function unsealServerProfiles(raw: string | null): Promise<SavedSer
   }
 }
 
+export async function sealPluginSecrets(
+  secrets: Record<string, Record<string, string>>
+): Promise<string | null> {
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    // Refuse plaintext persistence when Web Crypto is unavailable
+    return null;
+  }
+  const key = (await loadOrCreateVaultKey(false)) ?? (await loadOrCreateVaultKey(true));
+  if (!key) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(JSON.stringify(secrets));
+  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoded);
+  return JSON.stringify({
+    v: 1,
+    alg: "AES-GCM",
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(cipherBuf)),
+  });
+}
+
+export async function unsealPluginSecrets(
+  raw: string | null
+): Promise<Record<string, Record<string, string>> | null> {
+  if (!raw || typeof crypto === "undefined" || !crypto.subtle) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.v !== 1 || typeof parsed.iv !== "string" || typeof parsed.ct !== "string") {
+      return null;
+    }
+    const key = await loadOrCreateVaultKey(false);
+    if (!key) return null;
+    const iv = base64ToBytes(parsed.iv);
+    const ct = base64ToBytes(parsed.ct);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      key,
+      ct as BufferSource
+    );
+    const decoded = JSON.parse(new TextDecoder().decode(plainBuf)) as unknown;
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return null;
+    const out: Record<string, Record<string, string>> = {};
+    for (const [pluginId, fields] of Object.entries(decoded as Record<string, unknown>)) {
+      if (!pluginId || !fields || typeof fields !== "object" || Array.isArray(fields)) continue;
+      const cleanFields: Record<string, string> = {};
+      for (const [k, v] of Object.entries(fields as Record<string, unknown>)) {
+        if (typeof k === "string" && k.length > 0 && typeof v === "string") {
+          cleanFields[k] = v;
+        }
+      }
+      if (Object.keys(cleanFields).length > 0) {
+        out[pluginId] = cleanFields;
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export async function clearCredentialVaultKey(): Promise<void> {
   memoryKey = null;
   const db = await openVaultDb();

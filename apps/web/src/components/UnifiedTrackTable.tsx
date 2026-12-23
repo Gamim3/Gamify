@@ -15,7 +15,6 @@ import {
   Trash2,
 } from "lucide-react";
 import { useViewportProfile } from "../hooks/useViewportProfile";
-import { generateTunableRadio } from "../lib/radioEngine";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 import type { Track } from "../types/music";
@@ -59,7 +58,7 @@ export interface UnifiedTrackTableProps {
 /**
  * Shared responsive track table matching LibraryView ("Tracks") design:
  * - Slim left selection bar + purple row outline when selected + batch action strip
- * - Track # / Play button with 500ms Long-Press-for-Radio
+ * - Track # / Play button with 500ms Long-Press-for-Endless-Queue
  * - Responsive columns: Album (>=960px), Source (hover-to-act Download/Cache/Remove), Codec (>=1180px), Plays (>=720px), Time (>=660px)
  * - Clean fixed-width Actions column (Play Next, Add to Queue, Heart, 3-Dots Menu)
  */
@@ -83,13 +82,10 @@ export function UnifiedTrackTable({
 
   const currentTrackId = useEmifyStore((s) => s.currentTrack?.id);
   const isPlaying = useEmifyStore((s) => s.isPlaying);
-  const allTracks = useEmifyStore((s) => s.tracks);
   const allAlbums = useEmifyStore((s) => s.albums);
   const offlineTrackIds = useEmifyStore((s) => s.offlineTrackIds);
   const manualOfflineTrackIds = useEmifyStore((s) => s.manualOfflineTrackIds);
   const downloadingIds = useEmifyStore((s) => s.downloadingIds);
-  const companionUrl = useEmifyStore((s) => s.serverConfig.companionUrl);
-  const companionConnected = useEmifyStore((s) => s.companionConnected);
 
   const playTrack = useEmifyStore((s) => s.playTrack);
   const playNext = useEmifyStore((s) => s.playNext);
@@ -133,23 +129,10 @@ export function UnifiedTrackTable({
     }
   };
 
-  const startTrackRadio = async (seed: Track) => {
-    notify(`Starting Radio from "${seed.title}"…`);
-    try {
-      const res = await generateTunableRadio(
-        seed,
-        "Blend",
-        allTracks.length > 0 ? allTracks : tracks,
-        companionUrl,
-        companionConnected
-      );
-      if (res.tracks.length > 0) {
-        playTrack(res.tracks[0], res.tracks, 0);
-        notify(`Radio started · ${res.tracks.length} tracks`, { tone: "success" });
-      }
-    } catch {
-      notify("Could not start radio for this track", { tone: "warning" });
-    }
+  const startTrackRadio = (seed: Track) => {
+    useEmifyStore.getState().startRadio(seed, "Blend", {
+      fallbackTracks: tracks,
+    });
   };
 
   const toggleSelectRow = (trackId: string, rowIndex: number, shiftKey: boolean) => {
@@ -363,7 +346,7 @@ export function UnifiedTrackTable({
                     </button>
                   </div>
 
-                  {/* # + Play (Hold for Radio) */}
+                  {/* # + Play (Hold for Endless Queue) */}
                   <div className="px-2">
                     <button
                       type="button"
@@ -388,7 +371,7 @@ export function UnifiedTrackTable({
                         }
                         playTrack(track, queueContext);
                       }}
-                      title="Play (Hold for Radio)"
+                      title="Play (Hold for Endless Queue)"
                       aria-label={`Play ${track.title}`}
                       className="flex h-6 w-6 items-center justify-center rounded text-zinc-400 hover:bg-white/10 hover:text-white"
                     >

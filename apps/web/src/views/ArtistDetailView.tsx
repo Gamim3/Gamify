@@ -1,14 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowLeft,
   Award,
   Ban,
-  Check,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
-  CloudDownload,
   Disc3,
   ExternalLink,
   Grid,
@@ -19,23 +16,44 @@ import {
   Mic2,
   MoreHorizontal,
   Play,
+  Plug,
   Radio,
   Share2,
   Shuffle,
+  Sparkles,
   Star,
   Tag,
   Trophy,
 } from "lucide-react";
 import { splitArtistString } from "../lib/artistSplitter";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { gamifyPluginRegistry } from "../lib/pluginRegistry";
+import { runDeclarativePluginAction } from "../lib/pluginSidecarClient";
+import type { Album, Track } from "../types/music";
 import { AlbumCdShelf } from "../components/AlbumCdShelf";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { ContextualCutsShelf } from "../components/ContextualCutsShelf";
 import { ExternalMusicLinks } from "../components/ExternalMusicLinks";
+import {
+  buildContextualCutsForArtist,
+  loadOrGenerateDailyMixes,
+  loadOrGenerateWeeklyMonthlyMixes,
+  subscribeDailyMixes,
+} from "../lib/dailyMixEngine";
+import { usePluginEnabled } from "../components/PluginSlotRenderer";
+import { QuickPicardModal } from "../components/QuickPicardModal";
 import { TopSongsCoverFlow } from "../components/TopSongsCoverFlow";
+import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
 import { UnifiedTrackTable } from "../components/UnifiedTrackTable";
-import { generateTunableRadio } from "../lib/radioEngine";
 import { isDontRecommendArtist, toggleDontRecommendArtist } from "../lib/smartQueueEngine";
 import { getActiveSubsonicClient } from "../store/clientContext";
+import {
+  artistsShareIdentity,
+  isInstrumentalVariantTrack,
+  isShortInterludeTrack,
+  resolveCanonicalArtistKeys,
+} from "../lib/smartQueueFlowEngine";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { LocalizedText } from "../components/LocalizedText";
 import { notify } from "../store/useToastStore";
@@ -66,6 +84,192 @@ function scrollRow(ref: React.RefObject<HTMLDivElement | null>, dir: -1 | 1) {
   el.scrollBy({ left: dir * Math.max(260, Math.floor(el.clientWidth * 0.75)), behavior: "smooth" });
 }
 
+export type DiscographySectionTab =
+  | "all"
+  | "albums"
+  | "eps_singles"
+  | "live_soundtracks"
+  | "appears_on";
+
+export interface StructuredArtistDiscography {
+  all: Album[];
+  albums: Album[];
+  epsAndSingles: Album[];
+  liveAndSoundtracks: Album[];
+  appearsOn: Album[];
+}
+
+const LIVE_SOUNDTRACK_REGEX =
+  /\b(ost|soundtrack|original\s+(?:motion\s+picture\s+)?score|live|unplugged|in\s+concert|compilation|anthology|greatest\s+hits|best\s+of)\b/i;
+
+const EP_SINGLE_REGEX =
+  /(?:^|[\s\-–—(\[])(?:ep|single)(?:$|[\s\-–—)\]])/i;
+
+function artistNameMatchesTarget(
+  candidate: string | undefined,
+  targetKeys: readonly string[],
+  targetLower: string,
+  matchCache?: Map<string, boolean>
+): boolean {
+  const clean = (candidate || "").trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (lower === targetLower) return true;
+  if (targetKeys.length === 0) return false;
+  if (matchCache) {
+    const cached = matchCache.get(lower);
+    if (cached !== undefined) return cached;
+  }
+  const matched = artistsShareIdentity(resolveCanonicalArtistKeys(clean), targetKeys);
+  matchCache?.set(lower, matched);
+  return matched;
+}
+
+function trackCreditsArtist(
+  track: Track,
+  targetKeys: readonly string[],
+  targetLower: string,
+  artistMatchCache: Map<string, boolean>,
+  rawCreditCache: Map<string, boolean>
+): boolean {
+  if (Array.isArray(track.artists) && track.artists.length > 0) {
+    for (const ref of track.artists) {
+      if (artistNameMatchesTarget(ref?.name, targetKeys, targetLower, artistMatchCache)) {
+        return true;
+      }
+    }
+  }
+  const raw = (track.artist || "").trim();
+  if (!raw) return false;
+  const rawLower = raw.toLowerCase();
+  const cachedRaw = rawCreditCache.get(rawLower);
+  if (cachedRaw !== undefined) return cachedRaw;
+
+  const parts = splitArtistString(raw);
+  let hit = false;
+  for (const part of parts) {
+    if (artistNameMatchesTarget(part, targetKeys, targetLower, artistMatchCache)) {
+      hit = true;
+      break;
+    }
+  }
+  rawCreditCache.set(rawLower, hit);
+  return hit;
+}
+
+/**
+ * Classifies an artist's discography into Albums, EPs & Singles, Live & Soundtracks,
+ * and Guest "Appears On" releases (using OpenSubsonic `track.artists` & `splitArtistString`).
+ * Memoizes canonical artist fingerprint resolution so 8,000+ track libraries stay 60fps.
+ */
+export function classifyArtistDiscography(
+  artistName: string,
+  artistAlbums: Album[],
+  allAlbums: Album[],
+  allTracks: Track[]
+): StructuredArtistDiscography {
+  const cleanTarget = (artistName || "").trim();
+  const targetLower = cleanTarget.toLowerCase();
+  const targetKeys = cleanTarget ? resolveCanonicalArtistKeys(cleanTarget) : [];
+  const artistMatchCache = new Map<string, boolean>();
+  const rawCreditCache = new Map<string, boolean>();
+  const durationByAlbumId = new Map<string, number>();
+  for (const t of allTracks) {
+    if (!t.albumId) continue;
+    durationByAlbumId.set(t.albumId, (durationByAlbumId.get(t.albumId) ?? 0) + (t.durationSecs || 0));
+  }
+
+  const albums: Album[] = [];
+  const epsAndSingles: Album[] = [];
+  const liveAndSoundtracks: Album[] = [];
+  const appearsOn: Album[] = [];
+  const primaryIds = new Set<string>();
+
+  const sortedPrimary = [...artistAlbums].sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
+  for (const alb of sortedPrimary) {
+    primaryIds.add(alb.id);
+    const albArtist = (alb.artist || "").trim();
+    const isPrimaryArtist =
+      !cleanTarget ||
+      !albArtist ||
+      artistNameMatchesTarget(albArtist, targetKeys, targetLower, artistMatchCache);
+
+    if (!isPrimaryArtist) {
+      appearsOn.push(alb);
+      continue;
+    }
+
+    const dur = durationByAlbumId.get(alb.id) ?? 0;
+    const isLiveOrSoundtrack =
+      Boolean(alb.isCompilation) ||
+      LIVE_SOUNDTRACK_REGEX.test(alb.name || "") ||
+      LIVE_SOUNDTRACK_REGEX.test(alb.genre || "");
+
+    if (isLiveOrSoundtrack) {
+      liveAndSoundtracks.push(alb);
+    } else if (
+      EP_SINGLE_REGEX.test(alb.name || "") ||
+      (alb.songCount > 0 && alb.songCount <= 6 && (dur === 0 || dur < 1500))
+    ) {
+      epsAndSingles.push(alb);
+    } else {
+      albums.push(alb);
+    }
+  }
+
+  // Discover Guest "Appears On" releases across allTracks where albumArtist != viewed artist
+  if (cleanTarget) {
+    const albumById = new Map(allAlbums.map((a) => [a.id, a]));
+    const appearsOnIds = new Set(appearsOn.map((a) => a.id));
+
+    for (const t of allTracks) {
+      if (!t.albumId || primaryIds.has(t.albumId) || appearsOnIds.has(t.albumId)) continue;
+      if (!trackCreditsArtist(t, targetKeys, targetLower, artistMatchCache, rawCreditCache)) {
+        continue;
+      }
+
+      const parentAlbum = albumById.get(t.albumId);
+      const albumArtistName = (parentAlbum?.artist || t.albumArtist || "").trim();
+      const albumIsBySelf =
+        albumArtistName.length > 0 &&
+        !albumArtistName.toLowerCase().includes("various") &&
+        artistNameMatchesTarget(albumArtistName, targetKeys, targetLower, artistMatchCache);
+      if (albumIsBySelf) continue;
+
+      appearsOnIds.add(t.albumId);
+      if (parentAlbum) {
+        appearsOn.push(parentAlbum);
+      } else {
+        appearsOn.push({
+          id: t.albumId,
+          name: t.album || "Unknown Album",
+          artist: albumArtistName || "Various Artists",
+          year: t.year,
+          genre: t.genre,
+          songCount: 1,
+          coverArtUrl: t.coverArtUrl,
+          palette: t.palette ?? ["#1f2937", "#111827", "#030712"],
+        });
+      }
+    }
+  }
+
+  appearsOn.sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
+
+  const seenAll = new Set<string>();
+  const all: Album[] = [];
+  for (const list of [albums, epsAndSingles, liveAndSoundtracks, appearsOn]) {
+    for (const a of list) {
+      if (!seenAll.has(a.id)) {
+        seenAll.add(a.id);
+        all.push(a);
+      }
+    }
+  }
+
+  return { all, albums, epsAndSingles, liveAndSoundtracks, appearsOn };
+}
+
 export function ArtistDetailView() {
   const artist = useEmifyStore((s) => s.selectedArtist);
   const artistName = useEmifyStore((s) => s.selectedArtistName);
@@ -73,7 +277,6 @@ export function ArtistDetailView() {
   const topTracks = useEmifyStore((s) => s.selectedArtistTopTracks);
   const allAlbums = useEmifyStore((s) => s.albums);
   const allTracks = useEmifyStore((s) => s.tracks);
-  const ingestJobs = useEmifyStore((s) => s.ingestJobs);
   const serverConfig = useEmifyStore((s) => s.serverConfig);
   const bio = useEmifyStore((s) => s.selectedArtistBio);
   const similarArtists = useEmifyStore((s) => s.selectedArtistSimilar);
@@ -103,39 +306,27 @@ export function ArtistDetailView() {
     youtubeSearchUrl: string;
   }
   const [missingAlbums, setMissingAlbums] = useState<MissingAlbumRelease[]>([]);
-  const [missingFormat, setMissingFormat] = useState<"opus" | "flac" | "mp3" | "m4a">("opus");
-  const [missingDownloads, setMissingDownloads] = useState<
-    Record<string, { status: "loading" | "queued" | "ready"; resolvedUrl?: string }>
-  >({});
-  const [, setDontRecVersion] = useState(0);
+  const [dontRecVersion, setDontRecVersion] = useState(0);
+  const [quickPicardOpen, setQuickPicardOpen] = useState(false);
+  const picardPluginEnabled = usePluginEnabled(PICARD_TAGGER_PLUGIN_ID);
+  void dontRecVersion;
   const artistDontRecommend = isDontRecommendArtist(artist?.name || artistName || "");
+  const handleToggleDontRecommend = () => {
+    const targetName = artist?.name || artistName || "";
+    if (!targetName) return;
+    const active = toggleDontRecommendArtist(targetName);
+    setDontRecVersion((v) => v + 1);
+    notify(
+      active
+        ? `Marked "${targetName}" as Don't Recommend (heavy penalty in Endless Queue & Flow)`
+        : `Re-enabled recommendations for "${targetName}"`,
+      { tone: active ? "default" : "success" }
+    );
+  };
   const combinedArtistParts = useMemo(
     () => splitArtistString(artist?.name || artistName || ""),
     [artist?.name, artistName]
   );
-
-  // Sync queued Missing Album downloads with Companion ingestJobs (mirrors Discover)
-  useEffect(() => {
-    const entries = Object.entries(missingDownloads).filter(
-      ([, v]) => v.status === "queued" && v.resolvedUrl
-    );
-    if (entries.length === 0) return;
-    let changed = false;
-    const next = { ...missingDownloads };
-    for (const [relId, info] of entries) {
-      const doneJob = ingestJobs.find(
-        (j) =>
-          j.status === "completed" &&
-          info.resolvedUrl &&
-          j.sourceLabel.includes(info.resolvedUrl)
-      );
-      if (doneJob) {
-        next[relId] = { ...info, status: "ready" };
-        changed = true;
-      }
-    }
-    if (changed) setMissingDownloads(next);
-  }, [ingestJobs, missingDownloads]);
 
   useEffect(() => {
     if (!artistName || demoMode) {
@@ -144,31 +335,44 @@ export function ArtistDetailView() {
     }
     const controller = new AbortController();
 
+    const artistNormCache = new Map<string, string>();
+    const albumNormCache = new Map<string, string>();
+
     const stripDiacritics = (s: string) =>
       s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
 
-    const normArtist = (s: string) =>
-      stripDiacritics(s)
+    const normArtist = (s: string) => {
+      const hit = artistNormCache.get(s);
+      if (hit !== undefined) return hit;
+      const computed = stripDiacritics(s)
         .toLowerCase()
         .replace(/^the\s+/i, "")
         .replace(/[^a-z0-9\p{L}\p{N}]+/gu, " ")
         .trim();
+      artistNormCache.set(s, computed);
+      return computed;
+    };
 
-    const normAlbum = (s: string) =>
-      stripDiacritics(s)
+    const normAlbum = (s: string) => {
+      const hit = albumNormCache.get(s);
+      if (hit !== undefined) return hit;
+      const computed = stripDiacritics(s)
         .toLowerCase()
         .replace(
-          /\s*[\(\[]\s*(?:deluxe|expanded|special|anniversary|remaster(?:ed)?|explicit|clean|bonus|complete|edition|version|single|ep|soundtrack|ost|super\s+deluxe|collector'?s|limited|\d{4}\s+remaster)[^\)\]]*[\)\]]/gi,
+          /\s*[\(\[]\s*(?!.*?\b(?:vol(?:ume)?|part|pt|disc|cd)\b)(?:deluxe|expanded|special|anniversary|remaster(?:ed)?|explicit|clean|bonus|complete|edition|version|single|ep|soundtrack|ost|super\s+deluxe|collector'?s|limited|\d{4}\s+remaster)[^\)\]]*[\)\]]/gi,
           ""
         )
         .replace(/\s*-\s*(?:single|ep|remaster(?:ed)?(?:\s+\d{4})?|deluxe(?:\s+edition)?|explicit|clean)$/i, "")
         .replace(/[^a-z0-9\p{L}\p{N}]+/gu, " ")
         .trim();
+      albumNormCache.set(s, computed);
+      return computed;
+    };
 
     const targetArtistNorm = normArtist(artistName);
 
     // Build owned album lookup from artistAlbums + full library albums + allTracks (name + artist name)
-    const ownedAlbumNames: string[] = [];
+    const ownedAlbumNameSet = new Set<string>();
     const ownedPairKeys = new Set<string>();
     const addOwned = (art: string | undefined, alb: string | undefined) => {
       if (!alb) return;
@@ -181,7 +385,7 @@ export function ArtistDetailView() {
         nArt.includes(targetArtistNorm) ||
         targetArtistNorm.includes(nArt)
       ) {
-        ownedAlbumNames.push(na);
+        ownedAlbumNameSet.add(na);
         ownedPairKeys.add(`${targetArtistNorm}::${na}`);
       }
       if (nArt) {
@@ -196,18 +400,31 @@ export function ArtistDetailView() {
       if (t.albumArtist) addOwned(t.albumArtist, t.album);
     }
 
+    const SEQUEL_REM_REGEX =
+      /^(?:\d+|[ivx]+|(?:vol(?:ume)?|part|pt|disc|cd|act|book|chapter)\s*(?:\d+|[ivx]+))$/i;
+
     const isAlbumOwned = (relArtist: string, relTitle: string): boolean => {
       const na = normAlbum(relTitle);
       if (!na) return true;
       const nArt = normArtist(relArtist);
-      if (ownedPairKeys.has(`${nArt}::${na}`) || ownedPairKeys.has(`${targetArtistNorm}::${na}`)) {
+      if (
+        ownedAlbumNameSet.has(na) ||
+        ownedPairKeys.has(`${nArt}::${na}`) ||
+        ownedPairKeys.has(`${targetArtistNorm}::${na}`)
+      ) {
         return true;
       }
-      // Also match containment for edition variants (e.g. "Album" vs "Album Deluxe") when >= 5 chars
+      // Match word-boundary edition containment ("Album" vs "Album Deluxe") without false-matching
+      // numbered/Roman sequels ("Spring I" vs "Spring II" or "Vol 1" vs "Vol 10").
       if (na.length >= 5) {
-        for (const owned of ownedAlbumNames) {
-          if (owned.length >= 5 && (owned === na || owned.includes(na) || na.includes(owned))) {
-            return true;
+        for (const owned of ownedAlbumNameSet) {
+          if (owned.length < 5) continue;
+          if (owned.startsWith(`${na} `)) {
+            const rem = owned.slice(na.length + 1).trim();
+            if (!SEQUEL_REM_REGEX.test(rem)) return true;
+          } else if (na.startsWith(`${owned} `)) {
+            const rem = na.slice(owned.length + 1).trim();
+            if (!SEQUEL_REM_REGEX.test(rem)) return true;
           }
         }
       }
@@ -273,14 +490,26 @@ export function ArtistDetailView() {
     return () => controller.abort();
   }, [artistName, artistAlbums, allAlbums, allTracks, demoMode]);
 
-  const handleYubalDownloadMissing = async (rel: MissingAlbumRelease) => {
+  const handleLookupMissingRelease = (rel: MissingAlbumRelease) => {
     const mbUrl = `https://musicbrainz.org/search?query=${encodeURIComponent(`${rel.artist} ${rel.name}`)}&type=release`;
     window.open(mbUrl, "_blank", "noopener,noreferrer");
     notify(`Opened MusicBrainz release search for "${rel.name}"`);
   };
 
+  const gciToolsetEnabled = useEmifyStore((s) => s.gciToolsetEnabled);
+  const pluginSnapshot = useSyncExternalStore(
+    (cb) => gamifyPluginRegistry.subscribe(cb),
+    () => gamifyPluginRegistry.getSnapshotVersion()
+  );
+  const missingReleaseActions = useMemo(
+    () => gamifyPluginRegistry.getEnabledActionsForSlot("artist-missing-release"),
+    [pluginSnapshot]
+  );
+  const [busyMissingId, setBusyMissingId] = useState<string | null>(null);
+
   const [bioExpanded, setBioExpanded] = useState(false);
   const [showAllArtistTracks, setShowAllArtistTracks] = useState(false);
+  const [discographyTab, setDiscographyTab] = useState<DiscographySectionTab>("all");
   const albumDisplayMode = useEmifyStore((s) => s.pageLayouts.artistAlbums);
   const setPageLayout = useEmifyStore((s) => s.setPageLayout);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -306,11 +535,25 @@ export function ArtistDetailView() {
 
   const allArtistTracks = useMemo(() => {
     const targetName = (artistName ?? "").trim().toLowerCase();
-    const matched = allTracks.filter(
-      (t) =>
-        (artist?.id && t.artistId === artist.id) ||
-        (targetName.length > 0 && t.artist.trim().toLowerCase() === targetName)
-    );
+    const targetKeys = resolveCanonicalArtistKeys(artistName, artist?.id);
+    const identityCache = new Map<string, boolean>();
+    const matchesArtist = (t: Track): boolean => {
+      if (artist?.id && t.artistId === artist.id) return true;
+      const clean = (t.artist || "").trim();
+      const lower = clean.toLowerCase();
+      if (targetName.length > 0 && lower === targetName) return true;
+      if (targetKeys.length === 0) return false;
+      const cacheKey = `${t.artistId ?? ""}::${lower}`;
+      const cached = identityCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      const hit = artistsShareIdentity(
+        targetKeys,
+        resolveCanonicalArtistKeys(clean, t.artistId)
+      );
+      identityCache.set(cacheKey, hit);
+      return hit;
+    };
+    const matched = allTracks.filter(matchesArtist);
     if (matched.length === 0) return topTracks;
     const seen = new Set(matched.map((t) => t.id));
     const extras = topTracks.filter((t) => !seen.has(t.id));
@@ -428,6 +671,28 @@ export function ArtistDetailView() {
     [artistAlbums]
   );
 
+  const structuredDiscography = useMemo(
+    () =>
+      classifyArtistDiscography(artist?.name || artistName || "", artistAlbums, allAlbums, allTracks),
+    [artist?.name, artistName, artistAlbums, allAlbums, allTracks]
+  );
+
+  const displayedDiscographyAlbums = useMemo(() => {
+    if (IS_GAMIFY_LITE) return sortedAlbums;
+    switch (discographyTab) {
+      case "albums":
+        return structuredDiscography.albums;
+      case "eps_singles":
+        return structuredDiscography.epsAndSingles;
+      case "live_soundtracks":
+        return structuredDiscography.liveAndSoundtracks;
+      case "appears_on":
+        return structuredDiscography.appearsOn;
+      default:
+        return structuredDiscography.all.length > 0 ? structuredDiscography.all : sortedAlbums;
+    }
+  }, [discographyTab, structuredDiscography, sortedAlbums]);
+
   // Compute Artist Listening Stats (Rank #N, total plays, time listened, loved tracks, trophy milestone)
   const listeningStats = useMemo(() => {
     const normTarget = (artistName ?? "").trim().toLowerCase();
@@ -505,6 +770,21 @@ export function ArtistDetailView() {
     setPortraitIdx(0);
   }, [artistName, artist?.id, artist?.coverArtUrl]);
 
+  const [dailyMixTick, setDailyMixTick] = useState(0);
+  useEffect(() => subscribeDailyMixes(() => setDailyMixTick((n) => n + 1)), []);
+
+  const contextualCuts = useMemo(() => {
+    if (IS_GAMIFY_LITE || !artistName || allTracks.length === 0) return [];
+    const existingMixes = [
+      ...loadOrGenerateDailyMixes(allTracks),
+      ...loadOrGenerateWeeklyMonthlyMixes(allTracks),
+    ];
+    return buildContextualCutsForArtist(artistName, allArtistTracks, allTracks, {
+      existingMixes,
+      isTopArtist: listeningStats.rank !== null && listeningStats.rank <= 10,
+    });
+  }, [artistName, allArtistTracks, allTracks, listeningStats.rank, dailyMixTick]);
+
   const activePortraitUrl = portraitCandidates[portraitIdx];
 
   if (!artistName) {
@@ -536,8 +816,8 @@ export function ArtistDetailView() {
           )}
         </div>
 
-        <div className="relative flex min-w-0 flex-1 flex-col items-center gap-4 text-center @md:flex-row @md:items-center @md:text-left">
-        <div className="group/cover relative h-28 w-28 shrink-0 @md:h-28 @md:w-28 @3xl:h-32 @3xl:w-32">
+        <div className="relative flex min-w-0 flex-1 flex-col items-center gap-4 text-center @lg:flex-row @lg:items-center @lg:gap-6 @lg:text-left">
+        <div className="group/cover relative h-32 w-32 shrink-0 @lg:h-36 @lg:w-36 @2xl:h-40 @2xl:w-40">
           <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-white/[0.06] shadow-2xl shadow-black/60 ring-1 ring-white/15">
             {activePortraitUrl ? (
               <img
@@ -547,7 +827,7 @@ export function ArtistDetailView() {
                 className="h-full w-full object-cover"
               />
             ) : (
-              <Mic2 className="h-10 w-10 text-zinc-500" />
+              <Mic2 className="h-12 w-12 text-zinc-500" />
             )}
           </div>
           <button
@@ -555,7 +835,7 @@ export function ArtistDetailView() {
             onClick={() => void handleToggleArtistStar()}
             aria-label={artistStarred ? `Unfavorite ${artistName}` : `Favorite ${artistName}`}
             title={artistStarred ? "Remove from Favorite Artists" : "Favorite Artist"}
-            className={`absolute bottom-1 right-1 flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition ${
+            className={`absolute bottom-1.5 right-1.5 flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition ${
               artistStarred
                 ? "border-violet-400/50 bg-black/75 text-violet-400"
                 : "border-white/15 bg-black/60 text-zinc-200 opacity-85 hover:bg-black/85 hover:text-white group-hover/cover:opacity-100"
@@ -570,21 +850,57 @@ export function ArtistDetailView() {
           </button>
         </div>
 
-        <div className="relative min-w-0 w-full flex-1 space-y-2">
-          <div className="flex flex-wrap items-baseline justify-center gap-x-2.5 gap-y-1 @md:justify-start">
-            <h1 className="line-clamp-2 text-2xl font-extrabold leading-tight tracking-tight text-white @2xl:text-3xl">
-              <LocalizedText kind="artist" text={artistName} variant="stacked" />
-            </h1>
-            <span className="whitespace-nowrap text-xs text-zinc-400">
-              {sortedAlbums.length} album{sortedAlbums.length === 1 ? "" : "s"} · {topTracks.length} top track
-              {topTracks.length === 1 ? "" : "s"}
+        <div className="relative min-w-0 w-full flex-1 space-y-2.5">
+          {/* Uppercase Editorial Eyebrow */}
+          <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-400 @md:justify-start">
+            <span>Artist</span>
+            <span className="text-zinc-600">·</span>
+            <span className="tabular-nums">
+              {sortedAlbums.length} {sortedAlbums.length === 1 ? "Album" : "Albums"}
             </span>
+            <span className="text-zinc-600">·</span>
+            <span className="tabular-nums">
+              {topTracks.length} Top {topTracks.length === 1 ? "Track" : "Tracks"}
+            </span>
+            {listeningStats.rank !== null && (
+              <>
+                <span className="text-zinc-600">·</span>
+                <span
+                  className={`inline-flex items-center gap-1 tracking-normal ${
+                    listeningStats.rank <= 3 ? "text-violet-300" : "text-zinc-300"
+                  }`}
+                >
+                  {listeningStats.rank <= 3 ? (
+                    <Trophy className="h-3 w-3 text-violet-300" />
+                  ) : (
+                    <Award className="h-3 w-3 text-zinc-400" />
+                  )}
+                  #{listeningStats.rank}
+                </span>
+              </>
+            )}
+            {artistDontRecommend && (
+              <button
+                type="button"
+                onClick={handleToggleDontRecommend}
+                data-testid="artist-dont-recommend-pill"
+                title="Hidden from Endless Queue & Flow recommendations — click to allow recommendations again"
+                className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal text-rose-200 transition hover:bg-rose-500/25 hover:text-rose-100"
+              >
+                <Ban className="h-2.5 w-2.5 text-rose-300" />
+                Hidden from Auto-DJ
+              </button>
+            )}
           </div>
+
+          <h1 className="line-clamp-2 text-2xl font-black leading-tight tracking-tight text-white sm:text-3xl @2xl:text-4xl">
+            <LocalizedText kind="artist" text={artistName} variant="stacked" />
+          </h1>
 
           {combinedArtistParts.length > 1 && (
             <div
               data-testid="combined-artist-quick-jump"
-              className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5 @md:justify-start"
+              className="flex flex-wrap items-center justify-center gap-1.5 @md:justify-start"
             >
               {combinedArtistParts.map((part) => (
                 <button
@@ -629,8 +945,11 @@ export function ArtistDetailView() {
             </div>
           )}
 
-          {/* Clean, Decluttered Toolbar (Hold Play to Shuffle + '...' Submenu) */}
-          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 @md:justify-start">
+          {/* Editorial Single-Row Action Bar (matching Album & Playlist Detail Views) */}
+          <div
+            data-testid="artist-hero-actions"
+            className="flex flex-wrap items-center justify-center gap-2 pt-0.5 @md:justify-start"
+          >
             <button
               type="button"
               onPointerDown={handlePlayPointerDown}
@@ -640,16 +959,16 @@ export function ArtistDetailView() {
               onClick={handlePlayClick}
               disabled={allArtistTracks.length === 0 && topTracks.length === 0}
               title="Click to Play · Hold to Shuffle"
-              className={`inline-flex h-7 select-none items-center gap-1.5 rounded-md border px-3 text-[11px] font-semibold transition disabled:opacity-40 ${
+              className={`inline-flex h-9 shrink-0 select-none items-center gap-1.5 rounded-lg px-4 text-xs font-semibold shadow-lg transition disabled:opacity-40 ${
                 holdingPlay
-                  ? "scale-95 border-violet-400 bg-violet-500/35 text-white"
-                  : "border-violet-500/45 bg-violet-500/20 text-violet-100 hover:bg-violet-500/35"
+                  ? "scale-95 bg-violet-500 text-white shadow-violet-500/30"
+                  : "bg-violet-600 text-white shadow-violet-600/25 hover:bg-violet-500"
               }`}
             >
               {holdingPlay ? (
-                <Shuffle className="h-3 w-3 animate-pulse" />
+                <Shuffle className="h-3.5 w-3.5 animate-pulse" />
               ) : (
-                <Play className="h-3 w-3 fill-current" />
+                <Play className="h-3.5 w-3.5 fill-current" />
               )}
               {holdingPlay ? "Shuffling…" : "Play"}
             </button>
@@ -657,28 +976,39 @@ export function ArtistDetailView() {
             <button
               type="button"
               onClick={() => {
-                const seed = topTracks[0] ?? allArtistTracks[0];
-                if (!seed) return;
+                const rawPool = allArtistTracks.length > 0 ? allArtistTracks : topTracks;
+                if (rawPool.length === 0) return;
                 const st = useEmifyStore.getState();
-                void generateTunableRadio(
-                  seed,
-                  "Blend",
-                  st.tracks,
-                  st.serverConfig.companionUrl,
-                  st.companionConnected
-                ).then((res) => {
-                  const list = res.tracks.length > 0 ? res.tracks : allArtistTracks;
-                  if (list.length > 0) {
-                    playTrack(list[0], list);
-                    notify(`Started ${artistName} Radio (${list.length} tracks)`, { tone: "success" });
-                  }
+                const fullTracks = rawPool.filter(
+                  (t) => !isShortInterludeTrack(t) && !isInstrumentalVariantTrack(t)
+                );
+                const basePool = fullTracks.length > 0 ? fullTracks : rawPool;
+                const nonCurrentPool =
+                  st.currentTrack && basePool.length > 1
+                    ? basePool.filter((t) => t.id !== st.currentTrack?.id)
+                    : basePool;
+                const seedPool = nonCurrentPool.length > 0 ? nonCurrentPool : basePool;
+                const seed = seedPool[Math.floor(Math.random() * seedPool.length)];
+                if (!seed) return;
+                st.startRadio(seed, "Blend", {
+                  seedContext: {
+                    kind: "artist",
+                    label: artistName,
+                    artistName,
+                    seedTrackId: seed.id,
+                  },
+                  artists: st.artists,
+                  fallbackTracks: allArtistTracks,
+                  label: artistName,
                 });
               }}
               disabled={allArtistTracks.length === 0 && topTracks.length === 0}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-medium text-zinc-300 transition hover:bg-white/[0.09] hover:text-white disabled:opacity-40"
+              aria-label="Endless Queue"
+              title="Start Endless Queue"
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40 @xl:px-3.5"
             >
-              <Radio className="h-3 w-3 text-violet-300" />
-              Radio
+              <Radio className="h-3.5 w-3.5 text-violet-300" />
+              <span className="hidden @xl:inline">Endless Queue</span>
             </button>
 
             <button
@@ -693,57 +1023,46 @@ export function ArtistDetailView() {
                 }
               }}
               disabled={topTracks.length === 0}
+              aria-label="Time Travel"
               title="Play chronologically from earliest to latest"
-              className="hidden h-7 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-medium text-zinc-300 transition hover:bg-white/[0.09] hover:text-white disabled:opacity-40 sm:inline-flex"
+              className="hidden h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40 @lg:inline-flex @2xl:px-3.5"
             >
-              <Clock className="h-3 w-3 text-violet-300" />
-              Time Travel
+              <Clock className="h-3.5 w-3.5 text-violet-300" />
+              <span className="hidden @2xl:inline">Time Travel</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                const targetName = artist?.name || artistName || "";
-                if (!targetName) return;
-                const active = toggleDontRecommendArtist(targetName);
-                setDontRecVersion((v) => v + 1);
-                notify(
-                  active
-                    ? `Marked "${targetName}" as Don't Recommend (heavy penalty in Radio & Smart Queue)`
-                    : `Re-enabled recommendations for "${targetName}"`,
-                  { tone: active ? "default" : "success" }
-                );
-              }}
-              disabled={!(artist?.name || artistName)}
-              title={
-                artistDontRecommend
-                  ? "Allow this artist in Radio & Smart Queue recommendations again"
-                  : "Heavily penalize this artist in Radio & Smart Queue recommendations"
-              }
-              className={`hidden h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition disabled:opacity-40 sm:inline-flex ${
-                artistDontRecommend
-                  ? "border-rose-400/40 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
-                  : "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white"
-              }`}
-            >
-              <Ban className={`h-3 w-3 ${artistDontRecommend ? "text-rose-300" : "text-zinc-400"}`} />
-              {artistDontRecommend ? "Hidden from Recs" : "Don't Recommend"}
-            </button>
+            {!IS_GAMIFY_LITE && picardPluginEnabled && (
+              <button
+                type="button"
+                onClick={() => setQuickPicardOpen(true)}
+                data-testid="artist-quick-picard-btn"
+                title="Unify artist name, split multi-artist credits, or Picard-match albums"
+                className="hidden h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white @3xl:inline-flex"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                <span>Quick Picard Fix</span>
+              </button>
+            )}
 
-            {/* Submenu for Rating, Queue, Shuffle & Share */}
-            <div ref={moreMenuRef} className="relative">
+            {/* Unified Overflow Menu (⋯): Rating, Shuffle, Queue, Time Travel, Picard Fix, Share, Don't Recommend & External Links */}
+            <div ref={moreMenuRef} className="relative shrink-0">
               <button
                 type="button"
                 onClick={() => setMoreMenuOpen((v) => !v)}
                 aria-label="More artist options"
-                title="Rating, Queue, Share…"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.08] bg-white/[0.04] text-zinc-300 transition hover:bg-white/[0.09] hover:text-white"
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                title="More artist options"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-200 transition hover:bg-white/[0.1] hover:text-white"
               >
-                <MoreHorizontal className="h-3.5 w-3.5" />
+                <MoreHorizontal className="h-4 w-4" />
               </button>
 
               {moreMenuOpen && (
-                <div className="absolute right-0 top-full z-40 mt-1.5 w-52 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#151621] p-1.5 text-xs text-zinc-100 shadow-2xl shadow-black/85 sm:left-0 sm:right-auto">
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full z-40 mt-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#151621] p-1.5 text-left text-xs text-zinc-100 shadow-2xl shadow-black/85 sm:left-0 sm:right-auto"
+                >
                   <div className="flex items-center justify-between px-2.5 py-1.5">
                     <span className="text-[11px] text-zinc-400">Rating</span>
                     <div className="flex items-center gap-0.5">
@@ -769,6 +1088,7 @@ export function ArtistDetailView() {
 
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       shuffleTopTracks();
                       setMoreMenuOpen(false);
@@ -782,6 +1102,7 @@ export function ArtistDetailView() {
 
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       topTracks.forEach((t) => addToQueue(t));
                       notify(`Added ${topTracks.length} tracks to queue`);
@@ -796,6 +1117,7 @@ export function ArtistDetailView() {
 
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       const chronological = [...topTracks].sort(
                         (a, b) => (a.year ?? 9999) - (b.year ?? 9999)
@@ -807,40 +1129,30 @@ export function ArtistDetailView() {
                       setMoreMenuOpen(false);
                     }}
                     disabled={topTracks.length === 0}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-40 sm:hidden"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-40 @lg:hidden"
                   >
                     <Clock className="h-3.5 w-3.5 text-violet-300" />
                     Time Travel
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetName = artist?.name || artistName || "";
-                      if (!targetName) return;
-                      const active = toggleDontRecommendArtist(targetName);
-                      setDontRecVersion((v) => v + 1);
-                      notify(
-                        active
-                          ? `Marked "${targetName}" as Don't Recommend (heavy penalty in Radio & Smart Queue)`
-                          : `Re-enabled recommendations for "${targetName}"`,
-                        { tone: active ? "default" : "success" }
-                      );
-                      setMoreMenuOpen(false);
-                    }}
-                    disabled={!(artist?.name || artistName)}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition disabled:opacity-40 sm:hidden ${
-                      artistDontRecommend
-                        ? "text-rose-200 hover:bg-rose-500/15"
-                        : "text-zinc-200 hover:bg-violet-500/15 hover:text-white"
-                    }`}
-                  >
-                    <Ban className={`h-3.5 w-3.5 ${artistDontRecommend ? "text-rose-300" : "text-zinc-400"}`} />
-                    {artistDontRecommend ? "Hidden from Recs" : "Don't Recommend"}
-                  </button>
+                  {!IS_GAMIFY_LITE && picardPluginEnabled && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setQuickPicardOpen(true);
+                        setMoreMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 transition hover:bg-violet-500/15 hover:text-white @3xl:hidden"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                      Quick Picard Fix
+                    </button>
+                  )}
 
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       handleShareArtist();
                       setMoreMenuOpen(false);
@@ -850,82 +1162,73 @@ export function ArtistDetailView() {
                     <Share2 className="h-3.5 w-3.5 text-zinc-400" />
                     Share Artist
                   </button>
+
+                  <div className="my-1 border-t border-white/[0.07]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      handleToggleDontRecommend();
+                      setMoreMenuOpen(false);
+                    }}
+                    disabled={!(artist?.name || artistName)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition disabled:opacity-40 ${
+                      artistDontRecommend
+                        ? "text-rose-200 hover:bg-rose-500/15 hover:text-rose-100"
+                        : "text-zinc-200 hover:bg-rose-500/15 hover:text-rose-200"
+                    }`}
+                  >
+                    <Ban className="h-3.5 w-3.5 text-rose-400" />
+                    {artistDontRecommend ? "Allow Recommendations" : "Don't Recommend Artist"}
+                  </button>
+
+                  <div className="my-1 border-t border-white/[0.07]" />
+                  <div className="px-2 py-1">
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Open External
+                    </div>
+                    <ExternalMusicLinks
+                      query={artistName}
+                      artistName={artistName}
+                      type="artist"
+                    />
+                  </div>
                 </div>
               )}
             </div>
           </div>
 
-          {/* Quick External Logo Links */}
-          <div className="flex justify-center @md:justify-start">
-            <ExternalMusicLinks
-              query={artistName}
-              artistName={artistName}
-              type="artist"
-            />
-          </div>
-        </div>
-        </div>
-
-        {/* Right Corner on wide center panes, sleek full-width strip on scaled/narrow center panes */}
-        <div className="relative flex shrink-0 flex-col justify-between gap-2.5 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5 backdrop-blur-md @3xl:w-60">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              Your Stats
+          {/* Inline Horizontal Stats Strip (replaces bulky Your Stats card box) */}
+          <div
+            data-testid="artist-stats-strip"
+            className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 border-t border-white/[0.06] pt-2.5 text-xs text-zinc-400 @md:justify-start"
+          >
+            <span className="inline-flex items-center gap-1.5 tabular-nums text-zinc-300">
+              <Headphones className="h-3.5 w-3.5 text-zinc-400" />
+              {listeningStats.totalPlays.toLocaleString()} Plays
             </span>
-            {listeningStats.rank !== null ? (
-              <span
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
-                  listeningStats.rank <= 3
-                    ? "bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/40"
-                    : "bg-white/[0.07] text-zinc-200 ring-1 ring-white/10"
-                }`}
-              >
-                {listeningStats.rank <= 3 ? (
-                  <Trophy className="h-3 w-3 text-violet-300" />
-                ) : (
-                  <Award className="h-3 w-3 text-zinc-400" />
-                )}
-                #{listeningStats.rank}
-              </span>
-            ) : (
-              <span className="rounded-full bg-white/[0.05] px-2 py-0.5 text-[10px] text-zinc-500">
-                Unranked
-              </span>
+            <span className="text-zinc-600">·</span>
+            <span className="inline-flex items-center gap-1.5 tabular-nums text-zinc-300">
+              <Clock className="h-3.5 w-3.5 text-zinc-400" />
+              {listeningStats.timeLabel} Listened
+            </span>
+            <span className="text-zinc-600">·</span>
+            <span className="inline-flex items-center gap-1.5 tabular-nums text-zinc-300">
+              <Heart className="h-3.5 w-3.5 fill-violet-400 text-violet-400" />
+              {listeningStats.lovedCount} Loved
+            </span>
+            {listeningStats.milestone && (
+              <>
+                <span className="text-zinc-600">·</span>
+                <span className="inline-flex items-center gap-1 font-medium text-violet-300">
+                  <Trophy className="h-3.5 w-3.5 text-violet-300" />
+                  {listeningStats.milestone}
+                </span>
+              </>
             )}
           </div>
-
-          <div className="grid grid-cols-3 gap-1.5 text-center">
-            <div className="rounded-lg border border-white/[0.05] bg-white/[0.03] px-1.5 py-2">
-              <div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums text-zinc-100">
-                <Headphones className="h-3 w-3 text-violet-300" />
-                {listeningStats.totalPlays}
-              </div>
-              <div className="mt-0.5 text-[10px] text-zinc-500">Plays</div>
-            </div>
-
-            <div className="rounded-lg border border-white/[0.05] bg-white/[0.03] px-1.5 py-2">
-              <div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums text-zinc-100">
-                <Clock className="h-3 w-3 text-violet-300" />
-                {listeningStats.timeLabel}
-              </div>
-              <div className="mt-0.5 text-[10px] text-zinc-500">Listened</div>
-            </div>
-
-            <div className="rounded-lg border border-white/[0.05] bg-white/[0.03] px-1.5 py-2">
-              <div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums text-zinc-100">
-                <Heart className="h-3 w-3 fill-violet-400 text-violet-400" />
-                {listeningStats.lovedCount}
-              </div>
-              <div className="mt-0.5 text-[10px] text-zinc-500">Loved</div>
-            </div>
-          </div>
-
-          {listeningStats.milestone && (
-            <div className="flex items-center justify-center gap-1.5 rounded-md border border-violet-500/20 bg-violet-500/[0.08] px-2 py-1 text-[10px] font-medium text-violet-200">
-              <Trophy className="h-3 w-3 shrink-0 text-violet-300" />
-              <span className="truncate">{listeningStats.milestone}</span>
-            </div>
-          )}
+        </div>
         </div>
       </section>
 
@@ -946,6 +1249,13 @@ export function ArtistDetailView() {
         onContextMenuTrack={(track, x, y) =>
           setContextMenu({ x, y, tracks: [track], contextList: topTracks })
         }
+      />
+
+      {/* Contextual Flow Cuts Shelf (1-row, 0..3 smart cards) */}
+      <ContextualCutsShelf
+        cuts={contextualCuts}
+        title="Flow Cuts"
+        allTracks={allTracks}
       />
 
       {/* All Artist Tracks — Unified Tracks UI */}
@@ -980,10 +1290,50 @@ export function ArtistDetailView() {
       )}
 
       {/* Discography — 3D CD Spine Shelf + Selected Album Showcase (with Grid toggle) */}
-      {sortedAlbums.length > 0 && (
+      {(sortedAlbums.length > 0 || (!IS_GAMIFY_LITE && structuredDiscography.appearsOn.length > 0)) && (
         <section className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-bold tracking-tight text-zinc-100">Discography</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold tracking-tight text-zinc-100">Discography</h2>
+              {!IS_GAMIFY_LITE && (
+                <div
+                  role="tablist"
+                  aria-label="Discography sections"
+                  className="flex flex-wrap items-center gap-4 border-b border-white/[0.07]"
+                >
+                  {(
+                    [
+                      ["all", "All", structuredDiscography.all.length],
+                      ["albums", "Albums", structuredDiscography.albums.length],
+                      ["eps_singles", "EPs & Singles", structuredDiscography.epsAndSingles.length],
+                      [
+                        "live_soundtracks",
+                        "Live & Soundtracks",
+                        structuredDiscography.liveAndSoundtracks.length,
+                      ],
+                      ["appears_on", "Appears On", structuredDiscography.appearsOn.length],
+                    ] as const
+                  )
+                    .filter(([key, , count]) => key === "all" || count > 0)
+                    .map(([key, label, count]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={discographyTab === key}
+                        onClick={() => setDiscographyTab(key)}
+                        className={`relative pb-2 text-xs font-semibold transition ${
+                          discographyTab === key
+                            ? "text-white after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:rounded-full after:bg-violet-500"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {label} <span className="tabular-nums opacity-65">({count})</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
             <div className="flex rounded-md bg-white/[0.06] p-0.5">
               <button
                 type="button"
@@ -1016,12 +1366,12 @@ export function ArtistDetailView() {
 
           {albumDisplayMode === "shelf" ? (
             <AlbumCdShelf
-              albums={sortedAlbums}
+              albums={displayedDiscographyAlbums}
               onContextMenuAlbum={(album, x, y) => setAlbumMenu({ x, y, album })}
             />
           ) : (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {sortedAlbums.map((album) => (
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
+              {displayedDiscographyAlbums.map((album) => (
                 <div
                   key={album.id}
                   onClick={() => void openAlbum(album)}
@@ -1045,7 +1395,7 @@ export function ArtistDetailView() {
                         void loadAlbumAndPlay(album);
                       }}
                       title="Play Album"
-                      className="absolute bottom-2 right-2 flex h-9 w-9 translate-y-1.5 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-lg transition group-hover:translate-y-0 group-hover:opacity-100"
+                      className="absolute bottom-2 right-2 flex h-9 w-9 shrink-0 aspect-square translate-y-1.5 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-lg transition group-hover:translate-y-0 group-hover:opacity-100"
                     >
                       <Play className="ml-0.5 h-4 w-4 fill-current" />
                     </button>
@@ -1059,7 +1409,7 @@ export function ArtistDetailView() {
         </section>
       )}
 
-      {/* Missing Albums (not yet in Navidrome — same Yubal Download workflow as Discover) */}
+      {/* Missing Albums (not yet in Navidrome) */}
       {missingAlbums.length > 0 && (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1071,30 +1421,10 @@ export function ArtistDetailView() {
                 Releases by {artistName} not matched in your Navidrome library
               </p>
             </div>
-            <div className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] p-0.5 text-[10px] font-semibold">
-              {(["opus", "flac", "mp3", "m4a"] as const).map((fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  onClick={() => setMissingFormat(fmt)}
-                  className={`rounded-full px-2.5 py-1 uppercase transition ${
-                    missingFormat === fmt
-                      ? "bg-violet-500/30 text-violet-100"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  {fmt}
-                </button>
-              ))}
-            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
             {missingAlbums.map((rel) => {
-              const dl = missingDownloads[rel.id];
-              const isLoading = dl?.status === "loading";
-              const isQueued = dl?.status === "queued";
-              const isReady = dl?.status === "ready";
               return (
                 <div
                   key={rel.id}
@@ -1130,35 +1460,61 @@ export function ArtistDetailView() {
                     </div>
                   </div>
                   <div className="mt-2 flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={isLoading || isQueued}
-                      onClick={() => void handleYubalDownloadMissing(rel)}
-                      className={`inline-flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-semibold transition disabled:opacity-70 ${
-                        isReady
-                          ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-200"
-                          : isQueued
-                            ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-                            : "border-violet-400/35 bg-violet-500/20 text-violet-100 hover:bg-violet-500/30"
-                      }`}
-                    >
-                      {isLoading ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : isReady ? (
-                        <CheckCircle2 className="h-3 w-3" />
-                      ) : isQueued ? (
-                        <Check className="h-3 w-3" />
-                      ) : (
-                        <CloudDownload className="h-3 w-3" />
-                      )}
-                      {isLoading
-                        ? "Resolving…"
-                        : isReady
-                          ? "Downloaded"
-                          : isQueued
-                            ? "Queued"
-                            : "Download"}
-                    </button>
+                    {missingReleaseActions.length > 0 ? (
+                      missingReleaseActions.slice(0, 1).map(({ plugin, action }) => (
+                        <button
+                          key={`${plugin.id}:${action.id}`}
+                          type="button"
+                          disabled={busyMissingId === rel.id}
+                          onClick={async () => {
+                            setBusyMissingId(rel.id);
+                            try {
+                              const query = `${artistName} ${rel.name}`.trim();
+                              const res = await runDeclarativePluginAction(
+                                plugin,
+                                action,
+                                serverConfig,
+                                gciToolsetEnabled,
+                                {
+                                  query,
+                                  "release.artist": artistName,
+                                  "release.title": rel.name,
+                                  "release.query": query,
+                                }
+                              );
+                              if (res.ok) {
+                                notify(`${action.label}: "${rel.name}" via ${plugin.name}`, {
+                                  tone: "success",
+                                });
+                              } else {
+                                notify(res.error ?? `${plugin.name} action failed.`, {
+                                  tone: "warning",
+                                });
+                              }
+                            } finally {
+                              setBusyMissingId(null);
+                            }
+                          }}
+                          className="inline-flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30 disabled:opacity-50"
+                        >
+                          {busyMissingId === rel.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Plug className="h-3 w-3" />
+                          )}
+                          {action.label}
+                        </button>
+                      ))
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleLookupMissingRelease(rel)}
+                        className="inline-flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Release Info
+                      </button>
+                    )}
                     <a
                       href={rel.qobuzUrl}
                       target="_blank"
@@ -1244,6 +1600,21 @@ export function ArtistDetailView() {
 
       <ContextMenu state={contextMenu} onClose={() => setContextMenu(null)} />
       <AlbumContextMenu state={albumMenu} onClose={() => setAlbumMenu(null)} />
+      {!IS_GAMIFY_LITE && picardPluginEnabled && (
+        <QuickPicardModal
+          open={quickPicardOpen}
+          onClose={() => setQuickPicardOpen(false)}
+          mode="artist"
+          artist={
+            artist ?? {
+              id: "",
+              name: artistName,
+              albumCount: artistAlbums.length,
+            }
+          }
+          tracks={allArtistTracks.length > 0 ? allArtistTracks : topTracks}
+        />
+      )}
     </div>
   );
 }

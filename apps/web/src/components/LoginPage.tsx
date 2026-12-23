@@ -14,6 +14,7 @@ import {
   Users,
   Waves,
 } from "lucide-react";
+import { isInsecureRemoteCompanionUrl } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { detectRuntimePlatform } from "../lib/nativeBridge";
 import type { MusicProviderType } from "../types/music";
@@ -434,6 +435,19 @@ export function LoginPage() {
                   <p className="px-1 text-[11px] text-zinc-500">
                     Auto-detected when using a unified Gamify server URL. Only needed if Gamify Link runs on a separate address.
                   </p>
+                  {isInsecureRemoteCompanionUrl(companionUrl) && (
+                    <div
+                      role="status"
+                      data-testid="insecure-companion-url-warning"
+                      className="flex items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-500/[0.08] px-3 py-2 text-[11px] leading-relaxed text-amber-200"
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                      <span>
+                        Plain HTTP on a remote host sends session credentials unencrypted over the network.
+                        Use <strong className="font-semibold text-amber-100">HTTPS</strong> behind a reverse proxy for non-local connections.
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

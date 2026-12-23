@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Ban,
   ChevronDown,
   ChevronUp,
   Compass,
   GripVertical,
   Infinity as InfinityIcon,
+  Layers,
   ListPlus,
   ListStart,
   MoreHorizontal,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  ThumbsDown,
   Trash2,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   applyEnergyCurvePreset,
   ENERGY_CURVE_LABELS,
@@ -22,14 +24,10 @@ import {
   evaluateEnergyCurveAtTime,
   getEnergyCurveProfile,
   getSessionFeedbackState,
-  isDontRecommendArtist,
-  isDontRecommendTrack,
   setEnergyCurveCycleDurationMinutes,
   setEnergyCurveProfile,
   SMART_QUEUE_MODES,
   subscribeAutoQueueFeedback,
-  toggleDontRecommendArtist,
-  toggleDontRecommendTrack,
   type EnergyCurvePresetId,
   type EnergyCurveProfile,
   type SessionFeedbackState,
@@ -39,12 +37,17 @@ import {
   subscribeEnergyMemory,
 } from "../lib/energyMemoryStore";
 import {
+  getActiveFlowLenses,
   getFlowAnchorWeights,
+  hasAnyFlowLensActive,
   loadFlowAnchorMode,
   loadQueueEngineMode,
   saveFlowAnchorMode,
   subscribeFlowEngine,
+  toggleFlowLens,
   type FlowAnchorMode,
+  type FlowLensId,
+  type FlowLensState,
   type QueueEngineMode,
 } from "../lib/smartQueueFlowEngine";
 import { notify } from "../store/useToastStore";
@@ -550,6 +553,8 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
   const [feedback, setFeedback] = useState<SessionFeedbackState>(() => getSessionFeedbackState());
   const [anchorMode, setAnchorMode] = useState<FlowAnchorMode>(() => loadFlowAnchorMode());
   const [engineMode, setEngineMode] = useState<QueueEngineMode>(() => loadQueueEngineMode());
+  const [flowLenses, setFlowLenses] = useState<FlowLensState>(() => getActiveFlowLenses());
+  const [lensFrozenCount, setLensFrozenCount] = useState<1 | 3>(1);
   const shuffleMode = useEmifyStore((s) => s.shuffleMode);
   const storeQueue = useEmifyStore((s) => s.queue);
   const storeQueueIndex = useEmifyStore((s) => s.queueIndex);
@@ -589,6 +594,7 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
     const unsubFlow = subscribeFlowEngine(() => {
       setAnchorMode(loadFlowAnchorMode());
       setEngineMode(loadQueueEngineMode());
+      setFlowLenses(getActiveFlowLenses());
     });
     const unsubEnergyMem = subscribeEnergyMemory(() => {
       setEnergyMemTick((t) => t + 1);
@@ -687,8 +693,46 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
   const activeDiscoveryMeta =
     SMART_QUEUE_MODES.find((m) => m.id === smartQueueMode) ?? SMART_QUEUE_MODES[0];
   const currentLoopMode: EnergyCurveLoopMode = curveProfile.loopMode ?? "wave";
+  const anyLensActive = !IS_GAMIFY_LITE && hasAnyFlowLensActive(flowLenses);
   const hasActiveTuning =
-    curveProfile.presetId !== "flat" || anchorMode !== "balanced" || feedback.earlySkipCount > 0;
+    curveProfile.presetId !== "flat" ||
+    anchorMode !== "balanced" ||
+    feedback.earlySkipCount > 0 ||
+    anyLensActive;
+
+  const handleToggleFlowLens = useCallback(
+    (lensId: FlowLensId) => {
+      if (IS_GAMIFY_LITE) return;
+      const st = useEmifyStore.getState();
+      const res = toggleFlowLens(lensId, st.queue, st.queueIndex, {
+        frozenBufferCount: lensFrozenCount,
+      });
+      setFlowLenses(res.lenses);
+      useEmifyStore.setState({
+        queue: res.queue,
+        queueIndex: res.activeIndex,
+        shuffleOrder: [],
+        shuffleCursor: 0,
+      });
+      useEmifyStore.getState().syncUpcomingNextTrack({
+        triggerPreCache: true,
+        syncAndroid: true,
+      });
+      const label =
+        lensId === "harmonic_reorder"
+          ? "Harmonic Key Reorder"
+          : lensId === "vibe_freeze"
+            ? "Vibe Freeze"
+            : "Twin Spin";
+      notify(
+        res.restored
+          ? "Flow Lenses cleared — restored original queue order"
+          : `${label} ${res.lenses[lensId] ? "enabled" : "disabled"}`,
+        { tone: res.restored ? "default" : "success" }
+      );
+    },
+    [lensFrozenCount]
+  );
 
   return (
     <div
@@ -696,7 +740,7 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
       className={`shrink-0 space-y-1.5 border-b border-white/[0.06] pb-1.5 ${className}`}
     >
       {/* Ultra-Clean 1-Row Auto-DJ Header: ∞ Autoplay · Discovery ▾ · Tune Auto-DJ ▾ */}
-      <div className="flex items-center gap-1.5 px-0.5">
+      <div className="flex flex-nowrap items-center gap-1 px-0.5">
         <button
           type="button"
           onClick={() => {
@@ -712,7 +756,7 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
           aria-label="Toggle Always-On Autoplay"
           aria-pressed={infiniteQueue}
           data-testid="always-on-autoplay-toggle"
-          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-semibold transition ${
             infiniteQueue
               ? "border-violet-400/60 bg-violet-500/25 text-violet-100"
               : "border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:border-violet-400/40 hover:text-white"
@@ -723,7 +767,7 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
         </button>
 
         {/* Compact Discovery Dropdown: Balanced · Familiar · Discover · Deep Cuts */}
-        <div ref={discoveryMenuRef} className="relative min-w-0">
+        <div ref={discoveryMenuRef} className="relative shrink-0">
           <button
             type="button"
             onClick={() => setDiscoveryOpen((v) => !v)}
@@ -731,7 +775,7 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
             aria-haspopup="listbox"
             aria-label={`Discovery mode: ${activeDiscoveryMeta.label}`}
             data-testid="discovery-mode-toggle"
-            className={`inline-flex min-w-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+            className={`inline-flex min-w-0 items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-semibold transition ${
               discoveryOpen || smartQueueMode !== "balanced"
                 ? "border-violet-400/50 bg-violet-500/15 text-violet-200"
                 : "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:border-violet-400/40 hover:text-white"
@@ -788,14 +832,16 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
           aria-expanded={tuneOpen}
           aria-label="Tune Auto-DJ"
           data-testid="tune-autodj-toggle"
-          className={`ml-auto inline-flex min-w-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+          className={`ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-semibold transition ${
             tuneOpen || hasActiveTuning
               ? "border-violet-400/50 bg-violet-500/15 text-violet-200"
               : "border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:border-violet-400/40 hover:text-white"
           }`}
         >
           <SlidersHorizontal className="h-3 w-3 shrink-0" />
-          <span className="truncate">Tune Auto-DJ</span>
+          <span>
+            Tune<span className="sr-only"> Auto-DJ</span>
+          </span>
           {tuneOpen ? (
             <ChevronUp className="h-3 w-3 shrink-0" />
           ) : (
@@ -876,6 +922,69 @@ export function AutoDjHeaderBar({ className = "" }: { className?: string }) {
             }}
           />
 
+          {/* Non-Destructive Queue Flow Lenses (Gamify Full exclusive) */}
+          {!IS_GAMIFY_LITE && (
+            <div
+              data-testid="flow-lenses-panel"
+              className="space-y-1.5 rounded-xl border border-white/[0.08] bg-white/[0.025] p-2.5"
+            >
+              <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                <span className="inline-flex items-center gap-1 font-semibold uppercase tracking-wider text-zinc-300">
+                  <Layers className="h-3 w-3 text-violet-300" />
+                  <span>Flow Lenses</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLensFrozenCount((c) => (c === 1 ? 3 : 1))}
+                  title="Frozen upcoming tracks before lens reorder applies"
+                  className="rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[9px] font-semibold text-zinc-300 hover:bg-white/[0.1] hover:text-white"
+                >
+                  Lock Next-{lensFrozenCount}
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1" role="group" aria-label="Queue Flow Lenses">
+                {(
+                  [
+                    {
+                      id: "harmonic_reorder" as const,
+                      label: "Harmonic Key",
+                      title: "Re-sequence tail along smooth Camelot wheel steps (0, ±1, A↔B)",
+                    },
+                    {
+                      id: "vibe_freeze" as const,
+                      label: "Vibe Freeze",
+                      title: "Lock tail within ±5 BPM and ±12% MIR perceived energy of now playing",
+                    },
+                    {
+                      id: "twin_spin" as const,
+                      label: "Twin Spin",
+                      title: "Group consecutive 2-track mini-sets per artist across the queue",
+                    },
+                  ] as const
+                ).map((lens) => {
+                  const active = flowLenses[lens.id];
+                  return (
+                    <button
+                      key={lens.id}
+                      type="button"
+                      aria-pressed={active}
+                      title={lens.title}
+                      data-testid={`flow-lens-${lens.id}`}
+                      onClick={() => handleToggleFlowLens(lens.id)}
+                      className={`rounded-lg border px-1.5 py-1 text-[10px] font-semibold transition ${
+                        active
+                          ? "border-violet-400/60 bg-violet-500/25 text-violet-100"
+                          : "border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:border-violet-400/40 hover:text-white"
+                      }`}
+                    >
+                      {lens.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Live Skip-Steering Status + Reset */}
           <div
             data-testid="skip-steering-badge"
@@ -930,38 +1039,11 @@ export function UpNextQueueList({
   onOpenContextMenu,
 }: UpNextQueueListProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
-  const pruneQueueByDontRecommend = useEmifyStore((s) => s.pruneQueueByDontRecommend);
   const shuffleMode = useEmifyStore((s) => s.shuffleMode);
   const smartQueueMode = useEmifyStore((s) => s.smartQueueMode);
   const setShuffleMode = useEmifyStore((s) => s.setShuffleMode);
-
-  const [openRowMenu, setOpenRowMenu] = useState<{
-    idx: number;
-    track: Track;
-    x: number;
-    y: number;
-  } | null>(null);
-  const rowMenuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!openRowMenu) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      if (rowMenuRef.current && !rowMenuRef.current.contains(e.target as Node)) {
-        setOpenRowMenu(null);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpenRowMenu(null);
-      }
-    };
-    window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [openRowMenu]);
+  const transitionMode = useEmifyStore((s) => s.transitionMode);
+  const nextMyxerPreview = useEmifyStore((s) => s.nextMyxerPreview);
 
   // Keep the currently playing track visible when opening the fullscreen queue sheet or advancing tracks
   useEffect(() => {
@@ -1079,6 +1161,7 @@ export function UpNextQueueList({
     if (reorderStateRef.current) return;
     if ((e.target as HTMLElement | null)?.closest("[data-reorder-handle='true']")) return;
     if ((e.target as HTMLElement | null)?.closest("[data-row-more='true']")) return;
+    if ((e.target as HTMLElement | null)?.closest("[data-row-steer='true']")) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -1207,6 +1290,17 @@ export function UpNextQueueList({
               Off
             </button>
           </div>
+        </div>
+      )}
+
+      {!IS_GAMIFY_LITE && transitionMode === "myxer" && nextMyxerPreview && (
+        <div
+          data-testid="queue-myxer-next-mix-pill"
+          className="mb-1.5 flex items-center gap-1.5 rounded-xl border border-violet-400/20 bg-violet-500/[0.08] px-2.5 py-1.5 text-[11px] text-violet-200"
+        >
+          <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
+          <span className="font-semibold text-violet-100">Next Mix:</span>
+          <span className="min-w-0 truncate text-violet-200/90">{nextMyxerPreview.label}</span>
         </div>
       )}
 
@@ -1346,12 +1440,38 @@ export function UpNextQueueList({
                 </div>
               </button>
 
-              {typeof item.bpm === "number" && item.bpm > 0 && (
-                <span className="hidden shrink-0 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] tabular-nums text-zinc-300 sm:inline">
-                  {item.bpm} BPM
-                </span>
+              {!IS_GAMIFY_LITE && idx > activeIndex && (
+                <button
+                  type="button"
+                  data-row-steer="true"
+                  data-testid={`queue-row-steer-less-${idx}`}
+                  aria-label="Less like this"
+                  title="Less like this"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    useEmifyStore.getState().quickSteerQueueTrack(item, "less");
+                    notify(`Less like "${item.title}" — softly steered upcoming queue`);
+                  }}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-500 opacity-55 transition hover:bg-amber-500/15 hover:text-amber-300 hover:opacity-100 group-hover:opacity-85"
+                >
+                  <ThumbsDown className="h-3.5 w-3.5" />
+                </button>
               )}
-              <span className="shrink-0 text-xs tabular-nums text-zinc-400">
+              <div
+                data-testid={`queue-row-bpm-slot-${idx}`}
+                className="hidden shrink-0 items-center justify-end sm:flex sm:w-[62px]"
+              >
+                {typeof item.bpm === "number" && item.bpm > 0 && (
+                  <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] tabular-nums text-zinc-300">
+                    {item.bpm} BPM
+                  </span>
+                )}
+              </div>
+              <span
+                data-testid={`queue-row-duration-${idx}`}
+                className="w-9 shrink-0 text-right text-xs tabular-nums text-zinc-400"
+              >
                 {formatTime(item.durationSecs)}
               </span>
               <button
@@ -1359,14 +1479,11 @@ export function UpNextQueueList({
                 data-row-more="true"
                 aria-label="Queue item actions"
                 title="Queue actions"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
                   const rect = e.currentTarget.getBoundingClientRect();
-                  setOpenRowMenu((prev) =>
-                    prev && prev.idx === idx && prev.track.id === item.id
-                      ? null
-                      : { idx, track: item, x: rect.left, y: rect.bottom + 4 }
-                  );
+                  onOpenContextMenu({ x: rect.left, y: rect.bottom + 4 }, item, idx);
                 }}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-500 opacity-75 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
               >
@@ -1377,120 +1494,6 @@ export function UpNextQueueList({
         );
       })}
       </div>
-
-      {openRowMenu && (
-        <div
-          ref={rowMenuRef}
-          role="menu"
-          data-testid="queue-row-menu"
-          className="fixed z-50 w-56 rounded-xl border border-white/[0.12] bg-[#141522]/95 p-1.5 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl"
-          style={{
-            left: Math.max(8, Math.min(openRowMenu.x - 196, (typeof window !== "undefined" ? window.innerWidth : 400) - 232)),
-            top: Math.max(8, Math.min(openRowMenu.y, (typeof window !== "undefined" ? window.innerHeight : 600) - 220)),
-          }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              moveTrackToPlayNext(openRowMenu.idx, openRowMenu.track);
-              setOpenRowMenu(null);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10 hover:text-white"
-          >
-            <ListStart className="h-3.5 w-3.5 text-violet-300" />
-            <span>Play Next</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onRemove(openRowMenu.idx);
-              notify(`Removed "${openRowMenu.track.title}" from queue`);
-              setOpenRowMenu(null);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10 hover:text-white"
-          >
-            <Trash2 className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Remove from Queue</span>
-          </button>
-
-          <div className="my-1 border-t border-white/[0.08]" />
-
-          <button
-            type="button"
-            role="menuitem"
-            data-testid="queue-dont-recommend-song"
-            onClick={() => {
-              const target = openRowMenu.track;
-              const hidden = toggleDontRecommendTrack(target.id);
-              if (hidden) {
-                pruneQueueByDontRecommend({ trackId: target.id });
-              }
-              notify(
-                hidden
-                  ? `Won't recommend "${target.title}" — removed from queue`
-                  : `Recommendations re-enabled for "${target.title}"`,
-                { tone: hidden ? "warning" : "default" }
-              );
-              setOpenRowMenu(null);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-rose-200 transition hover:bg-rose-500/15"
-          >
-            <Ban className="h-3.5 w-3.5 text-rose-400" />
-            <span>
-              {isDontRecommendTrack(openRowMenu.track.id)
-                ? "Allow Song Recommendations"
-                : "Don't Recommend Song"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            data-testid="queue-dont-recommend-artist"
-            onClick={() => {
-              const target = openRowMenu.track;
-              const hidden = toggleDontRecommendArtist(target.artist);
-              if (hidden) {
-                pruneQueueByDontRecommend({ artistName: target.artist });
-              }
-              notify(
-                hidden
-                  ? `Won't recommend "${target.artist}" — removed from queue`
-                  : `Recommendations re-enabled for "${target.artist}"`,
-                { tone: hidden ? "warning" : "default" }
-              );
-              setOpenRowMenu(null);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-rose-200 transition hover:bg-rose-500/15"
-          >
-            <Ban className="h-3.5 w-3.5 text-rose-400" />
-            <span>
-              {isDontRecommendArtist(openRowMenu.track.artist)
-                ? "Allow Artist Recommendations"
-                : "Don't Recommend Artist"}
-            </span>
-          </button>
-
-          <div className="my-1 border-t border-white/[0.08]" />
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const { x, y, track, idx } = openRowMenu;
-              setOpenRowMenu(null);
-              onOpenContextMenu({ x, y }, track, idx);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-zinc-300 transition hover:bg-white/10 hover:text-white"
-          >
-            <MoreHorizontal className="h-3.5 w-3.5 text-zinc-400" />
-            <span>More Actions…</span>
-          </button>
-        </div>
-      )}
     </div>
   );
 }
@@ -1701,6 +1704,7 @@ export function RelatedTracksList({
                 data-row-more="true"
                 aria-label="Related track actions"
                 title="Track actions"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
                   const rect = e.currentTarget.getBoundingClientRect();

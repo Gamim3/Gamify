@@ -21,10 +21,12 @@ import {
   FolderTree,
   Grid,
   Heart,
+  Infinity as InfinityIcon,
   List,
   ListPlus,
   ListStart,
   Loader2,
+  MoreHorizontal,
   MoreVertical,
   Play,
   Plus,
@@ -38,7 +40,12 @@ import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { FavoriteTracksCanvas } from "../components/FavoriteTracksCanvas";
 import { OfflineStatusControl } from "../components/OfflineStatusControl";
 import { PlayingEqBars } from "../components/PlayingEqBars";
-import { SUBPAGE_BTN_CLASS, SUBPAGE_SELECT_CLASS, SubpageToolbar } from "../components/SubpageToolbar";
+import {
+  SUBPAGE_BTN_CLASS,
+  SUBPAGE_PRIMARY_BTN_CLASS,
+  SUBPAGE_SELECT_CLASS,
+  SubpageToolbar,
+} from "../components/SubpageToolbar";
 import { SwipeableTrackRow } from "../components/SwipeableTrackRow";
 import { useViewportProfile } from "../hooks/useViewportProfile";
 import {
@@ -49,13 +56,16 @@ import {
   saveBookmark,
   type TrackBookmark,
 } from "../lib/bookmarks";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { getNativeBridge } from "../lib/nativeBridge";
-import { generateTunableRadio } from "../lib/radioEngine";
 import {
   countActiveTrackFilters,
   extractAvailableCodecs,
   extractAvailableGenres,
   filterAlbums,
+  findMatchingLyricSnippet,
+  hydrateCachedLyricsIndex,
+  parsePowerSearchQuery,
   queryTracks,
   sortAlbums,
   type TrackQueryFilters,
@@ -78,7 +88,6 @@ import type {
   UiDensity,
 } from "../types/music";
 
-const LETTERS = ["All", "#", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("")];
 const GRID_PAGE_SIZE = 60;
 
 export const DENSITY_ROW_HEIGHT: Record<UiDensity, number> = {
@@ -253,8 +262,6 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
   const sessionStatus = useEmifyStore((s) => s.sessionStatus);
   const offlineTrackIds = useEmifyStore((s) => s.offlineTrackIds);
   const manualOfflineTrackIds = useEmifyStore((s) => s.manualOfflineTrackIds);
-  const companionUrl = useEmifyStore((s) => s.serverConfig.companionUrl);
-  const companionConnected = useEmifyStore((s) => s.companionConnected);
   const libraryFilters = useEmifyStore((s) => s.libraryFilters);
   const librarySort = useEmifyStore((s) => s.librarySort);
   const sourceFilter = useEmifyStore((s) => s.sourceFilter);
@@ -310,6 +317,8 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
             notify(`Linked ${res.count} local track${res.count === 1 ? "" : "s"} directly from disk (zero copy)`, {
               tone: "success",
             });
+          } else if (!res.canceled) {
+            notify("No supported audio files found in that folder.", { tone: "warning" });
           }
         })
         .catch((err) => {
@@ -406,6 +415,21 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [importError, setImportError] = useState<string | null>(null);
+  const [lyricsIndexTick, setLyricsIndexTick] = useState(0);
+
+  const parsedPowerQuery = useMemo(
+    () => (!IS_GAMIFY_LITE ? parsePowerSearchQuery(deferredSearch) : null),
+    [deferredSearch]
+  );
+
+  useEffect(() => {
+    if (IS_GAMIFY_LITE || !parsedPowerQuery?.lyricsPhrases.length) return;
+    void hydrateCachedLyricsIndex()
+      .then((count) => {
+        if (count > 0) setLyricsIndexTick((n) => n + 1);
+      })
+      .catch(() => {});
+  }, [parsedPowerQuery]);
 
   // Sync primary sort when store librarySort changes externally
   useEffect(() => {
@@ -418,7 +442,9 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
 
   // Debounced live OpenSubsonic search when authenticated
   useEffect(() => {
-    const q = searchQuery.trim();
+    const rawTrimmed = searchQuery.trim();
+    const parsedLive = !IS_GAMIFY_LITE ? parsePowerSearchQuery(rawTrimmed) : null;
+    const q = parsedLive?.hasTokens ? parsedLive.freeText : rawTrimmed;
     if (q.length < 2 || sessionStatus !== "authenticated") {
       setLiveTracks([]);
       setLiveAlbums([]);
@@ -612,7 +638,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
       return base.filter((t) => !/^[a-z]/i.test(t.title.trim()));
     }
     return base.filter((t) => t.title.trim().toUpperCase().startsWith(letterFilter));
-  }, [mergedTracks, queryFilters, sortCriteria, letterFilter]);
+  }, [mergedTracks, queryFilters, sortCriteria, letterFilter, lyricsIndexTick]);
 
   // Progressive infinite-scroll for Track Card Grid (prevents mounting 7,600 cards at once)
   useEffect(() => {
@@ -858,23 +884,10 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
     }
   };
 
-  const startTrackRadio = async (seed: Track) => {
-    notify(`Starting Radio from "${seed.title}"…`);
-    try {
-      const res = await generateTunableRadio(
-        seed,
-        "Blend",
-        mergedTracks,
-        companionUrl,
-        companionConnected
-      );
-      if (res.tracks.length > 0) {
-        playTrack(res.tracks[0], res.tracks, 0);
-        notify(`Radio started · ${res.tracks.length} tracks`, { tone: "success" });
-      }
-    } catch {
-      notify("Could not start radio for this track", { tone: "warning" });
-    }
+  const startTrackRadio = (seed: Track) => {
+    useEmifyStore.getState().startRadio(seed, "Blend", {
+      fallbackTracks: mergedTracks,
+    });
   };
 
   const handleSortHeaderClick = (field: TrackSortField, shiftKey: boolean) => {
@@ -958,12 +971,29 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
     [filtered, selectedIds]
   );
 
+  const totalDurationLabel = useMemo(() => {
+    let totalSecs = 0;
+    for (const t of filtered) totalSecs += t.durationSecs || 0;
+    if (totalSecs < 60) return `${Math.round(totalSecs)}s`;
+    const totalMins = Math.round(totalSecs / 60);
+    if (totalMins < 60) return `${totalMins}m`;
+    const hours = totalMins / 60;
+    return hours >= 10 ? `${Math.round(hours)}h` : `${hours.toFixed(1)}h`;
+  }, [filtered]);
+
   const heading =
     mode === "favorites" ? "Favorites" : mode === "albums" ? "Albums" : "Tracks";
+  const eyebrow =
+    mode === "favorites"
+      ? "LIBRARY · FAVORITES"
+      : mode === "albums"
+        ? "LIBRARY · ALBUMS"
+        : "LIBRARY · ALL TRACKS";
+  const showLetterStrip = mode === "tracks" || (mode === "favorites" && favoritesTab === "tracks");
 
   return (
     <div
-      className="min-w-0 space-y-2.5 pb-6 sm:space-y-4"
+      className="@container min-w-0 space-y-2.5 pb-6 sm:space-y-4"
       onKeyDown={(e) => {
         if (e.key === "Escape" && selectedIds.size > 0) {
           setSelectedIds(new Set());
@@ -994,10 +1024,16 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
           const files = input.files;
           if (!files?.length) return;
           setImportError(null);
+          notify(`Importing folder (${files.length} file${files.length === 1 ? "" : "s"})…`);
           void importLocalFiles(files)
             .then((count) => {
               if (count > 0) {
                 setSourceFilter("local_private");
+                notify(`Imported ${count} local track${count === 1 ? "" : "s"} from folder.`, {
+                  tone: "success",
+                });
+              } else {
+                notify("No supported audio files found in that folder.", { tone: "warning" });
               }
             })
             .catch((err) => {
@@ -1027,10 +1063,16 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
           const files = input.files;
           if (!files?.length) return;
           setImportError(null);
+          notify(`Importing folder (${files.length} file${files.length === 1 ? "" : "s"})…`);
           void importLocalFiles(files)
             .then((count) => {
               if (count > 0) {
                 setSourceFilter("local_private");
+                notify(`Imported ${count} local track${count === 1 ? "" : "s"} from folder.`, {
+                  tone: "success",
+                });
+              } else {
+                notify("No supported audio files found in that folder.", { tone: "warning" });
               }
             })
             .catch((err) => {
@@ -1065,6 +1107,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
       )}
 
       <SubpageToolbar
+        eyebrow={eyebrow}
         title={heading}
         countLabel={
           mode === "albums"
@@ -1074,6 +1117,41 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
               : mode === "favorites" && favoritesTab === "artists"
                 ? `${favoriteArtistsList.length} artists`
                 : `${filtered.length} tracks`
+        }
+        statsStrip={
+          mode === "favorites" ? (
+            <>
+              <span>{filtered.length.toLocaleString()} Loved Tracks</span>
+              <span aria-hidden="true">·</span>
+              <span>{favoriteAlbumsList.length.toLocaleString()} Albums</span>
+              <span aria-hidden="true">·</span>
+              <span>{favoriteArtistsList.length.toLocaleString()} Artists</span>
+            </>
+          ) : mode === "albums" ? (
+            <span>{filteredAlbums.length.toLocaleString()} Albums</span>
+          ) : (
+            <>
+              <span>{filtered.length.toLocaleString()} Tracks</span>
+              {filtered.length > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{totalDurationLabel}</span>
+                </>
+              )}
+              {offlineStorageBytes > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Offline: {formatBytes(offlineStorageBytes)}</span>
+                </>
+              )}
+              {localStorageBytes > 0 && getNativeBridge().platform !== "web" && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Local: {formatBytes(localStorageBytes)}</span>
+                </>
+              )}
+            </>
+          )
         }
         subtitle={
           (localOnlyMode || liveSearching || liveActive) ? (
@@ -1097,34 +1175,45 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
             </div>
           ) : undefined
         }
-        searchValue={searchQuery}
-        onSearchChange={setSearchQuery}
-        searchPlaceholder="Filter library…"
-        headerActions={
-          <>
-            {mode === "favorites" && favoritesTab === "tracks" && filtered.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => playTrack(filtered[0], filtered)}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-violet-500/40 bg-violet-500/15 px-2.5 text-xs font-medium text-violet-200 transition hover:bg-violet-500/25 hover:text-white"
-                >
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  Play All
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const shuffled = [...filtered].sort(() => Math.random() - 0.5);
-                    if (shuffled[0]) playTrack(shuffled[0], shuffled);
-                  }}
-                  title="Shuffle Favorites"
-                  aria-label="Shuffle Favorites"
-                  className={SUBPAGE_BTN_CLASS}
-                >
-                  <Shuffle className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Shuffle</span>
-                </button>
+        primaryActions={
+          mode !== "albums" &&
+          !(mode === "favorites" && favoritesTab !== "tracks") &&
+          filtered.length > 0 ? (
+            <>
+              <button
+                type="button"
+                onClick={() => playTrack(filtered[0], filtered)}
+                className={SUBPAGE_PRIMARY_BTN_CLASS}
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>{mode === "favorites" ? "Play All" : "Play"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const shuffled = [...filtered].sort(() => Math.random() - 0.5);
+                  if (shuffled[0]) playTrack(shuffled[0], shuffled);
+                }}
+                title={mode === "favorites" ? "Shuffle Favorites" : "Shuffle Tracks"}
+                aria-label={mode === "favorites" ? "Shuffle Favorites" : "Shuffle Tracks"}
+                className={SUBPAGE_BTN_CLASS}
+              >
+                <Shuffle className="h-3.5 w-3.5" />
+                <span className="hidden @xl:inline">Shuffle</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (filtered[0]) startTrackRadio(filtered[0]);
+                }}
+                title="Start Endless Queue"
+                aria-label="Endless Queue"
+                className={SUBPAGE_BTN_CLASS}
+              >
+                <InfinityIcon className="h-3.5 w-3.5 text-violet-300" />
+                <span>Endless Queue</span>
+              </button>
+              {mode === "favorites" && (
                 <button
                   type="button"
                   onClick={() => downloadTracksBatch(filtered)}
@@ -1133,10 +1222,66 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                   className={SUBPAGE_BTN_CLASS}
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span className="hidden xl:inline">Download All</span>
+                  <span className="hidden @xl:inline">Download All</span>
                 </button>
-              </>
-            )}
+              )}
+            </>
+          ) : undefined
+        }
+        underlineTabs={
+          mode === "favorites"
+            ? [
+                { id: "tracks", label: "Tracks", count: filtered.length },
+                { id: "albums", label: "Albums", count: favoriteAlbumsList.length },
+                { id: "artists", label: "Artists", count: favoriteArtistsList.length },
+              ]
+            : mode === "tracks"
+              ? SOURCE_TABS.filter(
+                  (tab) => getNativeBridge().platform !== "web" || tab.id !== "local_private"
+                ).map((tab) => ({ id: tab.id, label: tab.label }))
+              : undefined
+        }
+        activeTabId={mode === "favorites" ? favoritesTab : mode === "tracks" ? sourceFilter : undefined}
+        onTabChange={
+          mode === "favorites"
+            ? (id) => setFavoritesTab(id as "tracks" | "albums" | "artists")
+            : mode === "tracks"
+              ? (id) => setSourceFilter(id as "all" | TrackSource)
+              : undefined
+        }
+        tabsAriaLabel={mode === "favorites" ? "Favorites sections" : "Library sources"}
+        searchValue={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchPlaceholder={
+          IS_GAMIFY_LITE
+            ? "Filter library…"
+            : 'Filter library… (bpm:120..140, key:8A, bits:24, lyrics:"…")'
+        }
+        letterValue={showLetterStrip ? letterFilter : undefined}
+        onLetterChange={showLetterStrip ? setLetterFilter : undefined}
+        letterTrailing={
+          loadingLetter ? (
+            <span className="ml-2 inline-flex shrink-0 items-center gap-1 text-[11px] text-violet-300">
+              <Loader2 className="h-3 w-3 animate-spin" /> Loading {letterFilter}…
+            </span>
+          ) : undefined
+        }
+        extraRow={
+          selectedGenre ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedGenre(null)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[11px] font-medium text-violet-200"
+              >
+                <span>Genre: {selectedGenre}</span>
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ) : undefined
+        }
+        headerActions={
+          <>
             {getNativeBridge().platform !== "web" && (
               <>
                 <button
@@ -1147,7 +1292,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                   className={SUBPAGE_BTN_CLASS}
                 >
                   <Plus className="h-3.5 w-3.5 text-violet-400" />
-                  <span className="hidden sm:inline">Add Files</span>
+                  <span className="hidden @xl:inline">Add Files</span>
                 </button>
                 <button
                   type="button"
@@ -1157,7 +1302,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                   className={SUBPAGE_BTN_CLASS}
                 >
                   <FolderPlus className="h-3.5 w-3.5 text-violet-400" />
-                  <span className="hidden sm:inline">Add Folder</span>
+                  <span className="hidden @xl:inline">Add Folder</span>
                 </button>
               </>
             )}
@@ -1221,6 +1366,28 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
         }
         filters={
           <>
+            {mode === "albums" && (
+              <select
+                aria-label="Sort albums"
+                value={`${albumSortField}:${albumSortDir}`}
+                onChange={(e) => {
+                  const [f, d] = e.target.value.split(":") as [
+                    "name" | "artist" | "year" | "songCount",
+                    SortDirection,
+                  ];
+                  setAlbumSortField(f);
+                  setAlbumSortDir(d);
+                }}
+                className={SUBPAGE_SELECT_CLASS}
+              >
+                <option value="name:asc">Album A–Z</option>
+                <option value="name:desc">Album Z–A</option>
+                <option value="artist:asc">Artist A–Z</option>
+                <option value="year:desc">Year (Newest)</option>
+                <option value="year:asc">Year (Oldest)</option>
+                <option value="songCount:desc">Most Tracks</option>
+              </select>
+            )}
             {mode !== "albums" && !(mode === "favorites" && favoritesTab !== "tracks") && (
               <>
                 <select
@@ -1250,7 +1417,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                   aria-label="Filter tracks by genre"
                   value={selectedGenre ?? ""}
                   onChange={(e) => setSelectedGenre(e.target.value || null)}
-                  className={`${SUBPAGE_SELECT_CLASS} ${mode === "favorites" ? "hidden sm:block" : ""}`}
+                  className={`${SUBPAGE_SELECT_CLASS} hidden @2xl:block`}
                 >
                   <option value="">All Genres</option>
                   {(genres.length > 0 ? genres.map((g) => g.name) : availableGenres).map((g) => (
@@ -1271,7 +1438,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                   }`}
                 >
                   <Filter className="h-3.5 w-3.5" />
-                  Filters
+                  <span>Filters</span>
                   {activeFilterCount > 0 && (
                     <span className="rounded-full bg-violet-500/35 px-1.5 text-[10px] font-bold text-white">
                       {activeFilterCount}
@@ -1310,7 +1477,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                       className={SUBPAGE_BTN_CLASS}
                     >
                       <Columns3 className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">View</span>
+                      <span className="hidden @xl:inline">View</span>
                     </button>
 
                     {columnsPopoverOpen && (
@@ -1391,103 +1558,40 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
         }
       />
 
-      {/* Unified Sub-Tabs (Favorites) + Compact Source Filter Pills + Active Genre Chip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
-        {mode === "favorites" && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: "tracks", label: "Tracks", count: filtered.length },
-                { id: "albums", label: "Albums", count: favoriteAlbumsList.length },
-                { id: "artists", label: "Artists", count: favoriteArtistsList.length },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setFavoritesTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                  favoritesTab === tab.id
-                    ? "bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/50"
-                    : "bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span className="text-[10px] tabular-nums opacity-75">{tab.count}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className={`flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:overflow-visible sm:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${mode === "favorites" ? "hidden" : ""}`}>
-          {SOURCE_TABS.filter((tab) => getNativeBridge().platform !== "web" || tab.id !== "local_private").map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setSourceFilter(tab.id)}
-              className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition sm:px-2.5 sm:py-1 sm:text-xs ${
-                sourceFilter === tab.id
-                  ? "border border-violet-500/50 bg-violet-500/15 text-violet-200"
-                  : "border border-white/[0.06] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-
-          {selectedGenre && (
-            <button
-              type="button"
-              onClick={() => setSelectedGenre(null)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[11px] font-medium text-violet-200 sm:px-2.5 sm:py-1 sm:text-xs"
-            >
-              <span>Genre: {selectedGenre}</span>
-              <X className="h-3 w-3" />
-            </button>
-          )}
-        </div>
-
-        {mode !== "favorites" && mode !== "albums" && (offlineStorageBytes > 0 || localStorageBytes > 0) && (
-          <div className="hidden shrink-0 items-center gap-1.5 text-[11px] text-zinc-500 md:flex">
-            {offlineStorageBytes > 0 && (
+      {/* Power Search Matched Lyrics Snippet Highlights (Gamify Full exclusive) */}
+      {!IS_GAMIFY_LITE &&
+        parsedPowerQuery &&
+        parsedPowerQuery.lyricsPhrases.length > 0 &&
+        filtered.length > 0 && (
+          <div
+            data-testid="library-lyrics-match-banner"
+            className="space-y-1.5 rounded-2xl border border-violet-400/25 bg-violet-500/[0.08] px-3.5 py-2.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-violet-200">
               <span>
-                Offline: <span className="text-zinc-300">{formatBytes(offlineStorageBytes)}</span>
+                Cached Lyrics Match for &ldquo;{parsedPowerQuery.lyricsPhrases.join(" · ")}&rdquo; (
+                {filtered.length})
               </span>
-            )}
-            {offlineStorageBytes > 0 && localStorageBytes > 0 && <span>·</span>}
-            {localStorageBytes > 0 && getNativeBridge().platform !== "web" && (
-              <span>
-                Local: <span className="text-zinc-300">{formatBytes(localStorageBytes)}</span>
-              </span>
-            )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {filtered.slice(0, 6).map((t) => {
+                const snippet = findMatchingLyricSnippet(t, parsedPowerQuery.lyricsPhrases[0]);
+                if (!snippet) return null;
+                return (
+                  <button
+                    key={`lyr-${t.id}`}
+                    type="button"
+                    onClick={() => playTrack(t, filtered)}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-black/25 px-2.5 py-1 text-left text-[11px] text-zinc-200 transition hover:border-violet-400/45 hover:bg-violet-500/20"
+                  >
+                    <span className="shrink-0 font-semibold text-white">{t.title}</span>
+                    <span className="truncate italic text-violet-200/90">&ldquo;{snippet}&rdquo;</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
-
-        {mode === "albums" && (
-          <div className="flex min-w-0 shrink-0 items-center gap-1.5">
-            <select
-              aria-label="Sort albums"
-              value={`${albumSortField}:${albumSortDir}`}
-              onChange={(e) => {
-                const [f, d] = e.target.value.split(":") as [
-                  "name" | "artist" | "year" | "songCount",
-                  SortDirection,
-                ];
-                setAlbumSortField(f);
-                setAlbumSortDir(d);
-              }}
-              className="h-7 min-w-0 max-w-full rounded-md border border-white/[0.08] bg-[#171822] px-2 text-[11px] text-zinc-200 outline-none focus:border-violet-500/50"
-            >
-              <option value="name:asc">Album A–Z</option>
-              <option value="name:desc">Album Z–A</option>
-              <option value="artist:asc">Artist A–Z</option>
-              <option value="year:desc">Year (Newest)</option>
-              <option value="year:asc">Year (Oldest)</option>
-              <option value="songCount:desc">Most Tracks</option>
-            </select>
-          </div>
-        )}
-      </div>
 
       {/* Collapsible Advanced Filters */}
       {mode !== "albums" && filtersOpen && (
@@ -1857,39 +1961,13 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
         </div>
       )}
 
-      {/* A–Z Library Bookshelf Bar (Tracks & Favorites -> Tracks) */}
-      {(mode === "tracks" || (mode === "favorites" && favoritesTab === "tracks")) && (
-        <div className="flex flex-nowrap items-center gap-0.5 overflow-x-auto pb-0.5 md:flex-wrap md:gap-1 md:overflow-visible md:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {LETTERS.map((l) => (
-            <button
-              key={l}
-              type="button"
-              data-touch-target="inline"
-              onClick={() => setLetterFilter(l)}
-              className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-medium transition ${
-                letterFilter === l
-                  ? "bg-violet-500/25 text-violet-200 ring-1 ring-violet-500/40"
-                  : "text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
-              }`}
-            >
-              {l}
-            </button>
-          ))}
-          {loadingLetter && (
-            <span className="ml-2 inline-flex shrink-0 items-center gap-1 text-[11px] text-violet-300">
-              <Loader2 className="h-3 w-3 animate-spin" /> Loading {letterFilter}…
-            </span>
-          )}
-        </div>
-      )}
-
       {mode === "albums" ? (
         filteredAlbums.length === 0 ? (
           <div className="glass-panel rounded-xl px-6 py-14 text-center text-xs text-zinc-400">
             No albums match your search or genre filter.
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
             {filteredAlbums.map((album) => {
               const albTracks = mergedTracks.filter(
                 (t) => t.albumId === album.id || t.album === album.name
@@ -1913,7 +1991,8 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                         loadAlbumAndPlay(album);
                       }}
                       title="Play Album"
-                      className="absolute bottom-2 right-2 flex h-9 w-9 translate-y-1.5 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-lg transition hover:bg-violet-400 group-hover:translate-y-0 group-hover:opacity-100"
+                      aria-label={`Play ${album.name}`}
+                      className="absolute bottom-2 right-2 flex h-9 w-9 shrink-0 aspect-square translate-y-1.5 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-lg transition hover:scale-105 hover:bg-violet-400 group-hover:translate-y-0 group-hover:opacity-100"
                     >
                       <Play className="ml-0.5 h-4 w-4 fill-current" />
                     </button>
@@ -1924,9 +2003,9 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                         setAlbumMenuId((cur) => (cur === album.id ? null : album.id));
                       }}
                       aria-label={`Album actions for ${album.name}`}
-                      className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 transition hover:bg-black/80 group-hover:opacity-100"
+                      className="absolute right-2 top-2 flex h-7 w-7 shrink-0 aspect-square items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
                     >
-                      <MoreVertical className="h-3.5 w-3.5" />
+                      <MoreHorizontal className="h-3.5 w-3.5" />
                     </button>
                   </div>
                   <div className="truncate text-[13px] font-semibold text-zinc-100">{album.name}</div>
@@ -2005,7 +2084,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
             No favorited albums yet. Heart an album in Navidrome to see it here.
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
             {favoriteAlbumsList.map((album) => (
               <div
                 key={`fav-alb-${album.id}`}
@@ -2031,9 +2110,9 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                       const r = e.currentTarget.getBoundingClientRect();
                       setAlbumContextMenu({ x: r.right, y: r.bottom + 4, album });
                     }}
-                    className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
+                    className="absolute right-2 top-2 flex h-7 w-7 shrink-0 aspect-square items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
                   >
-                    <MoreVertical className="h-3.5 w-3.5" />
+                    <MoreHorizontal className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
@@ -2042,7 +2121,8 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                       loadAlbumAndPlay(album);
                     }}
                     title="Play Album"
-                    className="absolute bottom-2 right-2 flex h-9 w-9 translate-y-1.5 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-lg transition hover:bg-violet-400 group-hover:translate-y-0 group-hover:opacity-100"
+                    aria-label={`Play ${album.name}`}
+                    className="absolute bottom-2 right-2 flex h-9 w-9 shrink-0 aspect-square translate-y-1.5 items-center justify-center rounded-full bg-violet-500 text-white opacity-0 shadow-lg transition hover:scale-105 hover:bg-violet-400 group-hover:translate-y-0 group-hover:opacity-100"
                   >
                     <Play className="ml-0.5 h-4 w-4 fill-current" />
                   </button>
@@ -2072,7 +2152,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
             No favorited artists yet. Heart an artist in Navidrome to see them here.
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
             {favoriteArtistsList.map((artist) => (
               <button
                 key={`fav-art-${artist.id}`}
@@ -2179,7 +2259,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
           <>
           <div
             data-testid="track-card-grid"
-            className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+            className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]"
           >
             {filtered.slice(0, visibleGridCount).map((track) => {
               const active = track.id === currentTrackId;
@@ -2226,39 +2306,11 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                           contextList: filtered,
                         });
                       }}
-                      className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
+                      className="absolute right-2 top-2 flex h-7 w-7 shrink-0 aspect-square items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
                     >
-                      <MoreVertical className="h-3.5 w-3.5" />
+                      <MoreHorizontal className="h-3.5 w-3.5" />
                     </button>
-                    <div className="absolute inset-x-0 bottom-0 flex items-center justify-end gap-1.5 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2 opacity-0 transition group-hover:opacity-100">
-                      <button
-                        type="button"
-                        data-touch-target="inline"
-                        aria-label={track.starred ? "Remove favorite" : "Favorite"}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleStar(track.id);
-                        }}
-                        className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-zinc-100 backdrop-blur-md transition hover:bg-white/20"
-                      >
-                        <Heart
-                          className={`h-3.5 w-3.5 ${
-                            track.starred ? "fill-violet-400 text-violet-400" : ""
-                          }`}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        data-touch-target="inline"
-                        aria-label="Add to Queue"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          addToQueue(track);
-                        }}
-                        className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-zinc-100 backdrop-blur-md transition hover:bg-white/20"
-                      >
-                        <ListPlus className="h-3.5 w-3.5" />
-                      </button>
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-black/75 via-black/25 to-transparent p-2 opacity-0 transition group-hover:opacity-100">
                       <button
                         type="button"
                         aria-label={`Play ${track.title}`}
@@ -2266,7 +2318,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                           e.stopPropagation();
                           playTrack(track, filtered);
                         }}
-                        className="flex h-9 w-9 items-center justify-center rounded-full bg-violet-500 text-white shadow-lg transition hover:bg-violet-400"
+                        className="pointer-events-auto flex h-9 w-9 shrink-0 aspect-square items-center justify-center rounded-full bg-violet-500 text-white shadow-lg transition hover:scale-105 hover:bg-violet-400"
                       >
                         <Play className="ml-0.5 h-4 w-4 fill-current" />
                       </button>
@@ -2726,7 +2778,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                                       }
                                       playTrack(track, filtered);
                                     }}
-                                    title="Play (Hold for Radio)"
+                                    title="Play (Hold for Endless Queue)"
                                     aria-label={`Play ${track.title}`}
                                     className="flex h-6 w-6 items-center justify-center rounded text-zinc-400 hover:bg-white/10 hover:text-white"
                                   >

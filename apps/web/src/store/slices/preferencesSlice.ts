@@ -34,7 +34,6 @@ import type {
 export const PLAYER_BAR_STORAGE_KEY = "emify_playerbar_controls_v1";
 export const FAVORITE_PLAYLISTS_KEY = "emify_favorite_playlists_v1";
 export const PAGE_LAYOUTS_STORAGE_KEY = "emify_page_layouts_v1";
-export const EXTERNAL_BACKENDS_STORAGE_KEY = "gamify_external_backends_v1";
 export const DISCORD_RPC_STORAGE_KEY = "gamify_discord_rpc_v1";
 
 const DEFAULT_DISCORD_RPC_CONFIG: DiscordRpcConfig = {
@@ -68,100 +67,6 @@ function persistDiscordRpcConfig(cfg: DiscordRpcConfig): void {
     localStorage.setItem(DISCORD_RPC_STORAGE_KEY, JSON.stringify(cfg));
   } catch {
     // ignore storage errors
-  }
-}
-
-export interface ExternalBackendSetting {
-  enabled: boolean;
-  url: string;
-  apiKey: string;
-}
-
-export interface ExternalBackendsConfig {
-  spotidrome: ExternalBackendSetting;
-  jamidrome: ExternalBackendSetting;
-}
-
-const DEFAULT_EXTERNAL_BACKENDS: ExternalBackendsConfig = {
-  spotidrome: { enabled: false, url: "", apiKey: "" },
-  jamidrome: { enabled: false, url: "", apiKey: "" },
-};
-
-function loadExternalBackends(): ExternalBackendsConfig {
-  const empty = (): ExternalBackendsConfig => ({
-    spotidrome: { ...DEFAULT_EXTERNAL_BACKENDS.spotidrome },
-    jamidrome: { ...DEFAULT_EXTERNAL_BACKENDS.jamidrome },
-  });
-  if (typeof localStorage === "undefined") {
-    return empty();
-  }
-  try {
-    const raw = localStorage.getItem(EXTERNAL_BACKENDS_STORAGE_KEY);
-    if (!raw) return empty();
-    const parsed = JSON.parse(raw) as Partial<ExternalBackendsConfig>;
-    let sessionKeys: { spotidrome?: string; jamidrome?: string } = {};
-    if (typeof sessionStorage !== "undefined") {
-      try {
-        const sRaw = sessionStorage.getItem(`${EXTERNAL_BACKENDS_STORAGE_KEY}_keys`);
-        if (sRaw) sessionKeys = JSON.parse(sRaw) as { spotidrome?: string; jamidrome?: string };
-      } catch {
-        // ignore
-      }
-    }
-    return {
-      spotidrome: {
-        enabled: Boolean(parsed.spotidrome?.enabled),
-        url: typeof parsed.spotidrome?.url === "string" ? parsed.spotidrome.url : "",
-        apiKey:
-          typeof sessionKeys.spotidrome === "string"
-            ? sessionKeys.spotidrome
-            : typeof parsed.spotidrome?.apiKey === "string"
-              ? parsed.spotidrome.apiKey
-              : "",
-      },
-      jamidrome: {
-        enabled: Boolean(parsed.jamidrome?.enabled),
-        url: typeof parsed.jamidrome?.url === "string" ? parsed.jamidrome.url : "",
-        apiKey:
-          typeof sessionKeys.jamidrome === "string"
-            ? sessionKeys.jamidrome
-            : typeof parsed.jamidrome?.apiKey === "string"
-              ? parsed.jamidrome.apiKey
-              : "",
-      },
-    };
-  } catch {
-    return empty();
-  }
-}
-
-function persistExternalBackends(cfg: ExternalBackendsConfig): void {
-  if (typeof localStorage !== "undefined") {
-    try {
-      // Never persist external backend API keys in plaintext localStorage
-      localStorage.setItem(
-        EXTERNAL_BACKENDS_STORAGE_KEY,
-        JSON.stringify({
-          spotidrome: { enabled: cfg.spotidrome.enabled, url: cfg.spotidrome.url, apiKey: "" },
-          jamidrome: { enabled: cfg.jamidrome.enabled, url: cfg.jamidrome.url, apiKey: "" },
-        })
-      );
-    } catch {
-      // ignore storage errors
-    }
-  }
-  if (typeof sessionStorage !== "undefined") {
-    try {
-      sessionStorage.setItem(
-        `${EXTERNAL_BACKENDS_STORAGE_KEY}_keys`,
-        JSON.stringify({
-          spotidrome: cfg.spotidrome.apiKey,
-          jamidrome: cfg.jamidrome.apiKey,
-        })
-      );
-    } catch {
-      // ignore storage errors
-    }
   }
 }
 
@@ -551,8 +456,6 @@ export interface PreferencesSlice {
   playerBarControls: PlayerBarControlsConfig;
   favoritePlaylistIds: string[];
   pageLayouts: PageLayoutsConfig;
-  spotidromeConfig: ExternalBackendSetting;
-  jamidromeConfig: ExternalBackendSetting;
   discordRpcConfig: DiscordRpcConfig;
   smartSkipEnabled: boolean;
   queueClickMixEnabled: boolean;
@@ -601,8 +504,6 @@ export interface PreferencesSlice {
   togglePlayerBarControl: (key: keyof PlayerBarControlsConfig) => void;
   toggleFavoritePlaylist: (playlistId: string) => void;
   setPageLayout: <K extends keyof PageLayoutsConfig>(page: K, mode: PageLayoutsConfig[K]) => void;
-  updateSpotiDromeConfig: (patch: Partial<ExternalBackendSetting>) => void;
-  updateJamidromeConfig: (patch: Partial<ExternalBackendSetting>) => void;
   updateDiscordRpcConfig: (patch: Partial<DiscordRpcConfig>) => void;
   setGciToolsetEnabled: (enabled: boolean) => Promise<{ ok: boolean; url?: string; error?: string }>;
   setGciMusicDir: (dir: string) => Promise<{ ok: boolean; error?: string }>;
@@ -611,7 +512,6 @@ export interface PreferencesSlice {
 export const createPreferencesSlice: EmifySliceCreator<PreferencesSlice> = (set, get) => {
   const initial = loadSavedPreferences();
   const initialBar = loadPlayerBarConfig();
-  const initialExternal = loadExternalBackends();
   const initialSmartSkip = loadSmartSkipEnabled();
   const initialQueueClickMix = loadBoolPref(QUEUE_CLICK_MIX_STORAGE_KEY, true);
   const initialMultiSkipMix = loadBoolPref(MULTI_SKIP_MIX_STORAGE_KEY, true);
@@ -676,8 +576,6 @@ export const createPreferencesSlice: EmifySliceCreator<PreferencesSlice> = (set,
     playerBarControls: initialBar.controls,
     favoritePlaylistIds: loadFavoritePlaylistIds(),
     pageLayouts: loadPageLayouts(),
-    spotidromeConfig: initialExternal.spotidrome,
-    jamidromeConfig: initialExternal.jamidrome,
     discordRpcConfig: loadDiscordRpcConfig(),
     smartSkipEnabled: initialSmartSkip,
     queueClickMixEnabled: initialQueueClickMix,
@@ -925,22 +823,6 @@ export const createPreferencesSlice: EmifySliceCreator<PreferencesSlice> = (set,
       };
       persistPageLayouts(next);
       set({ pageLayouts: next });
-    },
-    updateSpotiDromeConfig: (patch) => {
-      const next: ExternalBackendSetting = { ...get().spotidromeConfig, ...patch };
-      persistExternalBackends({
-        spotidrome: next,
-        jamidrome: get().jamidromeConfig,
-      });
-      set({ spotidromeConfig: next });
-    },
-    updateJamidromeConfig: (patch) => {
-      const next: ExternalBackendSetting = { ...get().jamidromeConfig, ...patch };
-      persistExternalBackends({
-        spotidrome: get().spotidromeConfig,
-        jamidrome: next,
-      });
-      set({ jamidromeConfig: next });
     },
     updateDiscordRpcConfig: (patch) => {
       const next: DiscordRpcConfig = { ...get().discordRpcConfig, ...patch };

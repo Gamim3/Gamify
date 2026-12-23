@@ -1,7 +1,8 @@
 use crate::decoder::{AudioDecoder, DecoderBackend, ResolvedMedia, StereoResampler};
 use crate::dsp::{
-    DspChain, EqConfig, KaraokeConfig, ReplayGainMode, ReplayGainResult, SpectrumAnalyzer,
-    StereoBiquad, TrackReplayGain, FFT_BAND_COUNT,
+    resolve_matched_deck_loudness, DspChain, EqConfig, KaraokeConfig, MatchedLoudnessResult,
+    ReplayGainMode, ReplayGainResult, SpectrumAnalyzer, StereoBiquad, SweetFadeEnvelope,
+    TrackReplayGain, FFT_BAND_COUNT, SWEET_FADE_TAIL_SCAN_SEC,
 };
 use crate::exclusive::{
     negotiate_exclusive_session, ExclusiveBackendKind, ExclusiveSessionGuard,
@@ -193,6 +194,8 @@ struct LoadedDeck {
     duration_secs: f64,
     bpm: Option<f32>,
     replay_gain: Option<TrackReplayGain>,
+    matched_loudness: MatchedLoudnessResult,
+    sweet_fade: Option<SweetFadeEnvelope>,
 }
 
 impl LoadedDeck {
@@ -205,6 +208,8 @@ impl LoadedDeck {
             .duration_secs
             .or(req.duration_secs)
             .unwrap_or(0.0);
+
+        let sweet_fade = decoder.probe_local_sweet_fade(duration_secs);
 
         let mut start_pos = req.start_position_secs.unwrap_or(0.0).max(0.0);
         if start_pos > 0.05 {
@@ -225,6 +230,8 @@ impl LoadedDeck {
             duration_secs,
             bpm: req.bpm,
             replay_gain: req.replay_gain,
+            matched_loudness: MatchedLoudnessResult::default(),
+            sweet_fade,
         })
     }
 
@@ -236,7 +243,18 @@ impl LoadedDeck {
         if self.duration_secs <= 0.0 {
             return None;
         }
-        Some((self.duration_secs - self.position_secs(output_sr)).max(0.0))
+        let effective_end = match &self.sweet_fade {
+            Some(env)
+                if self.duration_secs > 12.0
+                    && (env.outro_decay_sec as f64) > 0.0
+                    && (env.outro_decay_sec as f64) < self.duration_secs - 0.5 =>
+            {
+                let min_end = (self.duration_secs - SWEET_FADE_TAIL_SCAN_SEC as f64).max(0.0);
+                (env.outro_decay_sec as f64).clamp(min_end, self.duration_secs)
+            }
+            _ => self.duration_secs,
+        };
+        Some((effective_end - self.position_secs(output_sr)).max(0.0))
     }
 
     fn pull_resampled_stereo(&mut self, output_sr: u32, speed: f32, frames_needed: usize) -> Vec<f32> {
@@ -768,6 +786,8 @@ fn run_engine_loop(
 
     let mut output_sr = stream.as_ref().map(|s| s.sample_rate).unwrap_or(48_000);
     let mut dsp = DspChain::new(output_sr as f32);
+    dsp.per_deck_loudness_applied = true;
+    let mut last_effective_lufs: Option<f32> = None;
     if let Ok(mut chain) = plugin_dsp_chain.lock() {
         chain.prepare(output_sr, 2);
     }
@@ -947,7 +967,26 @@ fn run_engine_loop(
                     );
 
                     match LoadedDeck::open(req, output_sr) {
-                        Ok(deck) => {
+                        Ok(mut deck) => {
+                            let matched = resolve_matched_deck_loudness(
+                                deck.replay_gain.as_ref(),
+                                last_effective_lufs,
+                                replay_gain_mode,
+                                0.0,
+                            );
+                            if let Some(eff) = matched.effective_lufs {
+                                last_effective_lufs = Some(eff);
+                            }
+                            deck.matched_loudness = matched.clone();
+                            dsp.replay_gain = ReplayGainResult {
+                                mode: replay_gain_mode,
+                                applied_db: matched.applied_db,
+                                linear_gain: matched.linear_gain,
+                                peak: matched.peak,
+                                clipping_prevented: matched.clipping_prevented,
+                                has_tags: matched.has_measurement,
+                            };
+                            dsp.untagged_normalizer.reset();
                             // If output stream failed to open at startup (e.g. Windows WASAPI device not ready), retry now
                             if !headless && stream.is_none() {
                                 match open_cpal_stream(output_device_id.as_deref(), None) {
@@ -1009,10 +1048,6 @@ fn run_engine_loop(
                                     Err(_) => {}
                                 }
                             }
-                            dsp.replay_gain = ReplayGainResult::compute(
-                                deck.replay_gain.as_ref(),
-                                replay_gain_mode,
-                            );
                             if let Some(s) = &stream {
                                 s.flush_flag.store(true, Ordering::Release);
                                 s.playing_flag.store(autoplay, Ordering::Release);
@@ -1036,8 +1071,36 @@ fn run_engine_loop(
                     }
                 }
                 EngineCommand::PreloadNext(req) => {
+                    let has_explicit_start = req
+                        .start_position_secs
+                        .is_some_and(|s| s.is_finite() && s > 0.0);
                     match LoadedDeck::open(req, output_sr) {
-                        Ok(deck) => {
+                        Ok(mut deck) => {
+                            if !has_explicit_start
+                                && matches!(
+                                    transition_cfg.mode,
+                                    TransitionMode::SmartCrossfade | TransitionMode::AutoMix
+                                )
+                            {
+                                if let Some(env) = deck.sweet_fade {
+                                    // Enforces < 0.35s cold-open guard (recommended_cue_in_sec == 0.0 when is_cold_open)
+                                    let max_cue = (deck.duration_secs as f32 * 0.18).max(0.0);
+                                    let cue_in = env.recommended_cue_in_sec.min(max_cue);
+                                    if cue_in > 0.05 {
+                                        let _ = deck.seek(cue_in as f64, output_sr);
+                                    }
+                                }
+                            }
+                            let anchor = active_deck
+                                .as_ref()
+                                .and_then(|d| d.matched_loudness.effective_lufs)
+                                .or(last_effective_lufs);
+                            deck.matched_loudness = resolve_matched_deck_loudness(
+                                deck.replay_gain.as_ref(),
+                                anchor,
+                                replay_gain_mode,
+                                0.0,
+                            );
                             next_deck = Some(deck);
                         }
                         Err(err) => {
@@ -1106,10 +1169,34 @@ fn run_engine_loop(
                 }
                 EngineCommand::SetReplayGainMode(mode) => {
                     replay_gain_mode = mode;
-                    dsp.replay_gain = ReplayGainResult::compute(
-                        active_deck.as_ref().and_then(|d| d.replay_gain.as_ref()),
-                        replay_gain_mode,
-                    );
+                    if let Some(deck) = active_deck.as_mut() {
+                        let matched = resolve_matched_deck_loudness(
+                            deck.replay_gain.as_ref(),
+                            None,
+                            replay_gain_mode,
+                            0.0,
+                        );
+                        last_effective_lufs = matched.effective_lufs;
+                        deck.matched_loudness = matched.clone();
+                        dsp.replay_gain = ReplayGainResult {
+                            mode: replay_gain_mode,
+                            applied_db: matched.applied_db,
+                            linear_gain: matched.linear_gain,
+                            peak: matched.peak,
+                            clipping_prevented: matched.clipping_prevented,
+                            has_tags: matched.has_measurement,
+                        };
+                    } else {
+                        dsp.replay_gain = ReplayGainResult::compute(None, replay_gain_mode);
+                    }
+                    if let Some(next) = next_deck.as_mut() {
+                        next.matched_loudness = resolve_matched_deck_loudness(
+                            next.replay_gain.as_ref(),
+                            last_effective_lufs,
+                            replay_gain_mode,
+                            0.0,
+                        );
+                    }
                 }
                 EngineCommand::SetKaraoke(k) => {
                     dsp.karaoke.update(k);
@@ -1278,12 +1365,24 @@ fn run_engine_loop(
 
                     let mut out_pcm =
                         deck.pull_resampled_stereo(output_sr, playback_speed, chunk_frames);
+                    let deck_out_gain = if dsp.bit_perfect || replay_gain_mode == ReplayGainMode::Off {
+                        1.0
+                    } else {
+                        deck.matched_loudness.linear_gain
+                    };
 
-                    // Mix incoming deck if transitioning
+                    // Mix incoming deck if transitioning, applying independent per-deck static
+                    // loudness gains BEFORE summing so loud/quiet tracks match from frame 0.
                     if is_transitioning {
                         if let (Some(incoming), Some(plan)) =
                             (next_deck.as_mut(), transition_plan.as_ref())
                         {
+                            let deck_in_gain =
+                                if dsp.bit_perfect || replay_gain_mode == ReplayGainMode::Off {
+                                    1.0
+                                } else {
+                                    incoming.matched_loudness.linear_gain
+                                };
                             let in_speed = playback_speed * plan.target_stretch_ratio;
                             let in_frames_needed = (out_pcm.len() / 2).max(chunk_frames);
                             let in_pcm =
@@ -1296,8 +1395,8 @@ fn run_engine_loop(
                                 let t = (transition_elapsed_frames as f32
                                     / transition_total_frames.max(1) as f32)
                                     .clamp(0.0, 1.0);
-                                let gain_out = (t * FRAC_PI_2).cos();
-                                let gain_in = (t * FRAC_PI_2).sin();
+                                let gain_out = (t * FRAC_PI_2).cos() * deck_out_gain;
+                                let gain_in = (t * FRAC_PI_2).sin() * deck_in_gain;
 
                                 let (mut ol, mut or) = (out_pcm[f * 2], out_pcm[f * 2 + 1]);
                                 let (mut il, mut ir) = if f * 2 + 1 < in_pcm.len() {
@@ -1322,6 +1421,10 @@ fn run_engine_loop(
                                 out_pcm[f * 2 + 1] = or * gain_out + ir * gain_in;
                                 transition_elapsed_frames += 1;
                             }
+                        }
+                    } else if (deck_out_gain - 1.0).abs() > 1e-4 {
+                        for s in out_pcm.iter_mut() {
+                            *s *= deck_out_gain;
                         }
                     }
 
@@ -1353,10 +1456,19 @@ fn run_engine_loop(
                         let finished_id = deck.track_id.clone();
                         if let Some(promoted) = next_deck.take() {
                             let next_id = promoted.track_id.clone();
-                            dsp.replay_gain = ReplayGainResult::compute(
-                                promoted.replay_gain.as_ref(),
-                                replay_gain_mode,
-                            );
+                            let matched = promoted.matched_loudness.clone();
+                            if let Some(eff) = matched.effective_lufs {
+                                last_effective_lufs = Some(eff);
+                            }
+                            dsp.replay_gain = ReplayGainResult {
+                                mode: replay_gain_mode,
+                                applied_db: matched.applied_db,
+                                linear_gain: matched.linear_gain,
+                                peak: matched.peak,
+                                clipping_prevented: matched.clipping_prevented,
+                                has_tags: matched.has_measurement,
+                            };
+                            dsp.untagged_normalizer.reset();
                             active_deck = Some(promoted);
                             active_deck_id = active_deck_id.opposite();
                             is_transitioning = false;
@@ -1692,5 +1804,105 @@ mod tests {
         assert!(!snap.exclusive_mode);
         assert!(snap.exclusive_backend.is_none());
         assert!(snap.exclusive_fallback_reason.is_none());
+    }
+
+    #[test]
+    fn loaded_deck_probes_local_sweet_fade_without_blocking_and_enforces_cold_open_guard() {
+        let sr: u32 = 16_000;
+        let write_structured_wav = |intro_silence_sec: f32, total_sec: f32, tail_silence_sec: f32| {
+            let mut tmp = NamedTempFile::with_suffix(".wav").unwrap();
+            let num_frames = (sr as f32 * total_sec) as u32;
+            let data_size = num_frames * 4;
+            tmp.write_all(b"RIFF").unwrap();
+            tmp.write_all(&(36 + data_size).to_le_bytes()).unwrap();
+            tmp.write_all(b"WAVEfmt ").unwrap();
+            tmp.write_all(&16u32.to_le_bytes()).unwrap();
+            tmp.write_all(&1u16.to_le_bytes()).unwrap();
+            tmp.write_all(&2u16.to_le_bytes()).unwrap();
+            tmp.write_all(&sr.to_le_bytes()).unwrap();
+            tmp.write_all(&(sr * 4).to_le_bytes()).unwrap();
+            tmp.write_all(&4u16.to_le_bytes()).unwrap();
+            tmp.write_all(&16u16.to_le_bytes()).unwrap();
+            tmp.write_all(b"data").unwrap();
+            tmp.write_all(&data_size.to_le_bytes()).unwrap();
+            let start_f = (intro_silence_sec * sr as f32) as u32;
+            let end_f = ((total_sec - tail_silence_sec) * sr as f32) as u32;
+            for i in 0..num_frames {
+                let s = if i >= start_f && i < end_f {
+                    (0.45 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin() * 32767.0) as i16
+                } else {
+                    0
+                };
+                tmp.write_all(&s.to_le_bytes()).unwrap();
+                tmp.write_all(&s.to_le_bytes()).unwrap();
+            }
+            tmp.flush().unwrap();
+            tmp
+        };
+
+        // 1. 2.0s intro silence + 3.0s tail silence on 20s track
+        let wav_quiet_intro = write_structured_wav(2.0, 20.0, 3.0);
+        let deck1 = LoadedDeck::open(
+            LoadTrackRequest {
+                track_id: "sf-1".into(),
+                uri: wav_quiet_intro.path().to_str().unwrap().into(),
+                suffix: Some("wav".into()),
+                duration_secs: Some(20.0),
+                start_position_secs: None,
+                bpm: Some(120.0),
+                replay_gain: None,
+                autoplay: false,
+            },
+            48_000,
+        )
+        .unwrap();
+        let env1 = deck1.sweet_fade.expect("expected local SweetFadeEnvelope");
+        assert!(!env1.is_cold_open);
+        assert!((env1.recommended_cue_in_sec - 2.0).abs() <= 0.15);
+        assert!((env1.outro_decay_sec - 17.0).abs() <= 0.15);
+        // Effective remaining_secs at pos 0 uses outro_decay_sec (~17.0s) instead of 20.0s
+        let rem1 = deck1.remaining_secs(48_000).unwrap();
+        assert!((rem1 - 17.0).abs() <= 0.2);
+
+        // 2. Long >35s track (45.0s total, 3.0s intro silence, 4.0s tail silence) exercises head (15s) + seek-tail (20s) fast probe
+        let wav_long = write_structured_wav(3.0, 45.0, 4.0);
+        let deck_long = LoadedDeck::open(
+            LoadTrackRequest {
+                track_id: "sf-long".into(),
+                uri: wav_long.path().to_str().unwrap().into(),
+                suffix: Some("wav".into()),
+                duration_secs: Some(45.0),
+                start_position_secs: None,
+                bpm: Some(122.0),
+                replay_gain: None,
+                autoplay: false,
+            },
+            48_000,
+        )
+        .unwrap();
+        let env_long = deck_long.sweet_fade.expect("expected long local SweetFadeEnvelope");
+        assert!(!env_long.is_cold_open);
+        assert!((env_long.recommended_cue_in_sec - 3.0).abs() <= 0.15);
+        assert!((env_long.outro_decay_sec - 41.0).abs() <= 0.2);
+
+        // 3. Cold-open track (0.1s < 0.35s) forces recommended_cue_in_sec == 0.0
+        let wav_cold = write_structured_wav(0.1, 15.0, 0.5);
+        let deck2 = LoadedDeck::open(
+            LoadTrackRequest {
+                track_id: "sf-2".into(),
+                uri: wav_cold.path().to_str().unwrap().into(),
+                suffix: Some("wav".into()),
+                duration_secs: Some(15.0),
+                start_position_secs: None,
+                bpm: Some(124.0),
+                replay_gain: None,
+                autoplay: false,
+            },
+            48_000,
+        )
+        .unwrap();
+        let env2 = deck2.sweet_fade.expect("expected local SweetFadeEnvelope");
+        assert!(env2.is_cold_open);
+        assert_eq!(env2.recommended_cue_in_sec, 0.0);
     }
 }

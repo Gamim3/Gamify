@@ -17,8 +17,21 @@ import {
   Unplug,
   Wifi,
 } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { audioEngine, DualDeckAudioEngine } from "../lib/audioEngine";
 import { gamifyPluginRegistry } from "../lib/pluginRegistry";
+import {
+  autoSwitchDspForOutput,
+  buildOutputDspProfileFromEq,
+  getOutputDspProfilesVersion,
+  loadOutputDspProfiles,
+  normalizeOutputProfileKey,
+  removeOutputDspProfile,
+  resolveActiveOutputDescriptor,
+  saveOutputDspProfile,
+  setActiveBoundOutputKey,
+  subscribeOutputDspProfiles,
+} from "../store/slices/audioSlice";
 import {
   fetchSendSpinDevices,
   pairSendSpinDevice,
@@ -103,6 +116,16 @@ export function AudioOutputPickerButton() {
   const currentTrack = useEmifyStore((s) => s.currentTrack);
   const isPlaying = useEmifyStore((s) => s.isPlaying);
   const currentTime = useEmifyStore((s) => s.currentTime);
+  const eqSettings = useEmifyStore((s) => s.eqSettings);
+  const updateEqSettings = useEmifyStore((s) => s.updateEqSettings);
+
+  const outputProfilesVersion = useSyncExternalStore(
+    subscribeOutputDspProfiles,
+    getOutputDspProfilesVersion,
+    getOutputDspProfilesVersion
+  );
+  const outputDspProfiles =
+    !IS_GAMIFY_LITE && outputProfilesVersion >= 0 ? loadOutputDspProfiles() : {};
 
   const pluginVersion = useSyncExternalStore(
     (cb) => gamifyPluginRegistry.subscribe(cb),
@@ -315,15 +338,79 @@ export function AudioOutputPickerButton() {
       devices[0].label === "System Default Output" ||
       !devices[0].deviceId);
 
+  const resolveLocalSpeakerProfileKey = (deviceId: string, label: string): string => {
+    const cleanLabel = label.replace(/\s*\(Default\)\s*$/i, "").trim();
+    const nativeDacActive =
+      Boolean(audioEngine.getDspSnapshot().nativeOutputDeviceName) ||
+      (audioEngine.isNativeAudioAvailable() && audioEngine.isNativeAudioEnabled());
+    if (nativeDacActive && cleanLabel && cleanLabel !== "System Default Output") {
+      const dacKey = normalizeOutputProfileKey("dac", cleanLabel);
+      const sinkKey = normalizeOutputProfileKey("sink", deviceId || "default");
+      if (outputDspProfiles[dacKey] || !outputDspProfiles[sinkKey]) {
+        return dacKey;
+      }
+      return sinkKey;
+    }
+    const sinkKey = normalizeOutputProfileKey("sink", deviceId || "default");
+    if (!outputDspProfiles[sinkKey] && cleanLabel && cleanLabel !== "System Default Output") {
+      const dacKey = normalizeOutputProfileKey("dac", cleanLabel);
+      if (outputDspProfiles[dacKey]) return dacKey;
+    }
+    return sinkKey;
+  };
+
   const handleSelectLocalSpeaker = async (deviceId: string, label: string) => {
     setAudioOutputDeviceId(deviceId);
     const res = await audioEngine.setAudioOutputDevice(deviceId);
     if (res.ok) {
+      if (!IS_GAMIFY_LITE) {
+        const key = resolveLocalSpeakerProfileKey(deviceId, label);
+        const switched = autoSwitchDspForOutput(key, eqSettings, updateEqSettings);
+        if (switched) {
+          notify(`Audio output: ${label} · Auto-applied DSP "${switched.preset}"`, {
+            tone: "success",
+          });
+          setOpen(false);
+          return;
+        }
+      }
       notify(`Audio output: ${label}`, { tone: "success" });
       setOpen(false);
     } else {
       notify(`Could not switch output: ${res.error || "Unsupported device"}`, {
         tone: "warning",
+      });
+    }
+  };
+
+  const activeSinkLabel =
+    devices.find((d) => d.deviceId === audioOutputDeviceId)?.label ||
+    (isCustomDevice ? audioOutputDeviceId : "System Default Output");
+  const activeCastTarget = castTargets.find((t) => t.targetId === activeCastTargetId);
+  const activeOutputDescriptor = resolveActiveOutputDescriptor({
+    sinkId: audioOutputDeviceId || "default",
+    sinkLabel: activeSinkLabel,
+    nativeOutputDeviceName: audioEngine.getDspSnapshot().nativeOutputDeviceName,
+    activeCastTargetId,
+    activeCastTargetName: activeCastTarget?.name ?? null,
+  });
+  const activeOutputBoundProfile = outputDspProfiles[activeOutputDescriptor.key] ?? null;
+
+  const handleToggleBindCurrentOutput = () => {
+    if (IS_GAMIFY_LITE) return;
+    if (activeOutputBoundProfile) {
+      removeOutputDspProfile(activeOutputDescriptor.key);
+      notify(`Unbound DSP profile from ${activeOutputDescriptor.label}`, { tone: "default" });
+    } else {
+      const profile = buildOutputDspProfileFromEq(
+        activeOutputDescriptor.key,
+        activeOutputDescriptor.label,
+        eqSettings
+      );
+      saveOutputDspProfile(activeOutputDescriptor.key, profile);
+      setActiveBoundOutputKey(activeOutputDescriptor.key);
+      notify(`Bound "${profile.preset}" DSP to ${activeOutputDescriptor.label}`, {
+        tone: "success",
       });
     }
   };
@@ -704,6 +791,9 @@ export function AudioOutputPickerButton() {
                           .filter((d) => d.deviceId && d.deviceId !== "default")
                           .map((d) => {
                             const active = audioOutputDeviceId === d.deviceId;
+                            const bound =
+                              !IS_GAMIFY_LITE &&
+                              Boolean(outputDspProfiles[resolveLocalSpeakerProfileKey(d.deviceId, d.label)]);
                             return (
                               <button
                                 key={d.deviceId}
@@ -723,9 +813,16 @@ export function AudioOutputPickerButton() {
                                 <span className="truncate" title={d.label}>
                                   {d.label}
                                 </span>
-                                {active && (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-                                )}
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  {bound && (
+                                    <span className="rounded bg-violet-500/20 px-1 py-0.5 text-[9px] font-bold text-violet-200">
+                                      DSP
+                                    </span>
+                                  )}
+                                  {active && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                                  )}
+                                </span>
                               </button>
                             );
                           })}
@@ -739,6 +836,42 @@ export function AudioOutputPickerButton() {
                         >
                           Unlock Speaker / DAC List
                         </button>
+                      )}
+
+                      {!IS_GAMIFY_LITE && (
+                        <div
+                          data-testid="output-dsp-bind-row"
+                          className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-[11px] font-semibold text-zinc-200">
+                              Bind Preset to Current Output
+                            </div>
+                            <div className="truncate text-[9.5px] text-zinc-400">
+                              {activeOutputDescriptor.label}
+                              {activeOutputBoundProfile
+                                ? ` · ${activeOutputBoundProfile.preset}`
+                                : " · Auto-switch off"}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(activeOutputBoundProfile)}
+                            aria-label="Bind preset to current output"
+                            data-testid="output-dsp-bind-toggle"
+                            onClick={handleToggleBindCurrentOutput}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                              activeOutputBoundProfile ? "bg-violet-500" : "bg-zinc-700"
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition ${
+                                activeOutputBoundProfile ? "translate-x-4.5" : "translate-x-0.5"
+                              }`}
+                            />
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -823,9 +956,22 @@ export function AudioOutputPickerButton() {
                               ) : isActive ? (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void castControl(target.targetId, "stop")
-                                  }
+                                  onClick={() => {
+                                    void castControl(target.targetId, "stop");
+                                    if (!IS_GAMIFY_LITE) {
+                                      const localDesc = resolveActiveOutputDescriptor({
+                                        sinkId: audioOutputDeviceId || "default",
+                                        sinkLabel: activeSinkLabel,
+                                        nativeOutputDeviceName:
+                                          audioEngine.getDspSnapshot().nativeOutputDeviceName,
+                                      });
+                                      autoSwitchDspForOutput(
+                                        localDesc.key,
+                                        eqSettings,
+                                        updateEqSettings
+                                      );
+                                    }
+                                  }}
                                   className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/20 px-2 py-1 text-[10px] font-semibold text-rose-200 transition hover:bg-rose-500/30"
                                 >
                                   <Square className="h-2.5 w-2.5" />
@@ -834,9 +980,13 @@ export function AudioOutputPickerButton() {
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void castToTarget(target.targetId, "play")
-                                  }
+                                  onClick={() => {
+                                    void castToTarget(target.targetId, "play");
+                                    if (!IS_GAMIFY_LITE) {
+                                      const castKey = normalizeOutputProfileKey("cast", target.targetId);
+                                      autoSwitchDspForOutput(castKey, eqSettings, updateEqSettings);
+                                    }
+                                  }}
                                   className="shrink-0 rounded-lg bg-white/[0.08] px-2 py-1 text-[10px] font-semibold text-zinc-200 transition hover:bg-white/[0.14] hover:text-white"
                                 >
                                   Cast

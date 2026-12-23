@@ -245,10 +245,28 @@ class MainActivity : TauriActivity() {
         pendingVoiceIntent = null
 
         val query = voiceIntent.getStringExtra(SearchManager.QUERY).orEmpty()
-        val extras = voiceIntent.extras ?: Bundle.EMPTY
+        val allowedKeys = setOf(
+            SearchManager.QUERY,
+            MediaStore.EXTRA_MEDIA_FOCUS,
+            MediaStore.EXTRA_MEDIA_TITLE,
+            MediaStore.EXTRA_MEDIA_ARTIST,
+            MediaStore.EXTRA_MEDIA_ALBUM,
+            MediaStore.EXTRA_MEDIA_GENRE,
+            MediaStore.EXTRA_MEDIA_PLAYLIST,
+            MediaStore.EXTRA_MEDIA_RADIO_CHANNEL,
+        )
+        val filteredExtras = Bundle()
+        voiceIntent.extras?.let { rawExtras ->
+            for (key in allowedKeys) {
+                val value = rawExtras.getString(key)
+                if (!value.isNullOrBlank()) {
+                    filteredExtras.putString(key, value)
+                }
+            }
+        }
         val requestMetadata = MediaItem.RequestMetadata.Builder()
             .setSearchQuery(query)
-            .setExtras(Bundle(extras))
+            .setExtras(filteredExtras)
             .build()
         val voiceItem = MediaItem.Builder()
             .setRequestMetadata(requestMetadata)

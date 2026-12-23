@@ -1,7 +1,7 @@
 import type { Album, ArtistSummary, PlaylistSummary, Track } from "../types/music";
 import type { SubsonicClient } from "./subsonic";
 
-const CATALOG_DB_NAME = "emify_catalog_v1";
+const CATALOG_DB_NAME = "emify_catalog_v2";
 const CATALOG_DB_VERSION = 1;
 const STORE_CATALOG = "catalog_snapshots";
 
@@ -24,11 +24,20 @@ export function makeCatalogScopeKey(navidromeUrl: string, username: string): str
   return `${cleanUrl}::${cleanUser}`;
 }
 
-const CREDENTIAL_PARAM_NAMES = new Set(["t", "s", "p"]);
+const CREDENTIAL_PARAM_NAMES = new Set([
+  "t",
+  "s",
+  "p",
+  "api_key",
+  "apikey",
+  "x-plex-token",
+  "token",
+  "auth",
+]);
 
 function stripHashCredentials(hash: string): string {
   if (!hash || !hash.includes("=")) return hash;
-  return hash.replace(/([#?&](?:t|s|p)=)[^&#]*/gi, "");
+  return hash.replace(/([#?&](?:t|s|p|api_key|apikey|x-plex-token|token|auth)=)[^&#]*/gi, "");
 }
 
 export function stripCredentialParams(rawUrl?: string): string | undefined {

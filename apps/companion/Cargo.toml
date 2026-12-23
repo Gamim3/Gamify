@@ -18,7 +18,8 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+ring = "0.17"
 base64 = "0.22"
 aes-gcm = "0.10"
 futures-util = "0.3"

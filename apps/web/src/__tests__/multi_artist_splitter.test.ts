@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   detectCombinedMultiArtists,
   isCompoundBandName,
   resolveTrackArtists,
   splitArtistString,
 } from "../lib/artistSplitter";
+import { SubsonicClient } from "../lib/subsonic";
 import type { Track } from "../types/music";
 
 function makeTrack(overrides: Partial<Track> = {}): Track {
@@ -51,10 +52,15 @@ describe("Multi-Artist Splitter & Resolver", () => {
     expect(splitArtistString("AC/DC")).toEqual(["AC/DC"]);
     expect(splitArtistString("Earth, Wind & Fire")).toEqual(["Earth, Wind & Fire"]);
 
-    // Compound band inside a collaboration string stays intact
+    // Compound band inside a collaboration string stays intact (both Latin & CJK units)
     expect(splitArtistString("Tyler, The Creator feat. Kali Uchis")).toEqual([
       "Tyler, The Creator",
       "Kali Uchis",
+    ]);
+    expect(splitArtistString("hey, nothing")).toEqual(["hey, nothing"]);
+    expect(splitArtistString("25時、ナイトコードで。; 初音ミク")).toEqual([
+      "25時、ナイトコードで。",
+      "初音ミク",
     ]);
   });
 
@@ -110,5 +116,63 @@ describe("Multi-Artist Splitter & Resolver", () => {
     expect(groups[0].trackIds.length).toBe(2);
     expect(groups[0].proposedArtists).toEqual(["NAOKI", "Arc System Works"]);
     expect(groups[1].rawArtist).toBe("Daft Punk / Julian Casablancas");
+  });
+
+  it("maps OpenSubsonic song.artists & albumArtists in SubsonicClient and skips already-split semicolon tracks", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          "subsonic-response": {
+            status: "ok",
+            searchResult3: {
+              song: [
+                {
+                  id: "rwby-1",
+                  title: "Trust Love",
+                  artist: "Jeff Williams; Casey Lee Williams",
+                  displayArtist: "Jeff Williams; Casey Lee Williams",
+                  artists: [
+                    { id: "ar-jeff", name: "Jeff Williams" },
+                    { id: "ar-casey", name: "Casey Lee Williams" },
+                  ],
+                  album: "RWBY, Vol. 7",
+                  albumId: "alb-rwby7",
+                  albumArtist: "Jeff Williams",
+                  albumArtists: [{ id: "ar-jeff", name: "Jeff Williams" }],
+                  duration: 230,
+                  path: "Jeff Williams/2020 - Songs Part Seven/01 - Trust Love.opus",
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    try {
+      const client = new SubsonicClient({
+        navidromeUrl: "http://navidrome.local",
+        username: "tester",
+        password: "secret",
+      });
+      const tracks = await client.getSongsPage(50, 0);
+      expect(tracks).toHaveLength(1);
+      expect(tracks[0].artists).toEqual([
+        { id: "ar-jeff", name: "Jeff Williams" },
+        { id: "ar-casey", name: "Casey Lee Williams" },
+      ]);
+      expect(tracks[0].albumArtists).toEqual([{ id: "ar-jeff", name: "Jeff Williams" }]);
+
+      // Already-split track must NOT be flagged again by Multi-Artist Fixer
+      const groups = detectCombinedMultiArtists(tracks, [
+        { id: "ar-jeff", name: "Jeff Williams", albumCount: 5, roles: ["artist", "albumartist"] },
+        { id: "ar-casey", name: "Casey Lee Williams", albumCount: 5, roles: ["artist"] },
+        { id: "ar-comp", name: "Jeff Williams; Alex Abraham", albumCount: 0, roles: ["composer"] },
+      ]);
+      expect(groups).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

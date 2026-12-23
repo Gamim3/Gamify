@@ -54,11 +54,21 @@ pub fn build_streaming_http_client() -> Client {
         .clone()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NavidromeCredentials {
     pub server_url: String,
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for NavidromeCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NavidromeCredentials")
+            .field("server_url", &self.server_url)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -435,11 +445,18 @@ impl NavidromeClient {
     /// Trigger a lightweight incremental Navidrome library scan (`fullScan=false`) after
     /// Companion ingestion completes. Skips triggering if a scan is already in progress.
     pub async fn start_scan(&self) -> Result<(), CoreError> {
-        if self.get_scan_status().await.unwrap_or(false) {
+        self.start_scan_with_mode(false).await
+    }
+
+    pub async fn start_scan_with_mode(&self, full_scan: bool) -> Result<(), CoreError> {
+        if !full_scan && self.get_scan_status().await.unwrap_or(false) {
             return Ok(());
         }
         let _: EmptyPayload = self
-            .get_subsonic("startScan.view", &[("fullScan", "false".to_string())])
+            .get_subsonic(
+                "startScan.view",
+                &[("fullScan", if full_scan { "true" } else { "false" }.to_string())],
+            )
             .await?;
         Ok(())
     }
@@ -659,5 +676,18 @@ mod tests {
         });
         let empty = empty_client.search3("none", 20, 0, 0).await.expect("empty");
         assert!(empty.song.is_empty());
+    }
+
+    #[test]
+    fn navidrome_credentials_debug_redacts_password() {
+        let creds = NavidromeCredentials {
+            server_url: "https://music.example.com".to_string(),
+            username: "alice".to_string(),
+            password: "super-secret-password".to_string(),
+        };
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("super-secret-password"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("alice"));
     }
 }

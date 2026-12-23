@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng},
     Aes256Gcm, Nonce,
 };
 use base64::Engine;
@@ -21,6 +21,18 @@ fn restrict_file_permissions(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn restrict_dir_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
     }
     #[cfg(not(unix))]
     {
@@ -50,17 +62,35 @@ fn load_or_create_share_key(db_path: &Path) -> [u8; 32] {
             }
         }
         let mut key = [0u8; 32];
-        key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-        key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-        if std::fs::write(&key_path, key).is_ok() {
-            restrict_file_permissions(&key_path);
+        OsRng.fill_bytes(&mut key);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        match opts.open(&key_path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = file.write_all(&key);
+                let _ = file.sync_all();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(existing) = std::fs::read(&key_path) {
+                    if existing.len() == 32 {
+                        key.copy_from_slice(&existing);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        restrict_file_permissions(&key_path);
         return key;
     }
 
     let mut key = [0u8; 32];
-    key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-    key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    OsRng.fill_bytes(&mut key);
     key
 }
 
@@ -184,6 +214,7 @@ impl CompanionDb {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
+            restrict_dir_permissions(parent);
         }
         let share_key = load_or_create_share_key(path);
         let conn = Connection::open(path)?;
@@ -301,6 +332,46 @@ impl CompanionDb {
             );
             CREATE INDEX IF NOT EXISTS idx_play_history_owner_time
                 ON play_history_events(owner_user, played_at DESC);
+            CREATE TABLE IF NOT EXISTS tag_journal_batches (
+                id TEXT PRIMARY KEY,
+                operation TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                track_count INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                rolled_back_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_tag_journal_batches_created
+                ON tag_journal_batches(created_at DESC);
+            CREATE TABLE IF NOT EXISTS tag_journal_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL REFERENCES tag_journal_batches(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                prev_file_path TEXT,
+                before_json TEXT NOT NULL,
+                after_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tag_journal_entries_batch
+                ON tag_journal_entries(batch_id);
+            CREATE TABLE IF NOT EXISTS track_loudness_cache (
+                track_id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                file_mtime INTEGER NOT NULL,
+                integrated_lufs REAL NOT NULL,
+                loudness_range_lu REAL NOT NULL,
+                true_peak_linear REAL NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS gamifai_track_profiles (
+                track_id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                file_mtime INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                schema_version INTEGER NOT NULL,
+                profile_json TEXT NOT NULL,
+                analyzed_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gamifai_profiles_path
+                ON gamifai_track_profiles(file_path);
             ",
         )?;
         migrate_legacy_share_secrets(&conn, &share_key);
@@ -1185,6 +1256,408 @@ impl CompanionDb {
         .await
         .map_err(|e| e.to_string())
     }
+
+    pub async fn insert_tag_journal_batch(
+        &self,
+        id: &str,
+        operation: &str,
+        summary: &str,
+        entries: Vec<NewTagJournalEntry>,
+    ) -> Result<TagJournalBatch, String> {
+        let id = id.to_string();
+        let operation = operation.to_string();
+        let summary = summary.to_string();
+        let created_at = Utc::now().timestamp_millis();
+        let added_count = entries.len();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let existing: Option<(String, String, i64, i64, Option<i64>)> = {
+                let mut check = tx.prepare(
+                    "SELECT operation, summary, track_count, created_at, rolled_back_at
+                     FROM tag_journal_batches WHERE id = ?1",
+                )?;
+                let mut rows = check.query(params![id])?;
+                if let Some(row) = rows.next()? {
+                    Some((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            let (final_op, final_summary, final_count, final_created_at) =
+                if let Some((ex_op, ex_summary, ex_count, ex_created, rolled_back_at)) = existing {
+                    if rolled_back_at.is_some() {
+                        return Err(rusqlite::Error::InvalidParameterName(
+                            "Cannot append entries to an already rolled-back tag journal batch"
+                                .to_string(),
+                        ));
+                    }
+                    let total_count = (ex_count.max(0) as usize) + added_count;
+                    let merged_summary = if ex_summary.starts_with("Write tags (")
+                        && summary.starts_with("Write tags (")
+                    {
+                        format!("Write tags ({total_count} tracks)")
+                    } else if !ex_summary.starts_with("Write tags (") && !ex_summary.is_empty() {
+                        ex_summary
+                    } else if !summary.is_empty() {
+                        summary
+                    } else {
+                        ex_summary
+                    };
+                    tx.execute(
+                        "UPDATE tag_journal_batches
+                         SET track_count = ?2, summary = ?3
+                         WHERE id = ?1",
+                        params![id, total_count as i64, merged_summary],
+                    )?;
+                    (ex_op, merged_summary, total_count, ex_created)
+                } else {
+                    tx.execute(
+                        "INSERT INTO tag_journal_batches (id, operation, summary, track_count, created_at, rolled_back_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                        params![id, operation, summary, added_count as i64, created_at],
+                    )?;
+                    (operation, summary, added_count, created_at)
+                };
+
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO tag_journal_entries (batch_id, file_path, prev_file_path, before_json, after_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for entry in entries {
+                    stmt.execute(params![
+                        id,
+                        entry.file_path,
+                        entry.prev_file_path,
+                        entry.before_json,
+                        entry.after_json,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(TagJournalBatch {
+                id,
+                operation: final_op,
+                summary: final_summary,
+                track_count: final_count,
+                created_at: final_created_at,
+                rolled_back_at: None,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn list_tag_journal_batches(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<TagJournalBatch>, String> {
+        let lim = limit.clamp(1, 200) as i64;
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, operation, summary, track_count, created_at, rolled_back_at
+                 FROM tag_journal_batches
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], |row| {
+                Ok(TagJournalBatch {
+                    id: row.get(0)?,
+                    operation: row.get(1)?,
+                    summary: row.get(2)?,
+                    track_count: row.get::<_, i64>(3)?.max(0) as usize,
+                    created_at: row.get(4)?,
+                    rolled_back_at: row.get(5)?,
+                })
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_tag_journal_batch(
+        &self,
+        batch_id: &str,
+    ) -> Result<Option<(TagJournalBatch, Vec<TagJournalEntry>)>, String> {
+        let bid = batch_id.to_string();
+        self.with_conn(move |conn| {
+            let mut bstmt = conn.prepare(
+                "SELECT id, operation, summary, track_count, created_at, rolled_back_at
+                 FROM tag_journal_batches WHERE id = ?1",
+            )?;
+            let mut brows = bstmt.query(params![bid])?;
+            let Some(brow) = brows.next()? else {
+                return Ok(None);
+            };
+            let batch = TagJournalBatch {
+                id: brow.get(0)?,
+                operation: brow.get(1)?,
+                summary: brow.get(2)?,
+                track_count: brow.get::<_, i64>(3)?.max(0) as usize,
+                created_at: brow.get(4)?,
+                rolled_back_at: brow.get(5)?,
+            };
+            drop(brows);
+            drop(bstmt);
+
+            let mut estmt = conn.prepare(
+                "SELECT id, batch_id, file_path, prev_file_path, before_json, after_json
+                 FROM tag_journal_entries WHERE batch_id = ?1 ORDER BY id ASC",
+            )?;
+            let entries = estmt
+                .query_map(params![batch.id.clone()], |row| {
+                    Ok(TagJournalEntry {
+                        id: row.get(0)?,
+                        batch_id: row.get(1)?,
+                        file_path: row.get(2)?,
+                        prev_file_path: row.get(3)?,
+                        before_json: row.get(4)?,
+                        after_json: row.get(5)?,
+                    })
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(Some((batch, entries)))
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn mark_tag_journal_rolled_back(
+        &self,
+        batch_id: &str,
+        rolled_back_at: i64,
+    ) -> Result<(), String> {
+        let bid = batch_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE tag_journal_batches SET rolled_back_at = ?1 WHERE id = ?2",
+                params![rolled_back_at, bid],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_track_loudness(
+        &self,
+        track_id: &str,
+    ) -> Result<Option<TrackLoudnessCacheRow>, DbError> {
+        let tid = track_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT track_id, file_path, file_mtime, integrated_lufs, loudness_range_lu, true_peak_linear, updated_at
+                 FROM track_loudness_cache WHERE track_id = ?1",
+            )?;
+            let mut rows = stmt.query(params![tid])?;
+            if let Some(row) = rows.next()? {
+                Ok(Some(TrackLoudnessCacheRow {
+                    track_id: row.get(0)?,
+                    file_path: row.get(1)?,
+                    file_mtime: row.get(2)?,
+                    integrated_lufs: row.get::<_, f64>(3)? as f32,
+                    loudness_range_lu: row.get::<_, f64>(4)? as f32,
+                    true_peak_linear: row.get::<_, f64>(5)? as f32,
+                    updated_at: row.get(6)?,
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+    }
+
+    pub async fn upsert_track_loudness(
+        &self,
+        row: TrackLoudnessCacheRow,
+    ) -> Result<(), DbError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO track_loudness_cache
+                    (track_id, file_path, file_mtime, integrated_lufs, loudness_range_lu, true_peak_linear, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    file_mtime = excluded.file_mtime,
+                    integrated_lufs = excluded.integrated_lufs,
+                    loudness_range_lu = excluded.loudness_range_lu,
+                    true_peak_linear = excluded.true_peak_linear,
+                    updated_at = excluded.updated_at",
+                params![
+                    row.track_id,
+                    row.file_path,
+                    row.file_mtime,
+                    row.integrated_lufs as f64,
+                    row.loudness_range_lu as f64,
+                    row.true_peak_linear as f64,
+                    row.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Gamify Mix+ (GamifAI v1): Track Boundary & Musicality Profile Index
+    // -------------------------------------------------------------------------
+
+    pub async fn get_gamifai_profiles_batch(
+        &self,
+        track_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, crate::gamifai::GamifaiTrackProfile>, DbError> {
+        let mut unique_ids: Vec<String> = Vec::with_capacity(track_ids.len().min(500));
+        let mut seen = std::collections::HashSet::with_capacity(track_ids.len().min(500));
+        for raw in track_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_ids.push(trimmed.to_string());
+                if unique_ids.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+
+        self.with_conn(move |conn| {
+            let placeholders = std::iter::repeat_n("?", unique_ids.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT track_id, profile_json
+                 FROM gamifai_track_profiles
+                 WHERE track_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(unique_ids.iter());
+            let rows = stmt.query_map(params_iter, |row| {
+                let id: String = row.get(0)?;
+                let json_str: String = row.get(1)?;
+                Ok((id, json_str))
+            })?;
+            let mut out = std::collections::HashMap::with_capacity(unique_ids.len());
+            for row in rows.flatten() {
+                if let Ok(profile) =
+                    serde_json::from_str::<crate::gamifai::GamifaiTrackProfile>(&row.1)
+                {
+                    out.insert(row.0, profile);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_gamifai_profile_by_path(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<crate::gamifai::GamifaiTrackProfile>, DbError> {
+        let file_path = file_path.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT profile_json
+                 FROM gamifai_track_profiles
+                 WHERE file_path = ?1
+                 ORDER BY analyzed_at DESC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![file_path])?;
+            if let Some(row) = rows.next()? {
+                let json_str: String = row.get(0)?;
+                Ok(serde_json::from_str(&json_str).ok())
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+    }
+
+    pub async fn upsert_gamifai_profile(
+        &self,
+        profile: crate::gamifai::GamifaiTrackProfile,
+    ) -> Result<(), DbError> {
+        self.with_conn(move |conn| {
+            let profile_json = serde_json::to_string(&profile).unwrap_or_default();
+            conn.execute(
+                "INSERT INTO gamifai_track_profiles
+                 (track_id, file_path, file_mtime, file_size, schema_version, profile_json, analyzed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    file_mtime = excluded.file_mtime,
+                    file_size = excluded.file_size,
+                    schema_version = excluded.schema_version,
+                    profile_json = excluded.profile_json,
+                    analyzed_at = excluded.analyzed_at",
+                params![
+                    profile.track_id,
+                    profile.file_path,
+                    profile.file_mtime,
+                    profile.file_size as i64,
+                    profile.schema_version as i64,
+                    profile_json,
+                    profile.analyzed_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_gamifai_counts(&self) -> Result<usize, DbError> {
+        self.with_conn(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM gamifai_track_profiles WHERE schema_version >= 1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagJournalBatch {
+    pub id: String,
+    pub operation: String,
+    pub summary: String,
+    pub track_count: usize,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagJournalEntry {
+    pub id: i64,
+    pub batch_id: String,
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_file_path: Option<String>,
+    pub before_json: String,
+    pub after_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTagJournalEntry {
+    pub file_path: String,
+    pub prev_file_path: Option<String>,
+    pub before_json: String,
+    pub after_json: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -1236,4 +1709,93 @@ pub struct LocalizedLyricsRow {
     pub translated_json: String,
     pub provider: String,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackLoudnessCacheRow {
+    pub track_id: String,
+    pub file_path: String,
+    pub file_mtime: i64,
+    pub integrated_lufs: f32,
+    pub loudness_range_lu: f32,
+    pub true_peak_linear: f32,
+    pub updated_at: i64,
+}
+
+#[cfg(test)]
+mod track_loudness_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn track_loudness_cache_roundtrip_and_mtime_update() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CompanionDb::open(&tmp.path().join("companion_test.sqlite")).unwrap();
+
+        assert!(db.get_track_loudness("trk-1").await.unwrap().is_none());
+
+        let initial = TrackLoudnessCacheRow {
+            track_id: "trk-1".into(),
+            file_path: "Artist/Album/01.flac".into(),
+            file_mtime: 1_700_000_000,
+            integrated_lufs: -23.4,
+            loudness_range_lu: 13.8,
+            true_peak_linear: 0.975,
+            updated_at: 1_700_000_100,
+        };
+        db.upsert_track_loudness(initial.clone()).await.unwrap();
+
+        let fetched = db
+            .get_track_loudness("trk-1")
+            .await
+            .unwrap()
+            .expect("cached row");
+        assert_eq!(fetched.track_id, "trk-1");
+        assert_eq!(fetched.file_path, "Artist/Album/01.flac");
+        assert_eq!(fetched.file_mtime, 1_700_000_000);
+        assert!((fetched.integrated_lufs - (-23.4)).abs() < 1e-3);
+        assert!((fetched.loudness_range_lu - 13.8).abs() < 1e-3);
+        assert!((fetched.true_peak_linear - 0.975).abs() < 1e-3);
+
+        // Upsert on new mtime overwrites cleanly
+        let updated = TrackLoudnessCacheRow {
+            file_mtime: 1_700_005_000,
+            integrated_lufs: -15.8,
+            loudness_range_lu: 7.2,
+            true_peak_linear: 0.91,
+            updated_at: 1_700_005_100,
+            ..initial
+        };
+        db.upsert_track_loudness(updated).await.unwrap();
+
+        let fetched2 = db
+            .get_track_loudness("trk-1")
+            .await
+            .unwrap()
+            .expect("updated row");
+        assert_eq!(fetched2.file_mtime, 1_700_005_000);
+        assert!((fetched2.integrated_lufs - (-15.8)).abs() < 1e-3);
+        assert!((fetched2.loudness_range_lu - 7.2).abs() < 1e-3);
+        assert!((fetched2.true_peak_linear - 0.91).abs() < 1e-3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_db_open_sets_0700_on_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("companion_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db_path = data_dir.join("emify_companion.sqlite");
+        let _db = CompanionDb::open(&db_path).unwrap();
+
+        let dir_mode = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "DATA_DIR must be restricted to 0700");
+
+        let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "SQLite DB file must be restricted to 0600");
+    }
 }

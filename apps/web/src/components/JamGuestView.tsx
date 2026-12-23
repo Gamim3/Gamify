@@ -5,12 +5,12 @@ import {
   ArrowUp,
   ChevronDown,
   Disc3,
-  Download,
   Library,
   Loader2,
   Lock,
   LogIn,
   LogOut,
+  Mic2,
   Pause,
   Play,
   Plus,
@@ -25,7 +25,6 @@ import {
   VolumeX,
   Wifi,
   WifiOff,
-  Youtube,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -34,6 +33,7 @@ import {
   resolveJamMediaUrl,
   type PublicJamSummary,
 } from "../lib/realtimeClient";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { useEmifyStore } from "../store/useEmifyStore";
 import type { JamTrackRef } from "../types/music";
 
@@ -55,19 +55,44 @@ interface GuestLibraryArtist {
 
 const AZ_LETTERS = ["#", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("")];
 
-interface GuestYoutubeMatch {
-  url: string;
-  title: string;
-  uploader?: string | null;
-  durationSec?: number | null;
-  thumbnail?: string | null;
-}
-
 function formatDuration(secs: number): string {
   const safe = Math.max(0, Math.round(secs));
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export interface JamLyricLine {
+  timeMs: number;
+  text: string;
+}
+
+/** 50% Vote-to-Skip threshold matching companion `skip_voter_ids.len() * 2 >= active_member_count.max(2)`. */
+export function computeVoteSkipThreshold(activeMemberCount: number): number {
+  return Math.ceil(Math.max(2, activeMemberCount) / 2);
+}
+
+/** Returns the index of the active synced lyric line for the current Jam playback clock. */
+export function findActiveJamLyricIndex(lines: JamLyricLine[], positionMs: number): number {
+  if (!lines.length) return -1;
+  let active = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].timeMs <= positionMs + 150) {
+      active = i;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+/** Returns a subtle beat-synced scale factor (1.0 .. 1.24) for floating Jam emoji reactions. */
+export function computeBeatPulseScale(positionMs: number, bpm = 120): number {
+  const safeBpm = bpm > 40 && bpm < 240 ? bpm : 120;
+  const beatPeriodMs = 60_000 / safeBpm;
+  const phase = ((positionMs % beatPeriodMs) + beatPeriodMs) % beatPeriodMs;
+  const norm = phase / beatPeriodMs;
+  return Number((1 + Math.pow(Math.max(0, Math.cos(norm * Math.PI)), 3) * 0.24).toFixed(3));
 }
 
 export function JamGuestView() {
@@ -89,6 +114,8 @@ export function JamGuestView() {
   const jamAddToQueue = useEmifyStore((s) => s.jamAddToQueue);
   const jamVoteTrack = useEmifyStore((s) => s.jamVoteTrack);
   const jamVoteSkip = useEmifyStore((s) => s.jamVoteSkip);
+  const jamReactions = useEmifyStore((s) => s.jamReactions);
+  const sendJamReaction = useEmifyStore((s) => s.sendJamReaction);
   const jamReorderQueue = useEmifyStore((s) => s.jamReorderQueue);
   const jamPlaybackCommand = useEmifyStore((s) => s.jamPlaybackCommand);
   const searchJamTracks = useEmifyStore((s) => s.searchJamTracks);
@@ -109,12 +136,6 @@ export function JamGuestView() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<JamTrackRef[]>([]);
   const [searching, setSearching] = useState(false);
-
-  // Guest YouTube Music fallback search state
-  const [ytResults, setYtResults] = useState<GuestYoutubeMatch[]>([]);
-  const [ytSearching] = useState(false);
-  const [ytRequestedUrls] = useState<Record<string, "downloading" | "done">>({});
-  const [ytStatusMsg, setYtStatusMsg] = useState<string | null>(null);
 
   // Guest Library browse state
   const [libSort, setLibSort] = useState<
@@ -150,6 +171,13 @@ export function JamGuestView() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [audioUnlockNeeded, setAudioUnlockNeeded] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  // v2.7.1 Upgrade #21: Synced Guest Lyrics, Beat-Synced Reactions & Host Vote-Skip State
+  const [showLyrics, setShowLyrics] = useState(false);
+  const [jamLyrics, setJamLyrics] = useState<JamLyricLine[]>([]);
+  const [jamLyricsSynced, setJamLyricsSynced] = useState(false);
+  const [loadingLyrics, setLoadingLyrics] = useState(false);
+  const [voteSkipEnabled, setVoteSkipEnabled] = useState(true);
 
   useEffect(() => {
     return () => {
@@ -194,14 +222,89 @@ export function JamGuestView() {
     };
   }, [guestJamCode, jamSession, effectiveCompanionBase]);
 
-  // Progress ticker while Jam is active
+  // Progress ticker while Jam is active (250ms in Full for crisp lyrics & beat pulse)
   useEffect(() => {
     if (!jamSession || !jamSession.isPlaying) return;
     const timer = setInterval(() => {
       setNowTick(Date.now());
-    }, 500);
+    }, IS_GAMIFY_LITE ? 500 : 250);
     return () => clearInterval(timer);
   }, [jamSession]);
+
+  // Fetch vote-skip config whenever active Jam room, track, or session sync changes
+  const activeJamTrackId = jamSession?.currentTrack?.trackId ?? null;
+  const activeSkipVoteCount = jamSession?.skipVoterIds?.length ?? 0;
+  useEffect(() => {
+    if (IS_GAMIFY_LITE || !jamRoomCode || !effectiveCompanionBase) return;
+    const token = jamParticipantToken || guestJamToken;
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    const headers: Record<string, string> = token ? { "X-Jam-Token": token } : {};
+    let cancelled = false;
+
+    void fetch(
+      `${effectiveCompanionBase}/api/v1/jam/${encodeURIComponent(jamRoomCode)}/vote-skip${qs}`,
+      { headers }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { voteSkipEnabled?: boolean } | null) => {
+        if (!cancelled && typeof d?.voteSkipEnabled === "boolean") {
+          setVoteSkipEnabled(d.voteSkipEnabled);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    jamRoomCode,
+    activeJamTrackId,
+    activeSkipVoteCount,
+    jamSession?.anchorServerTsMs,
+    effectiveCompanionBase,
+    jamParticipantToken,
+    guestJamToken,
+  ]);
+
+  // Fetch synced lyrics whenever active Jam track or room changes
+  useEffect(() => {
+    if (IS_GAMIFY_LITE || !jamRoomCode || !effectiveCompanionBase) return;
+    const token = jamParticipantToken || guestJamToken;
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    const headers: Record<string, string> = token ? { "X-Jam-Token": token } : {};
+    let cancelled = false;
+
+    if (!activeJamTrackId) {
+      setJamLyrics([]);
+      setJamLyricsSynced(false);
+      return;
+    }
+
+    setLoadingLyrics(true);
+    void fetch(
+      `${effectiveCompanionBase}/api/v1/jam/${encodeURIComponent(jamRoomCode)}/lyrics${qs}`,
+      { headers }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { synced?: boolean; lines?: JamLyricLine[] } | null) => {
+        if (cancelled) return;
+        setJamLyrics(Array.isArray(d?.lines) ? d!.lines : []);
+        setJamLyricsSynced(Boolean(d?.synced));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setJamLyrics([]);
+          setJamLyricsSynced(false);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLyrics(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [jamRoomCode, activeJamTrackId, effectiveCompanionBase, jamParticipantToken, guestJamToken]);
 
   // Synced Listening audio playback (strictly disabled in Party Remote mode)
   const activeStreamUrl = useMemo(() => {
@@ -258,8 +361,6 @@ export function JamGuestView() {
 
   // Guest track search inside active Jam
   useEffect(() => {
-    setYtResults([]);
-    setYtStatusMsg(null);
     if (!jamRoomCode) {
       setSearchResults([]);
       return;
@@ -390,15 +491,6 @@ export function JamGuestView() {
     } finally {
       setLoadingLibAlbumTracks(false);
     }
-  };
-
-  const handleSearchYoutubeFallback = async () => {
-    setYtResults([]);
-    setYtStatusMsg("External media downloaders are disabled in Gamify.");
-  };
-
-  const handleRequestYoutubeSong = async (_match: GuestYoutubeMatch) => {
-    setYtStatusMsg("External media downloaders are disabled in Gamify.");
   };
 
   // Sync guest volume & mute state to the synced <audio> element
@@ -892,27 +984,139 @@ export function JamGuestView() {
 
             {jamSession.currentTrack && (() => {
               const skipVoters = jamSession.skipVoterIds ?? [];
-              const needed = Math.floor(jamSession.participants.length / 2) + 1;
+              const needed = IS_GAMIFY_LITE
+                ? Math.floor(jamSession.participants.length / 2) + 1
+                : computeVoteSkipThreshold(jamSession.participants.length);
               const votedSkip = skipVoters.includes(myParticipantId);
+              const disabled = !canVote || (!IS_GAMIFY_LITE && !voteSkipEnabled);
               return (
-                <button
-                  type="button"
-                  disabled={!canVote}
-                  onClick={() => jamVoteSkip()}
-                  className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-4 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                    votedSkip
-                      ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
-                      : "border-white/15 bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15] hover:text-white"
-                  }`}
-                >
-                  <SkipForward className="h-3.5 w-3.5" />
-                  <span>
-                    {votedSkip ? "Voted to Skip" : "Vote to Skip"} ({skipVoters.length}/{needed})
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="jam-guest-vote-skip-btn"
+                    disabled={disabled}
+                    onClick={() => jamVoteSkip()}
+                    title={!voteSkipEnabled ? "Host disabled vote-to-skip" : "Vote to skip current track (50% threshold)"}
+                    className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-4 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      votedSkip
+                        ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
+                        : "border-white/15 bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15] hover:text-white"
+                    }`}
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                    <span>
+                      {votedSkip ? "Voted Skip" : "Vote Skip"} ({skipVoters.length}/{needed})
+                    </span>
+                  </button>
+                  {!IS_GAMIFY_LITE && (
+                    <button
+                      type="button"
+                      data-testid="jam-guest-lyrics-toggle"
+                      onClick={() => setShowLyrics((v) => !v)}
+                      className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-4 text-xs font-semibold transition ${
+                        showLyrics
+                          ? "border-violet-400/50 bg-violet-500/20 text-violet-100"
+                          : "border-white/15 bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15] hover:text-white"
+                      }`}
+                    >
+                      <Mic2 className="h-3.5 w-3.5" />
+                      <span>Lyrics</span>
+                    </button>
+                  )}
+                </>
               );
             })()}
           </div>
+
+          {/* v2.7.1 Upgrade #21: Beat-Synced Floating Emoji Reactions Bar */}
+          {!IS_GAMIFY_LITE && (
+            <div className="relative mt-4 flex w-full max-w-md flex-col items-center gap-2">
+              {jamReactions.length > 0 && (() => {
+                const livePosMs = computeJamPlaybackPositionMs(jamSession, clockOffsetMs, nowTick);
+                const pulseScale = computeBeatPulseScale(livePosMs);
+                return (
+                  <div
+                    data-testid="jam-guest-floating-reactions"
+                    aria-live="polite"
+                    className="pointer-events-none flex flex-wrap justify-center gap-1.5"
+                  >
+                    {jamReactions.slice(-6).map((rx) => (
+                      <span
+                        key={rx.id}
+                        style={{ transform: `scale(${pulseScale})` }}
+                        className="inline-flex items-center gap-1 rounded-full border border-violet-400/30 bg-violet-500/20 px-2.5 py-0.5 text-xs text-violet-100 shadow-lg backdrop-blur-md transition-transform duration-150"
+                      >
+                        <span className="text-sm">{rx.emoji}</span>
+                        <span className="max-w-[72px] truncate text-[10px] text-violet-200">
+                          {rx.displayName || "Guest"}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                );
+              })()}
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {(["🔥", "❤️", "🙌", "🤯", "🕺", "🎵"] as const).map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => sendJamReaction(emoji)}
+                    aria-label={`React with ${emoji}`}
+                    className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-sm transition hover:scale-110 hover:border-violet-400/40 hover:bg-violet-500/20 active:scale-95"
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* v2.7.1 Upgrade #21: Clock-Synced Guest Lyrics Drawer */}
+          {!IS_GAMIFY_LITE && showLyrics && jamSession.currentTrack && (() => {
+            const livePosMs = computeJamPlaybackPositionMs(jamSession, clockOffsetMs, nowTick);
+            const activeIdx = jamLyricsSynced
+              ? findActiveJamLyricIndex(jamLyrics, livePosMs)
+              : -1;
+            const visibleSlice =
+              activeIdx >= 0
+                ? jamLyrics.slice(Math.max(0, activeIdx - 1), activeIdx + 4)
+                : jamLyrics.slice(0, 6);
+            return (
+              <div
+                data-testid="jam-guest-lyrics-panel"
+                className="mt-4 w-full max-w-md rounded-2xl border border-white/10 bg-black/35 p-3.5 text-center backdrop-blur-xl"
+              >
+                <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  <span>{jamLyricsSynced ? "Synced Lyrics" : "Lyrics"}</span>
+                  {loadingLyrics && <Loader2 className="h-3 w-3 animate-spin text-violet-400" />}
+                </div>
+                {visibleSlice.length === 0 ? (
+                  <p className="py-2 text-xs text-zinc-400">
+                    {loadingLyrics ? "Loading lyrics…" : "No synced lyrics available for this track."}
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {visibleSlice.map((line, i) => {
+                      const realIdx = activeIdx >= 0 ? Math.max(0, activeIdx - 1) + i : i;
+                      const isActive = jamLyricsSynced && realIdx === activeIdx;
+                      return (
+                        <p
+                          key={`${line.timeMs}-${realIdx}`}
+                          className={`transition-all duration-200 ${
+                            isActive
+                              ? "text-sm font-bold text-white"
+                              : "text-xs text-zinc-400/80"
+                          }`}
+                        >
+                          {line.text}
+                        </p>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           {/* Synced Listening Volume Slider (hidden in Party Remote mode) */}
           {!jamSession.partyRemoteOnly && (
             <div className="mt-5 flex w-full max-w-[240px] items-center gap-2.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 py-1.5 backdrop-blur-md">
@@ -1025,77 +1229,8 @@ export function JamGuestView() {
                           Searching…
                         </div>
                       ) : searchResults.length === 0 ? (
-                        <div className="space-y-2.5 py-3 text-center">
-                          <div className="text-xs text-zinc-400">
-                            No matching tracks in library.
-                          </div>
-                          {ytResults.length === 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleSearchYoutubeFallback()}
-                              disabled={ytSearching}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/35 bg-rose-500/15 px-3.5 py-1.5 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
-                            >
-                              {ytSearching ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Youtube className="h-3.5 w-3.5" />
-                              )}
-                              {ytSearching
-                                ? "Searching YouTube Music…"
-                                : `Search YouTube Music for "${searchQuery.trim()}"`}
-                            </button>
-                          ) : (
-                            <div className="space-y-1 text-left">
-                              <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-rose-300">
-                                YouTube Music Results
-                              </div>
-                              {ytResults.map((yt) => {
-                                const state = ytRequestedUrls[yt.url];
-                                return (
-                                  <div
-                                    key={yt.url}
-                                    className="flex items-center gap-2 rounded-xl px-2 py-1.5 hover:bg-white/[0.06]"
-                                  >
-                                    {yt.thumbnail && (
-                                      <img
-                                        src={yt.thumbnail}
-                                        alt={yt.title}
-                                        className="h-8 w-8 shrink-0 rounded-lg object-cover"
-                                      />
-                                    )}
-                                    <div className="min-w-0 flex-1">
-                                      <div className="truncate text-xs font-medium text-white">
-                                        {yt.title}
-                                      </div>
-                                      <div className="truncate text-[10px] text-zinc-400">
-                                        {yt.uploader || "YouTube Music"}
-                                        {yt.durationSec
-                                          ? ` · ${formatDuration(yt.durationSec)}`
-                                          : ""}
-                                      </div>
-                                    </div>
-                                    <button
-                                      type="button"
-                                      disabled={Boolean(state)}
-                                      onClick={() => void handleRequestYoutubeSong(yt)}
-                                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-rose-600 px-2.5 text-[11px] font-semibold text-white transition hover:bg-rose-500 disabled:bg-emerald-600/80"
-                                    >
-                                      {state === "downloading" ? (
-                                        <Loader2 className="h-3 w-3 animate-spin" />
-                                      ) : (
-                                        <Download className="h-3 w-3" />
-                                      )}
-                                      {state === "done" ? "Queued" : "Add"}
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                          {ytStatusMsg && (
-                            <p className="px-2 text-[11px] text-emerald-300">{ytStatusMsg}</p>
-                          )}
+                        <div className="py-3 text-center text-xs text-zinc-400">
+                          No matching tracks in library.
                         </div>
                       ) : (
                         searchResults.map((tr) => (

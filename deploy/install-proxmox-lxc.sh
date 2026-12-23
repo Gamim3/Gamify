@@ -43,7 +43,7 @@ CORES="${CORES:-2}"
 read -r -p "Disk size in GB [12]: " DISK_GB
 DISK_GB="${DISK_GB:-12}"
 
-read -r -p "Navidrome URL (e.g. http://192.168.0.106:4533): " NAVIDROME_URL
+read -r -p "Navidrome URL (e.g. http://192.168.1.50:4533): " NAVIDROME_URL
 NAVIDROME_URL="${NAVIDROME_URL:-http://127.0.0.1:4533}"
 
 read -r -p "Public URL if behind reverse proxy (optional, e.g. https://music.example.com): " PUBLIC_URL
@@ -110,7 +110,7 @@ apt-get install -y --no-install-recommends \
 # Install Node 22 + pnpm
 curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
 apt-get install -y nodejs
-corepack enable && corepack prepare pnpm@latest --activate
+corepack enable && corepack prepare pnpm@12.22.0 --activate
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -135,15 +135,30 @@ cp -r apps/web/dist/* /var/www/emify/
 cargo build --release -p emify-companion
 install -m 0755 target/release/emify-companion /usr/local/bin/emify-companion
 
-cat > /etc/emify-companion.env <<ENV_EOF
-EMIFY_BIND=127.0.0.1:4534
-NAVIDROME_URL=${NAVIDROME_URL}
-MUSIC_DIR=/music
-DATA_DIR=/var/lib/emify-companion
-EMIFY_PUBLIC_URL=${PUBLIC_URL}
-EMIFY_ALLOWED_ORIGINS=${PUBLIC_URL}
-EMIFY_SHARE_SECRET=${SHARE_SECRET}
+useradd --system --no-create-home --shell /usr/sbin/nologin emify || true
+chown -R emify:emify /var/lib/emify-companion
+chmod 700 /var/lib/emify-companion
+
+env_escape() {
+  local v="$1"
+  v="${v//\\/\\\\}"
+  v="${v//\"/\\\"}"
+  printf '%s' "${v}"
+}
+
+(
+  umask 077
+  cat > /etc/emify-companion.env <<ENV_EOF
+EMIFY_BIND="127.0.0.1:4534"
+NAVIDROME_URL="$(env_escape "${NAVIDROME_URL}")"
+MUSIC_DIR="/music"
+DATA_DIR="/var/lib/emify-companion"
+EMIFY_PUBLIC_URL="$(env_escape "${PUBLIC_URL}")"
+EMIFY_ALLOWED_ORIGINS="$(env_escape "${PUBLIC_URL}")"
+EMIFY_SHARE_SECRET="$(env_escape "${SHARE_SECRET}")"
 ENV_EOF
+)
+chown emify:emify /etc/emify-companion.env
 chmod 600 /etc/emify-companion.env
 
 cat > /etc/systemd/system/emify-companion.service <<'UNIT_EOF'
@@ -154,10 +169,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=emify
+Group=emify
 EnvironmentFile=/etc/emify-companion.env
 ExecStart=/usr/local/bin/emify-companion
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+# Add /music to ReadWritePaths if using Companion local ingest/tag writes
+ReadWritePaths=/var/lib/emify-companion
 
 [Install]
 WantedBy=multi-user.target
@@ -173,13 +195,20 @@ server {
     server_name _;
     root /var/www/emify;
     index index.html;
-    client_max_body_size 300M;
+    client_max_body_size 16M;
 
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https: http:; connect-src 'self' ws: wss: https: http:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
 
     location = /sw.js {
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https: http:; connect-src 'self' ws: wss: https: http:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
         add_header Cache-Control "no-cache, no-store, must-revalidate";
         try_files \$uri =404;
     }
@@ -205,6 +234,18 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+    }
+
+    location = /api/v1/ingest/upload {
+        client_max_body_size 300M;
+        proxy_pass http://127.0.0.1:4534;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$http_x_forwarded_proto;
         proxy_read_timeout 300s;
     }
 

@@ -1,8 +1,15 @@
 import type { Track } from "../types/music";
 import { sequenceMixWithFlow, type DailyMixCardData } from "./dailyMixEngine";
 import {
+  computeListenerBehaviorProfile,
   computePeriodRecapSummary,
+  filterPlayHistoryByRange,
   getPlayHistory,
+  type BehaviorTrackStat,
+  type DayTypeVibeSummary,
+  type ListenerBehaviorProfile,
+  type MonthlyBehaviorSnapshot,
+  type PlayHistoryEvent,
   type StatsTimeRange,
 } from "./playHistory";
 import { estimateTrackEnergy, isDontRecommendArtist, isDontRecommendTrack } from "./smartQueueEngine";
@@ -589,4 +596,103 @@ export function getOrFreezeLookbackMixesForYear(
       const tb = ARCHIVE_TIER_ORDER[b.lookbackTier ?? "q1"] ?? 0;
       return tb - ta;
     });
+}
+
+export interface LookbackBehaviorInsights {
+  profile: ListenerBehaviorProfile;
+  hasBehaviorData: boolean;
+  weekdayVsWeekend: {
+    weekday: DayTypeVibeSummary;
+    weekend: DayTypeVibeSummary;
+    energyDelta: number;
+    bpmDelta: number | null;
+    peakDayName: string | null;
+    summary: string;
+  };
+  monthlyDrift: MonthlyBehaviorSnapshot[];
+  driftSummary: string;
+  mostFinished: BehaviorTrackStat[];
+  mostSkipped: BehaviorTrackStat[];
+}
+
+/**
+ * Computes Lookback behavior insights (Weekday vs. Weekend Vibe, Monthly Taste Drift,
+ * and Most Finished vs. Most Skipped) from timestamped play history for the given period.
+ */
+export function buildLookbackBehaviorInsights(
+  period: "month" | "season" | "year" | "all",
+  explicitNow?: Date,
+  explicitHistory?: readonly PlayHistoryEvent[]
+): LookbackBehaviorInsights {
+  const now = resolveEffectiveDate(explicitNow);
+  const nowMs = now.getTime();
+  const range: StatsTimeRange =
+    period === "month"
+      ? "30d"
+      : period === "season"
+        ? "season"
+        : period === "year"
+          ? "year"
+          : "all";
+
+  const rawHistory = explicitHistory ? [...explicitHistory] : getPlayHistory();
+  const filtered = filterPlayHistoryByRange(rawHistory, range, nowMs);
+  const profile = computeListenerBehaviorProfile(filtered, now);
+  const { weekday, weekend, energyDelta, bpmDelta } = profile.weekdayVsWeekend;
+
+  let summary = "Listen across weekdays and weekends to unlock your vibe split.";
+  if (weekday.plays > 0 && weekend.plays > 0) {
+    if (energyDelta >= 6) {
+      summary = `Weekends run +${energyDelta}% higher energy than weekdays.`;
+    } else if (energyDelta <= -6) {
+      summary = `Weekdays run +${Math.abs(energyDelta)}% higher energy than weekends.`;
+    } else {
+      summary = "Consistent energy across weekdays and weekends.";
+    }
+  } else if (weekday.plays > 0) {
+    summary = `Weekday listener · ${weekday.topGenres[0] ?? "Mixed"} leads at ${weekday.avgEnergy}% energy.`;
+  } else if (weekend.plays > 0) {
+    summary = `Weekend listener · ${weekend.topGenres[0] ?? "Mixed"} leads at ${weekend.avgEnergy}% energy.`;
+  }
+
+  const monthlyDrift = profile.monthlySnapshots.slice(-6);
+  let driftSummary = "Build multi-month listening history to track your taste drift.";
+  if (monthlyDrift.length >= 2) {
+    const first = monthlyDrift[0];
+    const last = monthlyDrift[monthlyDrift.length - 1];
+    const eDelta = last.avgEnergy - first.avgEnergy;
+    const ePart =
+      Math.abs(eDelta) >= 4
+        ? ` (${eDelta > 0 ? "+" : ""}${eDelta}% energy)`
+        : " (steady energy)";
+    if (first.topGenre && last.topGenre && first.topGenre !== last.topGenre) {
+      driftSummary = `Drifted from ${first.topGenre} to ${last.topGenre}${ePart}.`;
+    } else if (last.topGenre) {
+      driftSummary = `Anchored in ${last.topGenre}${ePart}.`;
+    } else {
+      driftSummary = `${first.label} → ${last.label}${ePart}.`;
+    }
+  } else if (monthlyDrift.length === 1) {
+    const only = monthlyDrift[0];
+    driftSummary = only.obsessionArtist
+      ? `${only.label}: obsessed with ${only.obsessionArtist.name}${only.topGenre ? ` (${only.topGenre})` : ""}.`
+      : `${only.label}: ${only.topGenre ?? "Eclectic"} at ${only.avgEnergy}% energy.`;
+  }
+
+  return {
+    profile,
+    hasBehaviorData: profile.totalEvents > 0,
+    weekdayVsWeekend: {
+      weekday,
+      weekend,
+      energyDelta,
+      bpmDelta,
+      peakDayName: profile.peakDayOfWeek?.dayName ?? null,
+      summary,
+    },
+    monthlyDrift,
+    driftSummary,
+    mostFinished: profile.mostFinished.slice(0, 3),
+    mostSkipped: profile.mostSkipped.slice(0, 3),
+  };
 }

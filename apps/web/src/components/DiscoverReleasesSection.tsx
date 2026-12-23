@@ -1,48 +1,110 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
   CheckCircle2,
-  CloudDownload,
   ExternalLink,
   Heart,
-  Link2,
   Loader2,
   Music2,
   Play,
+  Plug,
   RefreshCw,
   Search,
   ShoppingBag,
   Sparkles,
-  Tag,
   X,
-  Youtube,
 } from "lucide-react";
-import { writeTrackTagsRemote } from "../lib/libraryTools";
+import {
+  gamifyPluginRegistry,
+  type GamifyPluginAction,
+  type GamifyPluginManifest,
+} from "../lib/pluginRegistry";
+import { invokePluginSidecar } from "../lib/pluginSidecarClient";
 import { getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
-import type { MoodFilter, Track } from "../types/music";
+import type { Album, Track } from "../types/music";
 
 export const DISCOVER_LINKS_STORAGE_KEY = "gamify_discover_links_v1";
-const RELEASES_CACHE_KEY = "gamify_discover_releases_cache_v4";
-const RECS_CACHE_KEY = "gamify_discover_recs_cache_v2";
-const TAG_OVERRIDES_STORAGE_KEY = "gamify_tag_overrides_v1";
+const RELEASES_CACHE_KEY = "gamify_discover_releases_cache_v7";
+const RECS_CACHE_KEY = "gamify_discover_recs_cache_v5";
+const DOWNLOADED_RELEASES_KEY = "gamify_discover_downloaded_v1";
 const CACHE_TTL_MS = 30 * 60 * 1000;
+const DEGRADED_CACHE_TTL_MS = 2 * 60 * 1000;
+const DOWNLOADED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-type TrackMood = Exclude<MoodFilter, "All">;
+interface PersistedDownloadEntry {
+  status: "loading" | "queued" | "ready";
+  resolvedUrl?: string;
+  artist?: string;
+  title?: string;
+  ts?: number;
+}
 
-function inferMoodFromGenre(genre?: string): TrackMood | undefined {
-  if (!genre) return undefined;
-  const g = genre.toLowerCase();
-  if (/ambient|chill|lo-?fi|acoustic|classical|folk|ballad|sleep|new age/.test(g)) return "Relax";
-  if (/soundtrack|vgm|video game|instrumental|orchestral|score|post-rock|study/.test(g)) return "Focus";
-  if (/jazz|downtempo|synthwave|r&b|soul|vaporwave|trip-hop|lounge|blues/.test(g)) return "Late Night";
-  if (/metal|punk|hardcore|drum.*bass|dnb|techno|dubstep|phonk|workout/.test(g)) return "Workout";
-  if (/pop|rock|electronic|dance|electro|j-?pop|anime|vocaloid|indie|hip-?hop|rap|house/.test(g)) return "Energize";
-  return undefined;
+function readPersistedDownloads(): Record<string, PersistedDownloadEntry> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(DOWNLOADED_RELEASES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PersistedDownloadEntry>;
+    const now = Date.now();
+    const out: Record<string, PersistedDownloadEntry> = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (!v || v.status === "loading") continue;
+      if (v.ts && now - v.ts > DOWNLOADED_TTL_MS) continue;
+      out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedDownloads(map: Record<string, PersistedDownloadEntry>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const clean: Record<string, PersistedDownloadEntry> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v.status === "queued" || v.status === "ready") {
+        clean[k] = v;
+      }
+    }
+    window.localStorage.setItem(DOWNLOADED_RELEASES_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function splitArtistTokens(artist: string | undefined): string[] {
+  return (artist || "")
+    .split(/\s*(?:,|&|;|\/|\bfeat\.?|\bft\.?|\bfeaturing\b|×|\bx\b)\s*/i)
+    .map((a) => normalizeText(a))
+    .filter((a) => a.length >= 2);
+}
+
+const VARIOUS_ARTISTS_RE =
+  /^(various\s+artists?|v\.?\s*a\.?|compilation|dj\s+mix|unknown\s+artist|soundtrack)$/i;
+
+const COLLECTOR_SPAM_TITLE_RE =
+  /\b(greatest\s+hits|best\s+of|top\s+\d+|hits\s+20\d{2}|20\d{2}\s+hits|anthology|collector'?s?\s+(edition|box|series)|compilation|playlist|non-?stop\s+mix|megamix|traxxx|party\s+hits|club\s+hits|dance\s+hits|100%\s+\w+|box\s+set|complete\s+collection|the\s+very\s+best|essential\s+collection|hits,?\s+vol\.?)\b/i;
+
+function isCompilationOrCollectorSpam(
+  artist: string,
+  title: string,
+  secondaryTypes?: string[]
+): boolean {
+  const cleanArtist = (artist || "").trim();
+  if (!cleanArtist || VARIOUS_ARTISTS_RE.test(cleanArtist)) return true;
+  if (COLLECTOR_SPAM_TITLE_RE.test(title || "")) return true;
+  if (Array.isArray(secondaryTypes) && secondaryTypes.length > 0) {
+    const blocked = new Set(["compilation", "dj-mix", "mixtape/street"]);
+    if (secondaryTypes.some((t) => blocked.has(String(t || "").toLowerCase()))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface DiscoverLinksState {
@@ -111,6 +173,7 @@ function normalizeText(value: string): string {
   return value
     .toLowerCase()
     .replace(/\(.*?\)|\[.*?\]/g, "")
+    .replace(/\s*[-–—]\s*(single|ep|topic)\s*$/i, "")
     .replace(/[^a-z0-9\p{L}\p{N}]+/gu, " ")
     .trim();
 }
@@ -123,45 +186,142 @@ function buildYoutubeSearchUrl(artist: string, title: string): string {
   return `https://music.youtube.com/search?q=${encodeURIComponent(`${artist} ${title}`.trim())}`;
 }
 
-function formatReleaseDateLabel(isoDate: string): string {
+const NOISE_GENRE_TAGS = new Set([
+  "music",
+  "seen live",
+  "video game as artist",
+  "various",
+  "various artists",
+  "other",
+  "unknown",
+  "unknown genre",
+  "all",
+  "english",
+  "japanese",
+  "asian music",
+  "hololive",
+  "vtuber",
+  "favorites",
+  "favourite",
+]);
+
+const CANONICAL_GENRE_MAP: Record<string, string> = {
+  "bandes originales de films": "Soundtrack",
+  "original soundtrack": "Soundtrack",
+  "film soundtrack": "Soundtrack",
+  "ost": "Soundtrack",
+  "soundtrack": "Soundtrack",
+  "vgm": "Video Game",
+  "video game music": "Video Game",
+  "video game": "Video Game",
+  "j-pop": "J-Pop",
+  "jpop": "J-Pop",
+  "j-rock": "J-Rock",
+  "jrock": "J-Rock",
+  "k-pop": "K-Pop",
+  "kpop": "K-Pop",
+  "c-pop": "C-Pop",
+  "cpop": "C-Pop",
+  "r&b": "R&B",
+  "rnb": "R&B",
+  "r&b/soul": "R&B",
+  "dark r&b": "Dark R&B",
+  "hip hop": "Hip-Hop",
+  "hip-hop": "Hip-Hop",
+  "hip-hop/rap": "Hip-Hop",
+  "rap": "Hip-Hop",
+  "edm": "EDM",
+  "dnb": "Drum & Bass",
+  "drum and bass": "Drum & Bass",
+  "drum & bass": "Drum & Bass",
+  "lo-fi": "Lo-Fi",
+  "lofi": "Lo-Fi",
+  "indie pop": "Indie Pop",
+  "indie rock": "Indie Rock",
+  "alt rock": "Alternative Rock",
+  "alternative rock": "Alternative Rock",
+  "synthpop": "Synth-Pop",
+  "synth-pop": "Synth-Pop",
+  "psychedelic rock": "Psychedelic Rock",
+  "electronic": "Electronic",
+  "alternative": "Alternative",
+  "anime": "Anime",
+  "pop": "Pop",
+  "rock": "Rock",
+  "metal": "Metal",
+  "jazz": "Jazz",
+  "classical": "Classical",
+  "folk": "Folk",
+  "indie": "Indie",
+};
+
+export function normalizeReleaseGenre(raw: string | undefined | null): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/\s+/g, " ");
+  if (!cleaned) return undefined;
+  const lower = cleaned.toLowerCase();
+  if (NOISE_GENRE_TAGS.has(lower)) return undefined;
+  const mapped = CANONICAL_GENRE_MAP[lower];
+  if (mapped) return mapped;
+  return cleaned
+    .split(" ")
+    .map((word) => (word.length > 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word))
+    .join(" ");
+}
+
+export function isUpcomingRelease(isoDate: string, nowMs = Date.now()): boolean {
+  if (!isoDate) return false;
+  const ts = Date.parse(isoDate);
+  if (!Number.isFinite(ts)) return false;
+  return ts - nowMs > 43_200_000;
+}
+
+export function sortNewReleases<T extends Pick<DetectedRelease, "releaseDate" | "matchedFavoriteArtist">>(
+  items: T[],
+  sortOrder: "newest" | "favorites" = "newest",
+  nowMs = Date.now()
+): T[] {
+  return [...items].sort((a, b) => {
+    const aUpcoming = isUpcomingRelease(a.releaseDate, nowMs);
+    const bUpcoming = isUpcomingRelease(b.releaseDate, nowMs);
+    // Keep already-released music cleanly ahead of upcoming/future pre-releases
+    if (aUpcoming !== bUpcoming) return aUpcoming ? 1 : -1;
+    const aTs = Date.parse(a.releaseDate) || 0;
+    const bTs = Date.parse(b.releaseDate) || 0;
+    if (aUpcoming && bUpcoming) {
+      // Upcoming releases: soonest release date first
+      if (aTs !== bTs) return aTs - bTs;
+      return Number(b.matchedFavoriteArtist) - Number(a.matchedFavoriteArtist);
+    }
+    if (sortOrder === "favorites" && a.matchedFavoriteArtist !== b.matchedFavoriteArtist) {
+      return a.matchedFavoriteArtist ? -1 : 1;
+    }
+    if (aTs !== bTs) return bTs - aTs;
+    if (a.matchedFavoriteArtist !== b.matchedFavoriteArtist) {
+      return a.matchedFavoriteArtist ? -1 : 1;
+    }
+    return 0;
+  });
+}
+
+export function formatReleaseDateLabel(isoDate: string, nowMs = Date.now()): string {
   if (!isoDate) return "Recent";
   const ts = Date.parse(isoDate);
   if (!Number.isFinite(ts)) return isoDate;
-  const diffDays = Math.round((Date.now() - ts) / 86_400_000);
+  const diffDays = Math.round((nowMs - ts) / 86_400_000);
   if (diffDays < 0) {
     return `In ${Math.abs(diffDays)}d`;
   }
   if (diffDays === 0) return "Today";
   if (diffDays === 1) return "Yesterday";
   if (diffDays <= 14) return `${diffDays}d ago`;
-  return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-}
-
-async function waitForNavidromeScanAndResync(
-  resyncLibrary: (opts?: { fullScan?: boolean; triggerServerScan?: boolean }) => Promise<void>,
-  maxWaitMs = 12_000,
-  onStage?: (stage: "scanning" | "done") => void
-): Promise<void> {
-  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  onStage?.("scanning");
-  const deadline = Date.now() + maxWaitMs;
-  await sleep(Math.min(600, maxWaitMs));
-  const client = getActiveSubsonicClient();
-  if (client) {
-    while (true) {
-      try {
-        const status = await client.getScanStatus();
-        if (!status.scanning) break;
-      } catch {
-        break;
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await sleep(Math.min(800, remaining));
-    }
+  const d = new Date(ts);
+  const currentYear = new Date(nowMs).getFullYear();
+  if (d.getFullYear() === currentYear) {
+    return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
   }
-  await resyncLibrary({ triggerServerScan: false });
-  onStage?.("done");
+  const shortYear = String(d.getFullYear()).slice(-2);
+  return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })} '${shortYear}`;
 }
 
 export interface DiscoverReleasesSectionProps {
@@ -170,60 +330,52 @@ export interface DiscoverReleasesSectionProps {
   expanded?: boolean;
   onOpenMore?: () => void;
   onBack?: () => void;
+  initialReleases?: DetectedRelease[];
 }
 
 export function DiscoverReleasesSection({
-  format: externalFormat,
-  onFormatChange,
   expanded = false,
   onOpenMore,
   onBack,
+  initialReleases,
 }: DiscoverReleasesSectionProps) {
   const tracks = useEmifyStore((s) => s.tracks);
   const albums = useEmifyStore((s) => s.albums);
   const artists = useEmifyStore((s) => s.artists);
-  const ingestJobs = useEmifyStore((s) => s.ingestJobs);
   const serverConfig = useEmifyStore((s) => s.serverConfig);
-  const companionConnected = useEmifyStore((s) => s.companionConnected);
-  const queueYoutubeIngest = useEmifyStore((s) => s.queueYoutubeIngest);
   const playTrack = useEmifyStore((s) => s.playTrack);
-  const resyncLibrary = useEmifyStore((s) => s.resyncLibrary);
+  const openAlbum = useEmifyStore((s) => s.openAlbum);
 
   const [links, setLinks] = useState<DiscoverLinksState>(() => readDiscoverLinks());
   const [lbInput, setLbInput] = useState(links.listenbrainzUser);
   const [editingLb, setEditingLb] = useState(!links.listenbrainzUser);
-  const [ytInput, setYtInput] = useState(links.youtubeChannelUrl);
-  const [editingYt, setEditingYt] = useState(false);
-
-  const [internalFormat, setInternalFormat] = useState<DownloadFormat>("opus");
-  const downloadFormat = externalFormat ?? internalFormat;
-  const setDownloadFormat = (fmt: DownloadFormat) => {
-    setInternalFormat(fmt);
-    onFormatChange?.(fmt);
-  };
 
   const [starredArtistNames, setStarredArtistNames] = useState<string[]>([]);
-  const [releases, setReleases] = useState<DetectedRelease[]>([]);
+  const [releases, setReleases] = useState<DetectedRelease[]>(() => initialReleases ?? []);
   const [recommendedReleases, setRecommendedReleases] = useState<DetectedRelease[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingRecs, setLoadingRecs] = useState(false);
   const [catalogMode, setCatalogMode] = useState<"new" | "recommended">("new");
-  const [filterMode, setFilterMode] = useState<"all" | "missing" | "listenbrainz" | "favorites">("all");
+  const [filterMode, setFilterMode] = useState<"all" | "missing" | "listenbrainz" | "favorites" | "upcoming">("all");
+  const [sortOrder, setSortOrder] = useState<"newest" | "favorites">("newest");
   const [genreFilter, setGenreFilter] = useState<string>("All");
   const [searchText, setSearchText] = useState("");
   const [visibleCount, setVisibleCount] = useState(32);
+  const releasesCountRef = useRef(releases.length);
+  releasesCountRef.current = releases.length;
+  const recsCountRef = useRef(recommendedReleases.length);
+  recsCountRef.current = recommendedReleases.length;
   const [downloadingIds, setDownloadingIds] = useState<
-    Record<string, { status: "loading" | "queued" | "ready"; resolvedUrl?: string }>
-  >({});
+    Record<string, PersistedDownloadEntry>
+  >(() => readPersistedDownloads());
+
+  useEffect(() => {
+    writePersistedDownloads(downloadingIds);
+  }, [downloadingIds]);
   const [playingId, setPlayingId] = useState<string | null>(null);
-  const [updatedReleaseIds, setUpdatedReleaseIds] = useState<Record<string, boolean>>({});
-  const [updatingReleaseIds, setUpdatingReleaseIds] = useState<Record<string, boolean>>({});
-  const [tagSyncStatus, setTagSyncStatus] = useState<{
-    releaseTitle: string;
-    stage: "writing" | "scanning" | "done";
-  } | null>(null);
-  const [tagErrors, setTagErrors] = useState<string[]>([]);
-  const [syncingYoutubeLink, setSyncingYoutubeLink] = useState(false);
+  const [enrichedCovers, setEnrichedCovers] = useState<Record<string, string>>({});
+  const [failedCoverUrls, setFailedCoverUrls] = useState<Record<string, true>>({});
+  const coverEnrichAttemptedRef = useRef<Set<string>>(new Set());
 
   // 1. Collect favorited artists from Navidrome getStarred2() + starred tracks
   useEffect(() => {
@@ -319,6 +471,13 @@ export function DiscoverReleasesSection({
   }, [albums, tracks]);
 
   // 2. Fetch releases from ListenBrainz + Favorited Artists (iTunes catalog)
+  const artistSig = useMemo(
+    () => favoriteArtists.names.slice(0, 10).join("|"),
+    [favoriteArtists.names]
+  );
+  const lastFetchedReleasesSigRef = useRef<string>("");
+  const lastFetchedRecsSigRef = useRef<string>("");
+
   const fetchReleases = useCallback(
     async (forceRefresh = false) => {
       if (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent)) return;
@@ -331,12 +490,20 @@ export function DiscoverReleasesSection({
             const parsed = JSON.parse(cachedRaw) as {
               sig: string;
               ts: number;
+              degraded?: boolean;
               items: DetectedRelease[];
             };
-            if (parsed.sig === cacheSig && Date.now() - parsed.ts < CACHE_TTL_MS && Array.isArray(parsed.items)) {
+            const ttl = parsed.degraded ? DEGRADED_CACHE_TTL_MS : CACHE_TTL_MS;
+            if (
+              parsed.sig === cacheSig &&
+              Date.now() - parsed.ts < ttl &&
+              Array.isArray(parsed.items) &&
+              parsed.items.length > 0
+            ) {
               setReleases(
                 parsed.items.map((r) => ({
                   ...r,
+                  genre: normalizeReleaseGenre(r.genre) || artistGenreMap.get(normalizeText(r.artist)),
                   inLibrary: ownedAlbumKeys.has(`${normalizeText(r.artist)}::${normalizeText(r.title)}`),
                 }))
               );
@@ -348,8 +515,9 @@ export function DiscoverReleasesSection({
         }
       }
 
-      setLoading(true);
+      setLoading((prev) => prev || releasesCountRef.current === 0);
       const found: DetectedRelease[] = [];
+      let lbFailed = false;
 
       // A) ListenBrainz Fresh Releases (if username linked)
       if (links.listenbrainzUser.trim()) {
@@ -366,6 +534,8 @@ export function DiscoverReleasesSection({
                   release_name?: string;
                   release_date?: string;
                   release_group_primary_type?: string;
+                  release_group_secondary_type?: string;
+                  release_group_secondary_types?: string[];
                   release_mbid?: string;
                   release_tags?: string[];
                   caa_id?: number;
@@ -379,17 +549,25 @@ export function DiscoverReleasesSection({
               const artist = (rel.artist_credit_name || "").trim();
               const title = (rel.release_name || "").trim();
               if (!artist || !title) continue;
+              const secTypes = [
+                ...(Array.isArray(rel.release_group_secondary_types)
+                  ? rel.release_group_secondary_types
+                  : []),
+                ...(rel.release_group_secondary_type ? [rel.release_group_secondary_type] : []),
+              ];
+              if (isCompilationOrCollectorSpam(artist, title, secTypes)) continue;
+              // Only use Cover Art Archive when ListenBrainz confirms a real caa_id exists;
+              // guessing /front-500 without caa_id causes 404s and blank covers on boot.
               const coverUrl =
                 rel.caa_id && rel.caa_release_mbid
                   ? `https://coverartarchive.org/release/${rel.caa_release_mbid}/${rel.caa_id}-500.jpg`
-                  : rel.release_mbid
-                    ? `https://coverartarchive.org/release/${rel.release_mbid}/front-500`
-                    : undefined;
+                  : undefined;
               const matchedFav = favNormalizedSet.has(normalizeText(artist));
-              const rawTag = rel.release_tags?.[0]?.trim();
+              const lbGenre = (rel.release_tags ?? [])
+                .map((t) => normalizeReleaseGenre(t))
+                .find((g): g is string => Boolean(g));
               const genre =
-                (rawTag ? rawTag.charAt(0).toUpperCase() + rawTag.slice(1) : undefined) ||
-                artistGenreMap.get(normalizeText(artist));
+                lbGenre || normalizeReleaseGenre(artistGenreMap.get(normalizeText(artist)));
               found.push({
                 id: `lb-${rel.release_mbid || `${artist}-${title}`}`,
                 title,
@@ -408,84 +586,103 @@ export function DiscoverReleasesSection({
                   : undefined,
               });
             }
+          } else {
+            lbFailed = true;
           }
         } catch {
+          lbFailed = true;
           // ListenBrainz unavailable; continue with artist radar
         }
       }
 
-      // B) Favorited Artists Release Radar via iTunes Search API (top 14 favorited artists)
+      // B) Favorited Artists Release Radar via iTunes Search API (paced batches of 3 to avoid Apple 403/429 bursts)
       const artistsToScan = favoriteArtists.names.slice(0, 14);
       const cutoffTs = Date.now() - 365 * 86_400_000;
-      const artistResults = await Promise.allSettled(
-        artistsToScan.map(async (artistName) => {
-          const res = await fetch(
-            `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=album&attribute=artistTerm&limit=8`
-          );
-          if (!res.ok) return [] as DetectedRelease[];
-          const json = (await res.json()) as {
-            results?: Array<{
-              collectionId?: number;
-              artistName?: string;
-              collectionName?: string;
-              releaseDate?: string;
-              artworkUrl100?: string;
-              primaryGenreName?: string;
-              trackCount?: number;
-            }>;
-          };
-          const normTarget = normalizeText(artistName);
-          const items: DetectedRelease[] = [];
-          for (const item of json.results ?? []) {
-            const aName = (item.artistName || "").trim();
-            const title = (item.collectionName || "").trim();
-            if (!aName || !title) continue;
-            // Ensure artist actually matches the favorited artist
-            const normA = normalizeText(aName);
-            if (normA !== normTarget && !normA.includes(normTarget) && !normTarget.includes(normA)) {
-              continue;
+      let failedArtistCalls = 0;
+      const ITUNES_BATCH_SIZE = 3;
+      for (let i = 0; i < artistsToScan.length; i += ITUNES_BATCH_SIZE) {
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 180));
+        }
+        const batch = artistsToScan.slice(i, i + ITUNES_BATCH_SIZE);
+        const batchResults = await Promise.allSettled(
+          batch.map(async (artistName) => {
+            const res = await fetch(
+              `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=album&attribute=artistTerm&limit=8`
+            );
+            if (!res.ok) {
+              throw new Error(`iTunes HTTP ${res.status}`);
             }
-            const iso = item.releaseDate ? item.releaseDate.slice(0, 10) : "";
-            const ts = iso ? Date.parse(iso) : 0;
-            if (!ts || ts < cutoffTs) continue;
-            const releaseType =
-              (item.trackCount ?? 0) <= 2
-                ? "Single"
-                : (item.trackCount ?? 0) <= 6
-                  ? "EP"
-                  : "Album";
-            const genre =
-              item.primaryGenreName?.trim() || artistGenreMap.get(normA) || artistGenreMap.get(normTarget);
-            items.push({
-              id: `itunes-${item.collectionId || `${aName}-${title}`}`,
-              title: title.replace(/\s*-\s*(Single|EP)$/i, "").trim(),
-              artist: aName,
-              releaseDate: iso,
-              releaseType,
-              genre,
-              coverUrl: item.artworkUrl100
-                ? item.artworkUrl100.replace("100x100bb", "500x500bb")
-                : undefined,
-              source: "fav_artist",
-              matchedFavoriteArtist: true,
-              inLibrary: ownedAlbumKeys.has(`${normalizeText(aName)}::${normalizeText(title)}`),
-              qobuzUrl: buildQobuzUrl(aName, title),
-              youtubeSearchUrl: buildYoutubeSearchUrl(aName, title),
-            });
-          }
-          return items;
-        })
-      );
+            const json = (await res.json()) as {
+              results?: Array<{
+                collectionId?: number;
+                artistName?: string;
+                collectionName?: string;
+                releaseDate?: string;
+                artworkUrl100?: string;
+                primaryGenreName?: string;
+                trackCount?: number;
+              }>;
+            };
+            const normTarget = normalizeText(artistName);
+            const items: DetectedRelease[] = [];
+            for (const item of json.results ?? []) {
+              const aName = (item.artistName || "").trim();
+              const title = (item.collectionName || "").trim();
+              if (!aName || !title) continue;
+              if (isCompilationOrCollectorSpam(aName, title)) continue;
+              // Ensure artist actually matches the favorited artist
+              const normA = normalizeText(aName);
+              if (normA !== normTarget && !normA.includes(normTarget) && !normTarget.includes(normA)) {
+                continue;
+              }
+              const iso = item.releaseDate ? item.releaseDate.slice(0, 10) : "";
+              const ts = iso ? Date.parse(iso) : 0;
+              if (!ts || ts < cutoffTs) continue;
+              const releaseType =
+                (item.trackCount ?? 0) <= 2
+                  ? "Single"
+                  : (item.trackCount ?? 0) <= 6
+                    ? "EP"
+                    : "Album";
+              const genre =
+                normalizeReleaseGenre(item.primaryGenreName) ||
+                normalizeReleaseGenre(artistGenreMap.get(normA)) ||
+                normalizeReleaseGenre(artistGenreMap.get(normTarget));
+              items.push({
+                id: `itunes-${item.collectionId || `${aName}-${title}`}`,
+                title: title.replace(/\s*-\s*(Single|EP)$/i, "").trim(),
+                artist: aName,
+                releaseDate: iso,
+                releaseType,
+                genre,
+                coverUrl: item.artworkUrl100
+                  ? item.artworkUrl100.replace("100x100bb", "500x500bb")
+                  : undefined,
+                source: "fav_artist",
+                matchedFavoriteArtist: true,
+                inLibrary: ownedAlbumKeys.has(`${normalizeText(aName)}::${normalizeText(title)}`),
+                qobuzUrl: buildQobuzUrl(aName, title),
+                youtubeSearchUrl: buildYoutubeSearchUrl(aName, title),
+              });
+            }
+            return items;
+          })
+        );
 
-      for (const r of artistResults) {
-        if (r.status === "fulfilled") {
-          found.push(...r.value);
+        for (const r of batchResults) {
+          if (r.status === "fulfilled") {
+            found.push(...r.value);
+          } else {
+            failedArtistCalls += 1;
+          }
         }
       }
 
       // Deduplicate by normalized artist + title, preferring entries with coverUrl & ListenBrainz metadata
       const dedup = new Map<string, DetectedRelease>();
       for (const rel of found) {
+        if (isCompilationOrCollectorSpam(rel.artist, rel.title)) continue;
         const key = `${normalizeText(rel.artist)}::${normalizeText(rel.title)}`;
         const existing = dedup.get(key);
         if (!existing) {
@@ -500,22 +697,22 @@ export function DiscoverReleasesSection({
         }
       }
 
-      const sorted = Array.from(dedup.values()).sort((a, b) => {
-        // Favorited artists newest first
-        if (a.matchedFavoriteArtist !== b.matchedFavoriteArtist) {
-          return a.matchedFavoriteArtist ? -1 : 1;
-        }
-        return (Date.parse(b.releaseDate) || 0) - (Date.parse(a.releaseDate) || 0);
-      });
+      const sorted = sortNewReleases(Array.from(dedup.values()), "newest");
+      const degraded =
+        lbFailed ||
+        (artistsToScan.length > 0 && failedArtistCalls > artistsToScan.length / 2);
 
-      setReleases(sorted);
-      try {
-        window.localStorage.setItem(
-          RELEASES_CACHE_KEY,
-          JSON.stringify({ sig: cacheSig, ts: Date.now(), items: sorted })
-        );
-      } catch {
-        // ignore quota errors
+      // Never wipe an already-populated grid if upstream APIs rate-limit and return 0 items
+      if (sorted.length > 0) {
+        setReleases(sorted);
+        try {
+          window.localStorage.setItem(
+            RELEASES_CACHE_KEY,
+            JSON.stringify({ sig: cacheSig, ts: Date.now(), degraded, items: sorted })
+          );
+        } catch {
+          // ignore quota errors
+        }
       }
       setLoading(false);
     },
@@ -523,10 +720,12 @@ export function DiscoverReleasesSection({
   );
 
   useEffect(() => {
-    if (favoriteArtists.names.length > 0 || links.listenbrainzUser.trim()) {
-      void fetchReleases(false);
-    }
-  }, [favoriteArtists.names.length, links.listenbrainzUser, fetchReleases]);
+    const fetchSig = `${links.listenbrainzUser.trim().toLowerCase()}|${artistSig}`;
+    if (!artistSig && !links.listenbrainzUser.trim()) return;
+    if (lastFetchedReleasesSigRef.current === fetchSig) return;
+    lastFetchedReleasesSigRef.current = fetchSig;
+    void fetchReleases(false);
+  }, [artistSig, links.listenbrainzUser, fetchReleases]);
 
   // 3. Fetch date-independent Recommended Releases (deep catalog of favorited artists + genre discovery)
   const fetchRecommendations = useCallback(
@@ -543,7 +742,12 @@ export function DiscoverReleasesSection({
               ts: number;
               items: DetectedRelease[];
             };
-            if (parsed.sig === cacheSig && Date.now() - parsed.ts < CACHE_TTL_MS && Array.isArray(parsed.items)) {
+            if (
+              parsed.sig === cacheSig &&
+              Date.now() - parsed.ts < CACHE_TTL_MS &&
+              Array.isArray(parsed.items) &&
+              parsed.items.length > 0
+            ) {
               setRecommendedReleases(
                 parsed.items.map((r) => ({
                   ...r,
@@ -558,7 +762,7 @@ export function DiscoverReleasesSection({
         }
       }
 
-      setLoadingRecs(true);
+      setLoadingRecs((prev) => prev || recsCountRef.current === 0);
       const found: DetectedRelease[] = [];
 
       // 0) ListenBrainz Weekly Exploration Recommendations (when ListenBrainz user is linked)
@@ -614,9 +818,7 @@ export function DiscoverReleasesSection({
                   const coverUrl =
                     meta?.caa_id && meta?.caa_release_mbid
                       ? `https://coverartarchive.org/release/${meta.caa_release_mbid}/${meta.caa_id}-500.jpg`
-                      : meta?.caa_release_mbid
-                        ? `https://coverartarchive.org/release/${meta.caa_release_mbid}/front-500`
-                        : undefined;
+                      : undefined;
                   found.push({
                     id: `lb-rec-${normalizeText(aName)}-${normalizeText(title)}`,
                     title,
@@ -752,8 +954,11 @@ export function DiscoverReleasesSection({
 
       const dedup = new Map<string, DetectedRelease>();
       for (const rel of found) {
+        if (isCompilationOrCollectorSpam(rel.artist, rel.title)) continue;
         const key = `${normalizeText(rel.artist)}::${normalizeText(rel.title)}`;
-        if (!dedup.has(key)) dedup.set(key, rel);
+        if (!dedup.has(key)) {
+          dedup.set(key, { ...rel, genre: normalizeReleaseGenre(rel.genre) });
+        }
       }
 
       // Prioritize releases NOT yet in library, then full albums before singles, mixing eras
@@ -766,14 +971,16 @@ export function DiscoverReleasesSection({
         return typeRank(a.releaseType) - typeRank(b.releaseType);
       });
 
-      setRecommendedReleases(sorted);
-      try {
-        window.localStorage.setItem(
-          RECS_CACHE_KEY,
-          JSON.stringify({ sig: cacheSig, ts: Date.now(), items: sorted })
-        );
-      } catch {
-        // ignore quota errors
+      if (sorted.length > 0) {
+        setRecommendedReleases(sorted);
+        try {
+          window.localStorage.setItem(
+            RECS_CACHE_KEY,
+            JSON.stringify({ sig: cacheSig, ts: Date.now(), items: sorted })
+          );
+        } catch {
+          // ignore quota errors
+        }
       }
       setLoadingRecs(false);
     },
@@ -781,10 +988,12 @@ export function DiscoverReleasesSection({
   );
 
   useEffect(() => {
-    if (expanded && catalogMode === "recommended" && recommendedReleases.length === 0) {
-      void fetchRecommendations(false);
-    }
-  }, [expanded, catalogMode, recommendedReleases.length, fetchRecommendations]);
+    if (!expanded || catalogMode !== "recommended") return;
+    const recSig = `${links.listenbrainzUser.trim().toLowerCase()}|${artistSig}`;
+    if (recommendedReleases.length > 0 && lastFetchedRecsSigRef.current === recSig) return;
+    lastFetchedRecsSigRef.current = recSig;
+    void fetchRecommendations(false);
+  }, [expanded, catalogMode, artistSig, links.listenbrainzUser, recommendedReleases.length, fetchRecommendations]);
 
   const handleSaveListenBrainz = (e: React.FormEvent) => {
     e.preventDefault();
@@ -802,45 +1011,27 @@ export function DiscoverReleasesSection({
     void fetchReleases(true);
   };
 
-  const handleSaveYoutubeLink = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = ytInput.trim();
-    const next = { ...links, youtubeChannelUrl: cleaned };
-    setLinks(next);
-    saveDiscoverLinks(next);
-    setEditingYt(false);
-    notify(cleaned ? "Saved YouTube / YT Music link" : "Cleared YouTube link", {
-      tone: "success",
-    });
-  };
-
-  const handleSyncSavedYoutube = async () => {
-    if (!links.youtubeChannelUrl) return;
-    setSyncingYoutubeLink(true);
-    try {
-      await queueYoutubeIngest(links.youtubeChannelUrl, true, downloadFormat);
-      notify("Queued linked YouTube playlist/channel in Yubal Ingest", { tone: "success" });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to queue YouTube sync", {
-        tone: "warning",
-      });
-    } finally {
-      setSyncingYoutubeLink(false);
-    }
-  };
-
-  // Match a release against existing library albums AND tracks by normalized artist + title/album
+  // Match a release against existing library albums AND tracks by exact artist::title
+  // AND by normalized title + overlapping collaboration artist tokens
   const libraryLookup = useMemo(() => {
     const tracksByKey = new Map<string, Track[]>();
-    const albumGenreByKey = new Map<string, string | undefined>();
-    const albumIdsByKey = new Map<string, string[]>();
+    const tracksByTitle = new Map<string, Track[]>();
+    const albumByKey = new Map<string, Album>();
+    const albumsByTitle = new Map<string, Album[]>();
 
     for (const alb of albums) {
-      const key = `${normalizeText(alb.artist)}::${normalizeText(alb.name)}`;
-      if (!albumGenreByKey.has(key)) albumGenreByKey.set(key, alb.genre);
-      const ids = albumIdsByKey.get(key) ?? [];
-      ids.push(alb.id);
-      albumIdsByKey.set(key, ids);
+      const aNorm = normalizeText(alb.artist);
+      const tNorm = normalizeText(alb.name);
+      const key = `${aNorm}::${tNorm}`;
+      const existingAlb = albumByKey.get(key);
+      if (!existingAlb || (!existingAlb.coverArtUrl && alb.coverArtUrl)) {
+        albumByKey.set(key, alb);
+      }
+      if (tNorm) {
+        const list = albumsByTitle.get(tNorm) ?? [];
+        list.push(alb);
+        albumsByTitle.set(tNorm, list);
+      }
     }
 
     for (const t of tracks) {
@@ -859,43 +1050,122 @@ export function DiscoverReleasesSection({
         list2.push(t);
         tracksByKey.set(k2, list2);
       }
-    }
-
-    return { tracksByKey, albumGenreByKey, albumIdsByKey };
-  }, [albums, tracks]);
-
-  // Promote queued Yubal downloads to "ready" (Play button) when the ingest job completes
-  useEffect(() => {
-    const queuedEntries = Object.entries(downloadingIds).filter(
-      ([, v]) => v.status === "queued" && v.resolvedUrl
-    );
-    if (queuedEntries.length === 0) return;
-    let changed = false;
-    const next = { ...downloadingIds };
-    for (const [relId, info] of queuedEntries) {
-      const doneJob = ingestJobs.find(
-        (j) =>
-          j.status === "completed" &&
-          info.resolvedUrl &&
-          j.sourceLabel.includes(info.resolvedUrl)
-      );
-      if (doneJob) {
-        next[relId] = { ...info, status: "ready" };
-        changed = true;
+      if (tNorm) {
+        const byT = tracksByTitle.get(tNorm) ?? [];
+        byT.push(t);
+        tracksByTitle.set(tNorm, byT);
+      }
+      if (albNorm && albNorm !== tNorm) {
+        const byAlb = tracksByTitle.get(albNorm) ?? [];
+        byAlb.push(t);
+        tracksByTitle.set(albNorm, byAlb);
       }
     }
-    if (changed) setDownloadingIds(next);
-  }, [ingestJobs, downloadingIds]);
 
-  const handleDirectYubalDownload = async (rel: DetectedRelease) => {
+    return { tracksByKey, tracksByTitle, albumByKey, albumsByTitle };
+  }, [albums, tracks]);
+
+  const gciToolsetEnabled = useEmifyStore((s) => s.gciToolsetEnabled);
+  const pluginSnapshot = useSyncExternalStore(
+    (cb) => gamifyPluginRegistry.subscribe(cb),
+    () => gamifyPluginRegistry.getSnapshotVersion()
+  );
+  const discoverCardActions = useMemo(
+    () => gamifyPluginRegistry.getEnabledActionsForSlot("discover-release-card"),
+    [pluginSnapshot]
+  );
+
+  const handleOpenReleaseInfo = (rel: DetectedRelease) => {
     const mbSearch = `https://musicbrainz.org/search?query=${encodeURIComponent(`${rel.artist} ${rel.title}`)}&type=release`;
     window.open(mbSearch, "_blank", "noopener,noreferrer");
     notify(`Opened release info for "${rel.title}"`, { tone: "default" });
   };
 
-  const handlePlayDownloaded = async (rel: DetectedRelease) => {
+  const handleRunPluginCardAction = async (
+    rel: DetectedRelease,
+    plugin: GamifyPluginManifest,
+    action: GamifyPluginAction
+  ) => {
+    setDownloadingIds((prev) => ({
+      ...prev,
+      [rel.id]: { status: "loading", artist: rel.artist, title: rel.title },
+    }));
+    try {
+      const query = `${rel.artist} ${rel.title}`.trim();
+      let resolved: Record<string, unknown> = {};
+      if (action.resolvePath) {
+        const param = action.resolveQueryParam || "q";
+        const sep = action.resolvePath.includes("?") ? "&" : "?";
+        const res = await invokePluginSidecar<Record<string, unknown>>(
+          plugin.id,
+          serverConfig,
+          gciToolsetEnabled,
+          `${action.resolvePath}${sep}${encodeURIComponent(param)}=${encodeURIComponent(query)}`,
+          "GET"
+        );
+        if (!res.ok || !res.data || typeof res.data !== "object") {
+          throw new Error(res.error ?? `Could not resolve "${rel.title}" via ${plugin.name}.`);
+        }
+        resolved = res.data;
+      }
+      const payload: Record<string, unknown> = {};
+      const ctx: Record<string, string> = {
+        "release.artist": rel.artist,
+        "release.title": rel.title,
+        "release.query": query,
+      };
+      for (const [k, v] of Object.entries(resolved)) {
+        if (v !== undefined && v !== null) ctx[`resolved.${k}`] = String(v);
+      }
+      if (action.payloadTemplate) {
+        for (const [k, tpl] of Object.entries(action.payloadTemplate)) {
+          payload[k] = tpl.replace(/\{\{([a-zA-Z0-9_.-]+)\}\}/g, (_m, key) => ctx[key] ?? "");
+        }
+      } else {
+        Object.assign(payload, { artist: rel.artist, title: rel.title, query, ...resolved });
+      }
+      const invokeRes = await invokePluginSidecar(
+        plugin.id,
+        serverConfig,
+        gciToolsetEnabled,
+        action.path,
+        action.method,
+        payload
+      );
+      if (!invokeRes.ok) {
+        throw new Error(invokeRes.error ?? `${plugin.name} action failed.`);
+      }
+      setDownloadingIds((prev) => ({
+        ...prev,
+        [rel.id]: {
+          status: "queued",
+          resolvedUrl: typeof resolved.url === "string" ? resolved.url : undefined,
+          artist: rel.artist,
+          title: rel.title,
+        },
+      }));
+      notify(`${action.label}: "${rel.title}" via ${plugin.name}`, { tone: "success" });
+    } catch (err) {
+      setDownloadingIds((prev) => {
+        const next = { ...prev };
+        delete next[rel.id];
+        return next;
+      });
+      notify(err instanceof Error ? err.message : `${plugin.name} action failed.`, {
+        tone: "warning",
+      });
+    }
+  };
+
+  const handlePlayDownloaded = async (
+    rel: DetectedRelease & { matchedTracks?: Track[] }
+  ) => {
     setPlayingId(rel.id);
     try {
+      if (rel.matchedTracks && rel.matchedTracks.length > 0) {
+        playTrack(rel.matchedTracks[0], rel.matchedTracks);
+        return;
+      }
       const key = `${normalizeText(rel.artist)}::${normalizeText(rel.title)}`;
       const localMatches = libraryLookup.tracksByKey.get(key) ?? [];
       if (localMatches.length > 0) {
@@ -935,220 +1205,79 @@ export function DiscoverReleasesSection({
     }
   };
 
-  const handleUpdateTags = async (rel: DetectedRelease) => {
-    const key = `${normalizeText(rel.artist)}::${normalizeText(rel.title)}`;
-    const targetGenre = rel.genre?.trim();
-    const targetMood = inferMoodFromGenre(targetGenre);
-    if (!targetGenre && !targetMood) {
-      notify(`No genre or mood metadata available to write for "${rel.title}"`, { tone: "warning" });
-      return;
-    }
-
-    setUpdatingReleaseIds((prev) => ({ ...prev, [rel.id]: true }));
-    try {
-      let matchedTracks = [...(libraryLookup.tracksByKey.get(key) ?? [])];
-      const matchedAlbumIds = new Set(libraryLookup.albumIdsByKey.get(key) ?? []);
-
-      // If matched tracks are missing server paths (or only the album was indexed in memory),
-      // fetch full track details from Subsonic so we can write tags directly to the audio files on disk.
-      const client = getActiveSubsonicClient();
-      if (client && matchedTracks.filter((t) => Boolean(t.path)).length === 0) {
-        const fetched: Track[] = [];
-        for (const albId of matchedAlbumIds) {
-          try {
-            const detail = await client.getAlbum(albId);
-            if (detail?.tracks?.length) fetched.push(...detail.tracks);
-          } catch {
-            // fallback to search below
-          }
-        }
-        if (fetched.length === 0) {
-          try {
-            const res = await client.search(`${rel.artist} ${rel.title}`, {
-              songCount: 15,
-              albumCount: 0,
-              artistCount: 0,
-            });
-            const normTitle = normalizeText(rel.title);
-            const normPrimaryArtist = normalizeText(rel.artist.split(/[&,]|feat\.|ft\./i)[0] || rel.artist);
-            for (const tr of res.tracks) {
-              const titleMatches =
-                normalizeText(tr.title) === normTitle || normalizeText(tr.album) === normTitle;
-              const artistMatches =
-                !normPrimaryArtist ||
-                normalizeText(tr.artist).includes(normPrimaryArtist) ||
-                normPrimaryArtist.includes(normalizeText(tr.artist));
-              if (titleMatches && artistMatches) fetched.push(tr);
-            }
-          } catch {
-            // ignore search failure
-          }
-        }
-        if (fetched.length > 0) {
-          matchedTracks = fetched;
-        }
-      }
-
-      const matchedTrackIds = new Set(matchedTracks.map((t) => t.id));
-      const uniquePaths = Array.from(
-        new Set(matchedTracks.map((t) => t.path).filter((p): p is string => Boolean(p && p.trim())))
-      );
-      const parsedYear = rel.releaseDate?.slice(0, 4);
-      const numericYear =
-        parsedYear && /^\d{4}$/.test(parsedYear) ? Number.parseInt(parsedYear, 10) : undefined;
-
-      const label = [targetGenre, targetMood].filter(Boolean).join(" · ");
-
-      if (companionConnected && uniquePaths.length > 0) {
-        setTagErrors([]);
-        setTagSyncStatus({ releaseTitle: rel.title, stage: "writing" });
-        const result = await writeTrackTagsRemote(
-          serverConfig,
-          uniquePaths.map((path) => ({
-            path,
-            genre: targetGenre,
-            mood: targetMood,
-            year: numericYear,
-          }))
-        );
-        if (result.errors.length > 0) {
-          setTagErrors(result.errors);
-        }
-        if (result.updated === 0) {
-          setTagSyncStatus(null);
-          const reason = result.errors[0] || "Companion could not write tags to the server files";
-          notify(`Tag update failed for "${rel.title}": ${reason}`, { tone: "warning" });
-          return;
-        }
-        useEmifyStore.setState((s) => ({
-          tracks: s.tracks.map((t) =>
-            matchedTrackIds.has(t.id) || (t.path && uniquePaths.includes(t.path))
-              ? {
-                  ...t,
-                  genre: targetGenre || t.genre,
-                  mood: targetMood || t.mood,
-                  year: numericYear ?? t.year,
-                }
-              : t
-          ),
-          albums: s.albums.map((alb) =>
-            matchedAlbumIds.has(alb.id)
-              ? { ...alb, genre: targetGenre || alb.genre, year: numericYear ?? alb.year }
-              : alb
-          ),
-        }));
-        setUpdatedReleaseIds((prev) => ({ ...prev, [rel.id]: true }));
-        notify(
-          `Wrote ${label} to ${result.updated} track file${result.updated === 1 ? "" : "s"} & scanning Navidrome`,
-          { tone: "success" }
-        );
-        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, (st) =>
-          setTagSyncStatus({ releaseTitle: rel.title, stage: st })
-        );
-        return;
-      }
-
-      // Fallback when Companion is disconnected or tracks have no disk path:
-      useEmifyStore.setState((s) => ({
-        tracks: s.tracks.map((t) =>
-          matchedTrackIds.has(t.id)
-            ? { ...t, genre: targetGenre || t.genre, mood: targetMood || t.mood }
-            : t
-        ),
-        albums: s.albums.map((alb) =>
-          matchedAlbumIds.has(alb.id) ? { ...alb, genre: targetGenre || alb.genre } : alb
-        ),
-      }));
-      try {
-        const raw = window.localStorage.getItem(TAG_OVERRIDES_STORAGE_KEY);
-        const map: Record<string, { genre?: string; mood?: string }> = raw ? JSON.parse(raw) : {};
-        map[key] = { genre: targetGenre, mood: targetMood };
-        window.localStorage.setItem(TAG_OVERRIDES_STORAGE_KEY, JSON.stringify(map));
-      } catch {
-        // ignore storage errors
-      }
-      setUpdatedReleaseIds((prev) => ({ ...prev, [rel.id]: true }));
-      notify(
-        companionConnected
-          ? `Could not resolve file path for "${rel.title}" — updated UI only (use Tag Studio to write to disk)`
-          : `Gamify Connect offline — applied ${label} in UI only (connect Companion to write to disk)`,
-        { tone: "warning" }
-      );
-    } catch (err) {
-      notify(
-        err instanceof Error ? err.message : `Failed to update tags for "${rel.title}"`,
-        { tone: "warning" }
-      );
-    } finally {
-      setUpdatingReleaseIds((prev) => {
-        const next = { ...prev };
-        delete next[rel.id];
-        return next;
-      });
-    }
-  };
-
   const activeDataset = expanded && catalogMode === "recommended" ? recommendedReleases : releases;
   const activeLoading = expanded && catalogMode === "recommended" ? loadingRecs : loading;
 
-  // Enrich each release with live library match + genre/mood accuracy check:
-  // - If already in library AND genre/mood match -> automatically removed from the view!
-  // - If already in library AND genre/mood missing or mismatched -> kept with an "Update" button!
-  // - If downloaded from this page -> kept with a "Play" button!
+  // Enrich each release with live library match (album, tracks, and local Navidrome coverArtUrl)
+  // so in-library releases immediately resolve crisp local artwork as soon as albums/tracks hydrate.
   const annotatedDataset = useMemo(() => {
-    return activeDataset.flatMap((r) => {
-      if (updatedReleaseIds[r.id]) return [];
+    const items = activeDataset.flatMap((r) => {
+      // Filter out Various Artists compilations, playlist spam, and collector albums
+      if (isCompilationOrCollectorSpam(r.artist, r.title)) return [];
 
-      const key = `${normalizeText(r.artist)}::${normalizeText(r.title)}`;
-      const matchedTracks = libraryLookup.tracksByKey.get(key) ?? [];
-      const hasAlbum = libraryLookup.albumGenreByKey.has(key);
-      const inLibrary = hasAlbum || matchedTracks.length > 0;
-      const dlInfo = downloadingIds[r.id];
-      const downloadedOnPage = Boolean(dlInfo);
-
-      if (inLibrary && !downloadedOnPage) {
-        const expectedGenre = r.genre?.trim();
-        const expectedMood = inferMoodFromGenre(expectedGenre);
-        const existingGenre = (
-          libraryLookup.albumGenreByKey.get(key) ||
-          matchedTracks.find((t) => t.genre)?.genre ||
-          ""
-        ).trim();
-        const existingMood = matchedTracks.find((t) => t.mood)?.mood;
-
-        const genreMissingOrWrong = Boolean(
-          expectedGenre &&
-            (!existingGenre || existingGenre.toLowerCase() !== expectedGenre.toLowerCase())
+      const normTitle = normalizeText(r.title);
+      const key = `${normalizeText(r.artist)}::${normTitle}`;
+      const relTokens = splitArtistTokens(r.artist);
+      const overlapsRelArtist = (candArtist: string | undefined): boolean => {
+        if (relTokens.length === 0) return false;
+        const candTokens = splitArtistTokens(candArtist);
+        if (candTokens.length === 0) return false;
+        return relTokens.some((tok) =>
+          candTokens.some(
+            (cTok) =>
+              tok === cTok ||
+              (tok.length >= 4 && cTok.length >= 4 && (cTok.includes(tok) || tok.includes(cTok)))
+          )
         );
-        const moodMissingOrWrong = Boolean(
-          matchedTracks.length > 0 && expectedMood && existingMood !== expectedMood
+      };
+
+      let matchedTracks = libraryLookup.tracksByKey.get(key) ?? [];
+      if (matchedTracks.length === 0 && normTitle) {
+        const byTitle = libraryLookup.tracksByTitle.get(normTitle) ?? [];
+        matchedTracks = byTitle.filter(
+          (t) => overlapsRelArtist(t.artist) || overlapsRelArtist(t.albumArtist)
         );
-
-        if (!genreMissingOrWrong && !moodMissingOrWrong) {
-          // Already in library with correct genre & mood -> remove from view
-          return [];
-        }
-
-        return [
-          {
-            ...r,
-            inLibrary: true,
-            needsTagUpdate: true,
-            expectedMood,
-          },
-        ];
       }
+
+      let matchedAlbum = libraryLookup.albumByKey.get(key);
+      if (!matchedAlbum && normTitle) {
+        const albCandidates = libraryLookup.albumsByTitle.get(normTitle) ?? [];
+        matchedAlbum =
+          albCandidates.find((a) => overlapsRelArtist(a.artist) && Boolean(a.coverArtUrl)) ??
+          albCandidates.find((a) => overlapsRelArtist(a.artist));
+      }
+
+      const inLibrary = Boolean(matchedAlbum) || matchedTracks.length > 0;
+      const localCoverUrl =
+        matchedAlbum?.coverArtUrl ||
+        matchedTracks.find((t) => Boolean(t.coverArtUrl))?.coverArtUrl ||
+        undefined;
 
       return [
         {
           ...r,
+          genre: normalizeReleaseGenre(r.genre) || normalizeReleaseGenre(artistGenreMap.get(normalizeText(r.artist))),
           inLibrary,
-          needsTagUpdate: false,
-          expectedMood: inferMoodFromGenre(r.genre),
+          localCoverUrl,
+          matchedAlbum,
+          matchedTracks,
         },
       ];
     });
-  }, [activeDataset, libraryLookup, downloadingIds, updatedReleaseIds]);
+    return expanded && catalogMode === "recommended"
+      ? items
+      : sortNewReleases(items, sortOrder);
+  }, [activeDataset, libraryLookup, artistGenreMap, expanded, catalogMode, sortOrder]);
+
+  const cleanNewReleasesCount = useMemo(
+    () => releases.filter((r) => !isCompilationOrCollectorSpam(r.artist, r.title)).length,
+    [releases]
+  );
+
+  const upcomingCount = useMemo(
+    () => annotatedDataset.filter((r) => isUpcomingRelease(r.releaseDate)).length,
+    [annotatedDataset]
+  );
 
   const availableGenres = useMemo(() => {
     const counts = new Map<string, { label: string; count: number }>();
@@ -1174,6 +1303,7 @@ export function DiscoverReleasesSection({
       if (filterMode === "missing" && r.inLibrary) return false;
       if (filterMode === "listenbrainz" && r.source !== "listenbrainz") return false;
       if (filterMode === "favorites" && !r.matchedFavoriteArtist) return false;
+      if (filterMode === "upcoming" && !isUpcomingRelease(r.releaseDate)) return false;
       if (genreFilter !== "All" && (r.genre?.trim().toLowerCase() ?? "") !== genreFilter.toLowerCase()) {
         return false;
       }
@@ -1189,6 +1319,98 @@ export function DiscoverReleasesSection({
     });
   }, [annotatedDataset, filterMode, genreFilter, searchText]);
 
+  const renderedReleases = useMemo(
+    () => visibleReleases.slice(0, expanded ? visibleCount : 16),
+    [visibleReleases, expanded, visibleCount]
+  );
+
+  // Automatically enrich missing or failed external covers on initial mount via iTunes Search API
+  // so ListenBrainz/external releases never stay blank without requiring a tab switch.
+  useEffect(() => {
+    const isJsdom = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent);
+    if (isJsdom && !initialReleases) return;
+    if (typeof fetch !== "function") return;
+    if (activeLoading) return;
+
+    const missing = renderedReleases.filter((rel) => {
+      if (coverEnrichAttemptedRef.current.has(rel.id)) return false;
+      const candidates = [
+        rel.localCoverUrl,
+        enrichedCovers[rel.id],
+        rel.coverUrl,
+      ].filter((u): u is string => Boolean(u && !failedCoverUrls[u]));
+      return candidates.length === 0;
+    });
+
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    const queue = missing.slice(0, 16);
+    queue.forEach((rel) => coverEnrichAttemptedRef.current.add(rel.id));
+
+    const lookupCover = async (rel: { artist: string; title: string }): Promise<string | undefined> => {
+      const term = encodeURIComponent(`${rel.artist} ${rel.title}`.trim());
+      for (const entity of ["album", "song"] as const) {
+        try {
+          const res = await fetch(
+            `https://itunes.apple.com/search?term=${term}&entity=${entity}&limit=3`
+          );
+          if (!res.ok) continue;
+          const json = (await res.json()) as {
+            results?: Array<{
+              artistName?: string;
+              collectionName?: string;
+              trackName?: string;
+              artworkUrl100?: string;
+            }>;
+          };
+          const normTitle = normalizeText(rel.title);
+          const normArtist = normalizeText(rel.artist);
+          const items = json.results ?? [];
+          const best =
+            items.find((it) => {
+              const a = normalizeText(it.artistName || "");
+              const t = normalizeText(it.collectionName || it.trackName || "");
+              return (
+                Boolean(it.artworkUrl100) &&
+                (t === normTitle || t.includes(normTitle) || normTitle.includes(t)) &&
+                (a === normArtist || a.includes(normArtist) || normArtist.includes(a))
+              );
+            }) ?? items.find((it) => Boolean(it.artworkUrl100));
+          if (best?.artworkUrl100) {
+            return best.artworkUrl100.replace("100x100bb", "500x500bb");
+          }
+        } catch {
+          // try next entity or leave fallback placeholder
+        }
+      }
+      return undefined;
+    };
+
+    const run = async () => {
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < queue.length && !cancelled; i += BATCH_SIZE) {
+        const batch = queue.slice(i, i + BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map(async (rel) => ({ id: rel.id, url: await lookupCover(rel) }))
+        );
+        if (cancelled) return;
+        const updates: Record<string, string> = {};
+        for (const r of results) {
+          if (r.url) updates[r.id] = r.url;
+        }
+        if (Object.keys(updates).length > 0) {
+          setEnrichedCovers((prev) => ({ ...prev, ...updates }));
+        }
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [renderedReleases, failedCoverUrls, enrichedCovers, initialReleases, activeLoading]);
+
   const toggleHidePanel = (panel: "lb" | "yt", hidden: boolean) => {
     const next: DiscoverLinksState =
       panel === "lb"
@@ -1199,12 +1421,11 @@ export function DiscoverReleasesSection({
   };
 
   const showLbBar = !links.hideListenBrainz;
-  const showYtBar = !links.hideYoutube;
 
   return (
     <div className="min-w-0 space-y-4">
-      {/* Compact Single-Row Dismissible Link Bars */}
-      {(showLbBar || showYtBar) && (
+      {/* Compact Single-Row Dismissible Link Bar */}
+      {showLbBar && (
         <div className="flex flex-wrap items-center gap-2">
           {/* Compact ListenBrainz Bar */}
           {showLbBar && (
@@ -1279,191 +1500,11 @@ export function DiscoverReleasesSection({
               </div>
             </div>
           )}
-
-          {/* Compact YouTube / Yubal Bar */}
-          {showYtBar && (
-            <div className="flex min-w-0 flex-1 basis-[280px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-1.5 backdrop-blur-md">
-              <div className="flex min-w-0 items-center gap-2">
-                <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-300">
-                  <Youtube className="h-3.5 w-3.5" />
-                </div>
-                <span className="text-xs font-semibold text-white">YouTube</span>
-                <span
-                  className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
-                    companionConnected
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : "bg-amber-500/15 text-amber-300"
-                  }`}
-                >
-                  {companionConnected ? "Yubal" : "Offline"}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-end gap-1.5">
-                {editingYt ? (
-                  <form onSubmit={handleSaveYoutubeLink} className="flex items-center gap-1.5">
-                    <input
-                      type="url"
-                      value={ytInput}
-                      onChange={(e) => setYtInput(e.target.value)}
-                      placeholder="YT playlist URL…"
-                      aria-label="YouTube Music playlist or channel URL"
-                      className="h-7 w-40 rounded-full border border-white/10 bg-black/25 px-2.5 text-[11px] text-white placeholder-zinc-500 outline-none focus:border-violet-400/60"
-                    />
-                    <button
-                      type="submit"
-                      className="h-7 shrink-0 rounded-full bg-white px-2.5 text-[11px] font-semibold text-black hover:bg-zinc-200"
-                    >
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingYt(false)}
-                      className="h-7 shrink-0 rounded-full px-1.5 text-[11px] text-zinc-400 hover:text-white"
-                    >
-                      Cancel
-                    </button>
-                  </form>
-                ) : (
-                  <>
-                    <div className="flex items-center rounded-full border border-white/[0.07] bg-black/20 p-0.5">
-                      {FORMATS.map((fmt) => (
-                        <button
-                          key={fmt}
-                          type="button"
-                          onClick={() => setDownloadFormat(fmt)}
-                          className={`rounded-full px-1.5 py-0.5 font-mono text-[9px] uppercase transition ${
-                            downloadFormat === fmt
-                              ? "bg-violet-500/35 text-violet-100"
-                              : "text-zinc-400 hover:text-zinc-200"
-                          }`}
-                        >
-                          {fmt}
-                        </button>
-                      ))}
-                    </div>
-                    {links.youtubeChannelUrl && (
-                      <button
-                        type="button"
-                        disabled={syncingYoutubeLink}
-                        onClick={() => void handleSyncSavedYoutube()}
-                        className="inline-flex h-6 items-center gap-1 rounded-full bg-violet-500 px-2 text-[10px] font-semibold text-white hover:bg-violet-400 disabled:opacity-50"
-                      >
-                        {syncingYoutubeLink ? (
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                        ) : (
-                          <CloudDownload className="h-2.5 w-2.5" />
-                        )}
-                        Sync
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setYtInput(links.youtubeChannelUrl);
-                        setEditingYt(true);
-                      }}
-                      className="inline-flex h-6 items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2 text-[10px] font-medium text-zinc-300 hover:bg-white/[0.1] hover:text-white"
-                    >
-                      <Link2 className="h-2.5 w-2.5" />
-                      {links.youtubeChannelUrl ? "Edit" : "Link"}
-                    </button>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => toggleHidePanel("yt", true)}
-                  aria-label="Dismiss YouTube bar"
-                  title="Hide YouTube bar"
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zinc-500 transition hover:bg-white/10 hover:text-zinc-200"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
       {/* New Releases / Expanded More Releases & Recommended */}
       <section className="space-y-3">
-        {tagSyncStatus && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-[11px]"
-          >
-            <div className="flex flex-wrap items-center gap-1.5">
-              {tagSyncStatus.stage === "done" ? (
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
-              ) : (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-300" />
-              )}
-              <span className="font-medium text-zinc-200">{tagSyncStatus.releaseTitle}:</span>
-              <span className={tagSyncStatus.stage === "writing" ? "font-semibold text-white" : "text-emerald-300"}>
-                Writing tags
-              </span>
-              <span className="text-zinc-500">&rarr;</span>
-              <span
-                className={
-                  tagSyncStatus.stage === "scanning"
-                    ? "font-semibold text-white"
-                    : tagSyncStatus.stage === "done"
-                      ? "text-emerald-300"
-                      : "text-zinc-400"
-                }
-              >
-                Scanning Navidrome
-              </span>
-              <span className="text-zinc-500">&rarr;</span>
-              <span className={tagSyncStatus.stage === "done" ? "font-semibold text-emerald-300" : "text-zinc-400"}>
-                Done
-              </span>
-            </div>
-            {tagSyncStatus.stage === "done" && (
-              <button
-                type="button"
-                onClick={() => setTagSyncStatus(null)}
-                aria-label="Dismiss tag sync status"
-                className="text-zinc-400 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-        )}
-
-        {tagErrors.length > 0 && (
-          <div
-            role="alert"
-            className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-semibold text-amber-200">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  {tagErrors.length} file tag error{tagErrors.length === 1 ? "" : "s"}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTagErrors([])}
-                aria-label="Dismiss tag errors"
-                className="text-amber-200/70 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <ul className="mt-1 max-h-24 list-disc space-y-0.5 overflow-y-auto pl-5 text-[11px] text-amber-100/90">
-              {tagErrors.map((err, i) => (
-                <li key={`${i}-${err}`} className="break-all">
-                  {err}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
         <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
           <div className="flex flex-wrap items-center gap-2">
             {expanded && onBack && (
@@ -1500,16 +1541,6 @@ export function DiscoverReleasesSection({
                 + ListenBrainz
               </button>
             )}
-            {!showYtBar && (
-              <button
-                type="button"
-                onClick={() => toggleHidePanel("yt", false)}
-                className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-400 transition hover:bg-white/[0.08] hover:text-rose-200"
-                title="Show YouTube link bar"
-              >
-                + YouTube
-              </button>
-            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1529,7 +1560,7 @@ export function DiscoverReleasesSection({
                         : "text-zinc-400 hover:text-zinc-100"
                     }`}
                   >
-                    New Releases ({releases.length})
+                    New Releases ({cleanNewReleasesCount})
                   </button>
                   <button
                     type="button"
@@ -1567,6 +1598,7 @@ export function DiscoverReleasesSection({
                 ["all", "All"],
                 ["missing", "Not in Library"],
                 ["favorites", "Fav Artists"],
+                ...(upcomingCount > 0 ? ([["upcoming", `Upcoming (${upcomingCount})`]] as const) : []),
                 ...(links.listenbrainzUser ? ([["listenbrainz", "ListenBrainz"]] as const) : []),
               ] as const
             ).map(([id, label]) => (
@@ -1583,6 +1615,17 @@ export function DiscoverReleasesSection({
                 {label}
               </button>
             ))}
+
+            {expanded && catalogMode === "new" && (
+              <button
+                type="button"
+                onClick={() => setSortOrder((s) => (s === "newest" ? "favorites" : "newest"))}
+                title="Toggle sort order between chronological Newest and Favorited Artists First"
+                className="rounded-full border border-white/[0.09] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-white/[0.1] hover:text-white"
+              >
+                Sort: {sortOrder === "newest" ? "Newest" : "Fav First"}
+              </button>
+            )}
 
             {!expanded && onOpenMore && (
               <button
@@ -1666,7 +1709,7 @@ export function DiscoverReleasesSection({
           <>
             {/* Intrinsic Responsive Square Album Grid — adapts to actual center pane width */}
             <div className="grid grid-cols-[repeat(auto-fill,minmax(168px,1fr))] gap-3.5 py-1">
-              {visibleReleases.slice(0, expanded ? visibleCount : 16).map((rel) => {
+              {renderedReleases.map((rel) => {
                 const dlInfo = downloadingIds[rel.id];
                 const dlStatus = dlInfo?.status;
                 const isDownloadedHere = dlStatus === "queued" || dlStatus === "ready";
@@ -1678,56 +1721,80 @@ export function DiscoverReleasesSection({
                       : "Classic"
                     : formatReleaseDateLabel(rel.releaseDate);
 
+                const coverCandidates = [
+                  rel.localCoverUrl,
+                  enrichedCovers[rel.id],
+                  rel.coverUrl,
+                ].filter((u): u is string => Boolean(u && !failedCoverUrls[u]));
+                const resolvedCoverUrl = coverCandidates[0];
+
                 return (
                   <div
                     key={rel.id}
                     className="group relative z-0 flex min-w-0 flex-col text-left transition-transform duration-200 ease-out hover:z-20 hover:-translate-y-0.5 hover:scale-[1.03]"
                   >
                     {/* Square Album Cover with Hover Glow & Overlaid Metadata */}
-                    <div className="relative mb-1.5 aspect-square w-full">
-                      {rel.coverUrl && (
+                    <div
+                      className={`relative mb-1.5 aspect-square w-full ${rel.matchedAlbum ? "cursor-pointer" : ""}`}
+                      onClick={
+                        rel.matchedAlbum
+                          ? () => void openAlbum(rel.matchedAlbum!)
+                          : undefined
+                      }
+                    >
+                      {resolvedCoverUrl && (
                         <img
-                          src={rel.coverUrl}
+                          src={resolvedCoverUrl}
                           alt=""
                           aria-hidden="true"
                           className="pointer-events-none absolute inset-1 -z-10 h-full w-full scale-95 rounded-xl object-cover opacity-0 blur-xl transition duration-300 group-hover:scale-110 group-hover:opacity-55"
                         />
                       )}
                       <div className="relative h-full w-full overflow-hidden rounded-lg bg-white/[0.04] shadow-md ring-1 ring-white/[0.08] transition group-hover:shadow-2xl group-hover:ring-violet-400/45">
-                        {rel.coverUrl ? (
+                        {resolvedCoverUrl ? (
                           <img
-                            src={rel.coverUrl}
+                            key={resolvedCoverUrl}
+                            src={resolvedCoverUrl}
                             alt={rel.title}
                             loading="lazy"
-                            onError={(e) => {
-                              e.currentTarget.style.display = "none";
+                            onError={() => {
+                              setFailedCoverUrls((prev) =>
+                                prev[resolvedCoverUrl]
+                                  ? prev
+                                  : { ...prev, [resolvedCoverUrl]: true }
+                              );
                             }}
                             className="h-full w-full object-cover"
                           />
                         ) : (
-                          <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-violet-950/60 via-[#151624] to-[#0a0b12] text-zinc-500">
+                          <div
+                            data-testid={`release-cover-fallback-${rel.id}`}
+                            className="flex h-full w-full items-center justify-center bg-gradient-to-br from-violet-950/60 via-[#151624] to-[#0a0b12] text-zinc-500"
+                          >
                             <Music2 className="h-6 w-6" />
                           </div>
                         )}
 
-                        {/* Top Overlay Badges: Type/Date + Tag Update / Library Check */}
+                        {/* Top Overlay Badges: Type/Date + In Library / Downloaded Badge */}
                         <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between gap-1 bg-gradient-to-b from-black/75 via-black/30 to-transparent p-1.5">
                           <span className="truncate rounded-full bg-black/55 px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wide text-zinc-100 backdrop-blur-md">
                             {rel.releaseType} · {dateBadge}
                           </span>
-                          {rel.needsTagUpdate ? (
+                          {rel.inLibrary ? (
                             <span
-                              title="In library — genre/mood tags can be updated"
-                              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-400 text-black shadow"
+                              title="In your library"
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/90 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-black shadow"
                             >
-                              <Tag className="h-2.5 w-2.5 stroke-[2.5]" />
+                              <Check className="h-2.5 w-2.5 stroke-[3]" />
+                              In Library
                             </span>
                           ) : isDownloadedHere ? (
                             <span
-                              title="Downloaded via Yubal"
-                              className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-black shadow"
+                              title="In your library"
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/90 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-black shadow"
                             >
-                              <Check className="h-2 w-2 stroke-[3]" />
+                              <Check className="h-2.5 w-2.5 stroke-[3]" />
+                              Ready
                             </span>
                           ) : null}
                         </div>
@@ -1749,11 +1816,6 @@ export function DiscoverReleasesSection({
                                 {rel.genre}
                               </span>
                             )}
-                            {rel.expectedMood && rel.needsTagUpdate && (
-                              <span className="rounded bg-amber-500/25 px-1 py-0.5 font-medium text-amber-200">
-                                {rel.expectedMood}
-                              </span>
-                            )}
                             {rel.source === "listenbrainz" && (
                               <span className="rounded bg-amber-500/25 px-1 py-0.5 font-semibold text-amber-200">
                                 LB
@@ -1766,38 +1828,32 @@ export function DiscoverReleasesSection({
 
                     {/* Action Chips Directly Underneath the Cover */}
                     <div className="flex min-w-0 items-center gap-1 overflow-hidden">
-                      {rel.needsTagUpdate ? (
+                      {rel.inLibrary ? (
                         <>
-                          <button
-                            type="button"
-                            disabled={Boolean(updatingReleaseIds[rel.id])}
-                            onClick={() => void handleUpdateTags(rel)}
-                            title={`Write genre/mood (${[rel.genre, rel.expectedMood].filter(Boolean).join(" · ")}) to server files`}
-                            className="inline-flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-full border border-amber-400/45 bg-amber-500/20 px-2 text-[9px] font-semibold text-amber-100 transition hover:bg-amber-500/35 hover:text-white disabled:opacity-60"
-                          >
-                            {updatingReleaseIds[rel.id] ? (
-                              <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
-                            ) : (
-                              <Tag className="h-2.5 w-2.5 shrink-0" />
-                            )}
-                            <span className="truncate">
-                              {updatingReleaseIds[rel.id] ? "Writing…" : "Update"}
-                            </span>
-                          </button>
                           <button
                             type="button"
                             disabled={isPlayingThis}
                             onClick={() => void handlePlayDownloaded(rel)}
                             title={`Play "${rel.title}" from your library`}
-                            className="inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full bg-white px-2.5 text-[9px] font-semibold text-black transition hover:bg-zinc-200 disabled:opacity-60"
+                            className="inline-flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-full bg-emerald-500 px-2.5 text-[9px] font-semibold text-black shadow-sm transition hover:bg-emerald-400 disabled:opacity-60"
                           >
                             {isPlayingThis ? (
-                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
                             ) : (
-                              <Play className="h-2.5 w-2.5 fill-current" />
+                              <Play className="h-2.5 w-2.5 shrink-0 fill-current" />
                             )}
-                            <span>Play</span>
+                            <span className="truncate">Play</span>
                           </button>
+                          {rel.matchedAlbum && (
+                            <button
+                              type="button"
+                              onClick={() => void openAlbum(rel.matchedAlbum!)}
+                              title={`Open "${rel.matchedAlbum.name}" in Library`}
+                              className="inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] px-2 text-[9px] font-medium text-zinc-200 transition hover:border-emerald-400/45 hover:bg-emerald-500/15 hover:text-white"
+                            >
+                              <span>Album</span>
+                            </button>
+                          )}
                         </>
                       ) : isDownloadedHere ? (
                         <>
@@ -1805,11 +1861,7 @@ export function DiscoverReleasesSection({
                             type="button"
                             disabled={isPlayingThis}
                             onClick={() => void handlePlayDownloaded(rel)}
-                            title={
-                              dlStatus === "ready"
-                                ? `Play "${rel.title}"`
-                                : `Play "${rel.title}" (queued in Yubal — plays once Navidrome finishes scanning)`
-                            }
+                            title={`Play "${rel.title}"`}
                             className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-full bg-emerald-500 px-2 text-[9px] font-semibold text-black shadow-sm transition hover:bg-emerald-400 disabled:opacity-60"
                           >
                             {isPlayingThis ? (
@@ -1844,30 +1896,35 @@ export function DiscoverReleasesSection({
                             <span className="truncate">Qobuz</span>
                           </a>
 
-                          <button
-                            type="button"
-                            disabled={dlStatus === "loading"}
-                            onClick={() => void handleDirectYubalDownload(rel)}
-                            title={`Download "${rel.title}" from YouTube via Yubal (${downloadFormat.toUpperCase()})`}
-                            className="inline-flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-full bg-violet-500/90 px-1.5 text-[9px] font-semibold text-white transition hover:bg-violet-400 disabled:opacity-60"
-                          >
-                            {dlStatus === "loading" ? (
-                              <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
-                            ) : (
-                              <CloudDownload className="h-2.5 w-2.5 shrink-0" />
-                            )}
-                            <span className="truncate">Yubal</span>
-                          </button>
-
-                          <a
-                            href={rel.youtubeSearchUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="Open on YouTube Music"
-                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-white/[0.09] bg-white/[0.04] text-zinc-400 transition hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-200"
-                          >
-                            <Youtube className="h-2.5 w-2.5" />
-                          </a>
+                          {discoverCardActions.length > 0 ? (
+                            discoverCardActions.slice(0, 1).map(({ plugin, action }) => (
+                              <button
+                                key={`${plugin.id}:${action.id}`}
+                                type="button"
+                                disabled={dlStatus === "loading"}
+                                onClick={() => void handleRunPluginCardAction(rel, plugin, action)}
+                                title={`${action.label} "${rel.title}" via ${plugin.name}`}
+                                className="inline-flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-full bg-violet-500/90 px-1.5 text-[9px] font-semibold text-white transition hover:bg-violet-400 disabled:opacity-50"
+                              >
+                                {dlStatus === "loading" ? (
+                                  <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                                ) : (
+                                  <Plug className="h-2.5 w-2.5 shrink-0" />
+                                )}
+                                <span className="truncate">{action.label}</span>
+                              </button>
+                            ))
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenReleaseInfo(rel)}
+                              title={`View release info for "${rel.title}" on MusicBrainz`}
+                              className="inline-flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-full bg-violet-500/90 px-1.5 text-[9px] font-semibold text-white transition hover:bg-violet-400"
+                            >
+                              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                              <span className="truncate">Info</span>
+                            </button>
+                          )}
                         </>
                       )}
                     </div>
@@ -1884,7 +1941,7 @@ export function DiscoverReleasesSection({
                   onClick={onOpenMore}
                   className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs font-medium text-zinc-200 transition hover:border-violet-400/40 hover:bg-violet-500/15 hover:text-white"
                 >
-                  Browse all {releases.length}+ releases &amp; timeless recommendations
+                  Browse all {cleanNewReleasesCount}+ releases &amp; timeless recommendations
                   <ArrowRight className="h-3.5 w-3.5 text-violet-300" />
                 </button>
               </div>

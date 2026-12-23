@@ -7,7 +7,23 @@ import {
   sendAutoSyncQueue,
   sendAutoTransport,
 } from "../../lib/androidAutoBridge";
+import { IS_GAMIFY_LITE } from "../../lib/appFlavor";
 import { audioEngine, EQ_PRESETS, type AutoMixTelemetry } from "../../lib/audioEngine";
+import {
+  hydrateGamifaiCacheFromIdb,
+  isGamifyMixPlusEnabled,
+  prefetchGamifaiProfiles,
+  setGamifyMixPlusEnabledStorage,
+} from "../../lib/gamifaiClient";
+import { normalizeWebAudioBiquadType } from "../../lib/parametricEq";
+import {
+  getLocalPlaylistById,
+  getLocalPlaylistsAccountKey,
+  getPlaylistTransitionPref,
+  peekPlaylistPlaybackQueue,
+  registerPlaylistPlaybackQueue,
+  resolveEffectiveTransitionMode,
+} from "../../lib/localPlaylists";
 import { stripCredentialParams } from "../../lib/catalogCache";
 import { DEMO_TRACKS } from "../../lib/demoData";
 import {
@@ -22,9 +38,15 @@ import {
 } from "../../lib/longListenBreaks";
 import { fetchLyricsFromLrcLib } from "../../lib/lrclibClient";
 import { fetchLyricsFromLyricsPlus } from "../../lib/lyricsPlusClient";
-import { recordPlayEvent } from "../../lib/playHistory";
+import { isPlaylistExcludedFromFlow, recordPlayEvent } from "../../lib/playHistory";
 import { gamifyPluginRegistry } from "../../lib/pluginRegistry";
-import { generateMultiStopSonicAdventure } from "../../lib/radioEngine";
+import {
+  buildInstantRadioQueue,
+  generateMultiStopSonicAdventure,
+  generateTunableRadio,
+  type RadioTuning,
+  type TunableRadioFlowOptions,
+} from "../../lib/radioEngine";
 import {
   AUTO_QUEUE_FROZEN_BUFFER,
   buildSmartQueueBatch,
@@ -35,10 +57,9 @@ import {
   isDontRecommendTrack,
   mergeSonicMatches,
   optimizeQueueOrder,
-  recordCompletionFeedback,
-  recordEarlySkipFeedback,
   recordManualPlayRedemption,
   recordSessionTrackPlayed,
+  recordTrackPlayOutcome,
   rerankAutoQueueTail,
   resetSessionFeedback,
   syncDontRecommendWithCompanion,
@@ -48,10 +69,20 @@ import {
   buildFlowQueueBatch,
   buildServerNativeBatch,
   buildSmartShuffleOrder,
+  computeAlbumCentroid,
+  consumeFlowGeneratedQueue,
+  getFlowSeedContext,
+  getFlowSessionRolloutSeedHex,
   getFlowSessionSeed,
   loadQueueEngineMode,
+  quickSteerAndRerankFlowTail,
+  recordRecentRadioBatch,
   rerankFlowQueueTail,
   rerankSmartShuffleOrder,
+  resetFlowLenses,
+  rotateFlowSessionRolloutSeed,
+  samplePlaylistAnchors,
+  setFlowSeedContext,
   setFlowSessionSeed,
   type ShuffleMode,
 } from "../../lib/smartQueueFlowEngine";
@@ -62,6 +93,9 @@ import type {
   ArtistSummary,
   EqSettings,
   LyricLine,
+  MyxerPreviewBadge,
+  MyxerStylePreset,
+  MyxerTuning,
   ParametricEqBand,
   RepeatMode,
   SavedQueueSnapshot,
@@ -105,7 +139,13 @@ function loadTransitionMode(): TransitionMode {
   if (typeof localStorage === "undefined") return "auto_mix";
   try {
     const raw = localStorage.getItem(TRANSITION_MODE_STORAGE_KEY);
-    if (raw === "off" || raw === "gapless" || raw === "smart_crossfade" || raw === "auto_mix") {
+    if (
+      raw === "off" ||
+      raw === "gapless" ||
+      raw === "smart_crossfade" ||
+      raw === "auto_mix" ||
+      (!IS_GAMIFY_LITE && raw === "myxer")
+    ) {
       return raw;
     }
   } catch {
@@ -406,9 +446,7 @@ export function loadSavedEq(): EqSettings {
                 id: typeof b.id === "string" && b.id.trim().length > 0 ? b.id : `band-${idx + 1}`,
                 enabled: typeof b.enabled === "boolean" ? b.enabled : true,
                 type:
-                  b.type === "peaking" || b.type === "lowshelf" || b.type === "highshelf"
-                    ? b.type
-                    : "peaking",
+                  typeof b.type === "string" ? normalizeWebAudioBiquadType(b.type) : "peaking",
                 frequency:
                   typeof b.frequency === "number" && Number.isFinite(b.frequency)
                     ? Math.max(20, Math.min(20000, b.frequency))
@@ -419,7 +457,7 @@ export function loadSavedEq(): EqSettings {
                     : 0,
                 q:
                   typeof b.q === "number" && Number.isFinite(b.q) && b.q > 0
-                    ? Math.max(0.1, Math.min(18, b.q))
+                    ? Math.max(0.05, Math.min(18, b.q))
                     : 1.0,
               }))
           : undefined;
@@ -521,6 +559,18 @@ export interface PlaybackSlice {
   isTransitioning: boolean;
   activeDeck: "A" | "B";
   autoMixStatus: AutoMixTelemetry | null;
+  nextMyxerPreview: MyxerPreviewBadge | null;
+  myxerPreset: MyxerStylePreset;
+  myxerTuning: MyxerTuning;
+  gamifyMixPlusEnabled: boolean;
+  smartSkipTarget: {
+    trackId: string;
+    title: string;
+    artist: string;
+    coverArtUrl?: string;
+    queueIndex: number;
+  } | null;
+  smartSkipInstantArmed: boolean;
   currentTime: number;
   duration: number;
   volume: number;
@@ -529,11 +579,14 @@ export interface PlaybackSlice {
   repeatMode: RepeatMode;
   infiniteQueue: boolean;
   transitionMode: TransitionMode;
+  userTransitionMode: TransitionMode;
   eqSettings: EqSettings;
   eqModalOpen: boolean;
   sleepTimerEndsAt: number | null;
   sleepTimerMinutes: number | null;
   sleepAfterTrack: boolean;
+  lastUserInteractionAt: number;
+  activeFlowPlaylistId: string | null;
   activeLyrics: LyricLine[];
   activeLyricsSource: "lyricsplus" | "lrclib" | "navidrome" | "embedded" | null;
   relatedTracks: Track[];
@@ -551,9 +604,16 @@ export interface PlaybackSlice {
     useDynamicMix?: boolean,
     syncStartSec?: number
   ) => void;
+  startRadio: (
+    seed: Track,
+    tuning?: RadioTuning,
+    flowOptions?: TunableRadioFlowOptions & { fallbackTracks?: Track[]; label?: string }
+  ) => void;
+  rerollFlowQueue: () => { count: number; seedHex: string };
   togglePlay: () => void;
   nextTrack: (fromAutoEnd?: boolean | unknown) => void;
   prevTrack: () => void;
+  instantSkipNow: () => void;
   seek: (sec: number) => void;
   setVolume: (vol: number) => void;
   toggleShuffle: () => void;
@@ -564,6 +624,16 @@ export interface PlaybackSlice {
   toggleInfiniteQueue: () => void;
   ensureInfiniteQueueAhead: () => void;
   setTransitionMode: (mode: TransitionMode) => void;
+  setMyxerPreset: (preset: MyxerStylePreset) => void;
+  setMyxerTuning: (patch: Partial<MyxerTuning>) => void;
+  setGamifyMixPlusEnabled: (enabled: boolean) => void;
+  applyPlaylistTransitionOverride: (playlistId: string | null) => TransitionMode;
+  quickSteerQueueTrack: (
+    targetTrack: Track,
+    direction: "more" | "less",
+    overrideQueue?: Track[],
+    overrideActiveIndex?: number
+  ) => Track[];
   previewAutoMixNow: () => void;
   playNext: (track: Track) => void;
   addToQueue: (track: Track) => void;
@@ -592,6 +662,7 @@ export interface PlaybackSlice {
   updateEqSettings: (patch: Partial<EqSettings>) => void;
   selectEqPreset: (presetName: string) => void;
   setSleepTimer: (mode: number | "track" | null) => void;
+  touchUserInteraction: () => void;
 }
 
 const RECENT_TRACK_IDS_KEY = "emify_recent_track_ids_v1";
@@ -680,9 +751,207 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
   let multiSkipTimer: ReturnType<typeof setTimeout> | null = null;
   let multiSkipSeq = 0;
   let autoQueueRerankTimer: ReturnType<typeof setTimeout> | null = null;
+  let radioEnrichSeq = 0;
   const manualQueuedTrackIds = new Set<string>();
   const autoQueuedTrackIds = new Set<string>();
   let lastFeedbackPlaySessionId: number | null = null;
+  let lastPlayHistorySessionId: number | null = null;
+  let hadSeekBackInSession = false;
+  let currentTrackWasManualPick = false;
+  let isAutoAdvancing = false;
+
+  const touchInteraction = () => {
+    set({ lastUserInteractionAt: Date.now() });
+  };
+
+  const buildOutcomeGuardrailContext = (st: EmifyStore, nowMs = Date.now()) => {
+    const sleepTimerActive =
+      Boolean(st.sleepTimerEndsAt && st.sleepTimerEndsAt > nowMs) || st.sleepAfterTrack;
+    const afkMinutes = Math.max(0, (nowMs - st.lastUserInteractionAt) / 60_000);
+    const excludedPlaylist = isPlaylistExcludedFromFlow(st.activeFlowPlaylistId);
+    const afkDampened = sleepTimerActive || afkMinutes > 45;
+    return { sleepTimerActive, afkMinutes, excludedPlaylist, afkDampened };
+  };
+
+  const recordTransitionOutcome = (
+    leavingTrack: Track,
+    listenedSecs: number,
+    durationSecs: number,
+    st: EmifyStore,
+    opts: { isReplay?: boolean; isAutoEnd?: boolean } = {}
+  ) => {
+    const nowMs = Date.now();
+    const ctx = buildOutcomeGuardrailContext(st, nowMs);
+    const safeListened = Math.max(0, Number.isFinite(listenedSecs) ? listenedSecs : 0);
+    const safeDur = Math.max(0, Number.isFinite(durationSecs) ? durationSecs : leavingTrack.durationSecs);
+
+    const outcomeResult = recordTrackPlayOutcome(leavingTrack, safeListened, safeDur, {
+      isReplay: opts.isReplay,
+      isPassiveAutoplay: opts.isAutoEnd,
+      isManualPick: !opts.isAutoEnd && currentTrackWasManualPick,
+      isStarred: Boolean(leavingTrack.starred),
+      hadSeekBack: hadSeekBackInSession,
+      sleepTimerActive: ctx.sleepTimerActive,
+      afkMinutes: ctx.afkMinutes,
+      excludedPlaylist: ctx.excludedPlaylist,
+      nowMs,
+    });
+
+    if (
+      !ctx.excludedPlaylist &&
+      lastPlayHistorySessionId !== st.playSessionId &&
+      (safeListened >= 2 || opts.isAutoEnd || opts.isReplay)
+    ) {
+      const completionPct =
+        safeDur > 0 ? Math.max(0, Math.min(100, Math.round((safeListened / safeDur) * 100))) : undefined;
+      recordPlayEvent(leavingTrack, nowMs, {
+        listenedSecs: safeListened,
+        completionPct,
+        outcome: outcomeResult.outcome,
+        afkDampened: ctx.afkDampened,
+        isReplay: opts.isReplay,
+      });
+      lastPlayHistorySessionId = st.playSessionId;
+    }
+
+    return outcomeResult;
+  };
+
+  const syncEffectiveTransitionForPlaylist = (
+    playlistId: string | null,
+    baseGlobalMode: TransitionMode
+  ): TransitionMode => {
+    const pref =
+      !IS_GAMIFY_LITE && playlistId ? getPlaylistTransitionPref(playlistId) : "default";
+    const effective = resolveEffectiveTransitionMode(pref, baseGlobalMode);
+    audioEngine.setTransitionMode(effective);
+    return effective;
+  };
+
+  const inferAndSetFlowSeedContext = (
+    track: Track,
+    sourceQueue: Track[] | undefined,
+    st: EmifyStore,
+    fromShuffle = false
+  ): string | null => {
+    const queueList = sourceQueue && sourceQueue.length > 0 ? sourceQueue : [track];
+
+    // 1a. Explicit playlist queue tagged via registerPlaylistPlaybackQueue (works from any view!)
+    const taggedPlaylistId = peekPlaylistPlaybackQueue(sourceQueue);
+    if (taggedPlaylistId) {
+      const accountKey = getLocalPlaylistsAccountKey(st.serverConfig);
+      const localPl = getLocalPlaylistById(accountKey, taggedPlaylistId);
+      const plName =
+        localPl?.name ??
+        st.playlists.find((p) => p.id === taggedPlaylistId)?.name ??
+        "Playlist";
+      setFlowSeedContext({
+        kind: "playlist",
+        label: plName,
+        playlistId: taggedPlaylistId,
+        playlistAnchors: samplePlaylistAnchors(queueList, 5),
+        seedTrackId: track.id,
+      });
+      return taggedPlaylistId;
+    }
+
+    // 1b. Playlist context (active playlist detail view or matching selectedPlaylistTracks)
+    let isSelectedPlaylistQueue = false;
+    if (st.selectedPlaylistId) {
+      if (st.selectedPlaylistTracks.length > 0 && sourceQueue === st.selectedPlaylistTracks) {
+        isSelectedPlaylistQueue = true;
+      } else if (st.activeTab === "playlist_detail") {
+        const accountKey = getLocalPlaylistsAccountKey(st.serverConfig);
+        const localPl = getLocalPlaylistById(accountKey, st.selectedPlaylistId);
+        const serverPl = st.playlists.find((p) => p.id === st.selectedPlaylistId);
+        const knownIds = new Set<string>([
+          ...st.selectedPlaylistTracks.map((t) => t.id),
+          ...(localPl?.trackIds ?? []),
+          ...(serverPl?.trackIds ?? []),
+        ]);
+        // Only match when queue overlaps the selected playlist (or playlist tracks aren't loaded in synthetic tests)
+        isSelectedPlaylistQueue =
+          knownIds.size === 0 || queueList.some((t) => knownIds.has(t.id));
+      }
+    }
+    if (isSelectedPlaylistQueue && st.selectedPlaylistId) {
+      const plName =
+        st.playlists.find((p) => p.id === st.selectedPlaylistId)?.name ?? "Playlist";
+      setFlowSeedContext({
+        kind: "playlist",
+        label: plName,
+        playlistId: st.selectedPlaylistId,
+        playlistAnchors: samplePlaylistAnchors(queueList, 5),
+        seedTrackId: track.id,
+      });
+      return st.selectedPlaylistId;
+    }
+
+    // 2. Album context (all/most tracks share the same album, or in album detail view)
+    if (queueList.length > 1) {
+      const seedAlbumKey = (track.albumId || track.album || "").trim().toLowerCase();
+      const sameAlbumCount = seedAlbumKey
+        ? queueList.filter(
+            (t) => (t.albumId || t.album || "").trim().toLowerCase() === seedAlbumKey
+          ).length
+        : 0;
+      if (
+        st.activeTab === "album_detail" ||
+        (seedAlbumKey && sameAlbumCount / queueList.length >= 0.85)
+      ) {
+        const albumName = track.album || st.selectedAlbum?.name || "Album";
+        setFlowSeedContext({
+          kind: "album",
+          label: albumName,
+          albumId: track.albumId || st.selectedAlbum?.id,
+          albumName,
+          albumCentroid: computeAlbumCentroid(queueList),
+          seedTrackId: track.id,
+        });
+        return null;
+      }
+
+      // 3. Artist context (all/most tracks share the same artist, or in artist detail view)
+      const seedArtistKey = (track.artist || "").trim().toLowerCase();
+      const sameArtistCount = seedArtistKey
+        ? queueList.filter((t) => (t.artist || "").trim().toLowerCase() === seedArtistKey).length
+        : 0;
+      if (
+        st.activeTab === "artist_detail" ||
+        (seedArtistKey && sameArtistCount / queueList.length >= 0.85)
+      ) {
+        const artistName = track.artist || st.selectedArtistName || "Artist";
+        setFlowSeedContext({
+          kind: "artist",
+          label: artistName,
+          artistName,
+          seedTrackId: track.id,
+        });
+        return null;
+      }
+
+      // 4. Shuffled / playlists tab multi-track launch -> multi-anchor playlist context
+      if (fromShuffle || st.activeTab === "playlists") {
+        setFlowSeedContext({
+          kind: "playlist",
+          label: "Playlist",
+          playlistId: null,
+          playlistAnchors: samplePlaylistAnchors(queueList, 5),
+          seedTrackId: track.id,
+        });
+        return null;
+      }
+    }
+
+    // 5. Default single-song seed context
+    setFlowSeedContext({
+      kind: "song",
+      label: track.title,
+      artistName: track.artist,
+      seedTrackId: track.id,
+    });
+    return null;
+  };
 
   const markAutoQueued = (batch: Track[]) => {
     for (const t of batch) {
@@ -719,6 +988,47 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     }
   };
 
+  let smartSkipDisarmTimer: ReturnType<typeof setTimeout> | null = null;
+  let androidSmartSkipClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearSmartSkipGuard = () => {
+    if (smartSkipDisarmTimer !== null) {
+      clearTimeout(smartSkipDisarmTimer);
+      smartSkipDisarmTimer = null;
+    }
+    if (androidSmartSkipClearTimer !== null) {
+      clearTimeout(androidSmartSkipClearTimer);
+      androidSmartSkipClearTimer = null;
+    }
+    const st = get();
+    if (st.smartSkipTarget !== null || st.smartSkipInstantArmed) {
+      set({ smartSkipTarget: null, smartSkipInstantArmed: false });
+    }
+  };
+
+  const handleSmartSkipInProgressGuard = (): boolean => {
+    const st = get();
+    const activeSmartSkip =
+      st.smartSkipTarget !== null && (st.isTransitioning || androidSmartSkipClearTimer !== null);
+    if (!activeSmartSkip) return false;
+
+    if (!st.smartSkipInstantArmed) {
+      set({ smartSkipInstantArmed: true });
+      if (smartSkipDisarmTimer !== null) clearTimeout(smartSkipDisarmTimer);
+      smartSkipDisarmTimer = setTimeout(() => {
+        smartSkipDisarmTimer = null;
+        if (get().smartSkipInstantArmed) {
+          set({ smartSkipInstantArmed: false });
+        }
+      }, 3000);
+      notify("Smart Skip in progress — skip again to instant skip");
+      return true;
+    }
+
+    get().instantSkipNow();
+    return true;
+  };
+
   const clearActiveAutoMixTransition = () => {
     try {
       (
@@ -729,6 +1039,7 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     } catch {
       // ignore in synthetic/mocked audioEngine environments
     }
+    clearSmartSkipGuard();
     const st = get();
     if (st.isTransitioning || st.autoMixStatus !== null) {
       set({ isTransitioning: false, autoMixStatus: null });
@@ -821,6 +1132,17 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     // when shouldMixSkip is true, let crossfadeToTrack handle mid-mix tightening cleanly!
     if (!shouldMixSkip) {
       clearActiveAutoMixTransition();
+    } else if (st.isPlaying) {
+      set({
+        smartSkipTarget: {
+          trackId: targetTrack.id,
+          title: targetTrack.title,
+          artist: targetTrack.artist,
+          coverArtUrl: targetTrack.coverArtUrl,
+          queueIndex: targetIdx,
+        },
+        smartSkipInstantArmed: false,
+      });
     }
     if (shouldMixSkip && st.smartSkipEnabled && st.multiSkipMixEnabled && st.isPlaying) {
       // Update queueIndex & displayed track immediately on every click,
@@ -868,6 +1190,21 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     isTransitioning: false,
     activeDeck: "A",
     autoMixStatus: null,
+    nextMyxerPreview: null,
+    myxerPreset: audioEngine.getMyxerPreset(),
+    myxerTuning: audioEngine.getMyxerTuning(),
+    gamifyMixPlusEnabled: (() => {
+      const enabled = IS_GAMIFY_LITE ? false : isGamifyMixPlusEnabled();
+      (
+        audioEngine as { setGamifyMixPlusEnabled?: (v: boolean) => void }
+      ).setGamifyMixPlusEnabled?.(enabled);
+      if (enabled) {
+        void hydrateGamifaiCacheFromIdb();
+      }
+      return enabled;
+    })(),
+    smartSkipTarget: null,
+    smartSkipInstantArmed: false,
     currentTime: 0,
     duration: DEMO_TRACKS[0].durationSecs,
     volume: initialVolume,
@@ -875,6 +1212,7 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     shuffleMode: "off",
     repeatMode: "off",
     infiniteQueue: loadSavedInfiniteQueue(),
+    userTransitionMode: loadTransitionMode(),
     transitionMode: (() => {
       const saved = loadTransitionMode();
       audioEngine.setTransitionMode(saved);
@@ -885,6 +1223,8 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     sleepTimerEndsAt: null,
     sleepTimerMinutes: null,
     sleepAfterTrack: false,
+    lastUserInteractionAt: Date.now(),
+    activeFlowPlaylistId: null,
     activeLyrics: DEMO_TRACKS[0].syncedLyrics ?? [],
     activeLyricsSource: DEMO_TRACKS[0].syncedLyrics?.length ? "embedded" : null,
     relatedTracks: DEMO_TRACKS.slice(1, 5),
@@ -893,6 +1233,136 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     vocalAttenuation: 0,
     vocalPreset: "original",
     lyricsOffsetSec: 0,
+
+    startRadio: (seed, tuning = "Blend", flowOptions) => {
+      const st = get();
+      // Remember tracks from the previous queue so restarting Radio immediately explores fresh picks
+      if (st.queue.length > 1) {
+        const prevAuto = st.queue.filter((t) => autoQueuedTrackIds.has(t.id));
+        if (prevAuto.length > 0) {
+          recordRecentRadioBatch(prevAuto);
+        }
+      }
+      const sessionRolloutSeed = rotateFlowSessionRolloutSeed(flowOptions?.rolloutSeed);
+      const catalog = st.tracks.length > 0 ? st.tracks : (flowOptions?.fallbackTracks ?? [seed]);
+      const resolvedFlowOptions: TunableRadioFlowOptions = {
+        seedContext: flowOptions?.seedContext,
+        artists: flowOptions?.artists ?? st.artists,
+        rolloutSeed: sessionRolloutSeed,
+      };
+      // 1. Instant zero-latency Flow v2 queue using cached sonic matches + local catalog (<15ms)
+      const instantTracks = buildInstantRadioQueue(seed, tuning, catalog, resolvedFlowOptions, 25);
+      const initialQueue =
+        instantTracks.length > 1
+          ? instantTracks
+          : flowOptions?.fallbackTracks && flowOptions.fallbackTracks.length > 0
+            ? flowOptions.fallbackTracks
+            : [seed];
+      get().playTrack(initialQueue[0], initialQueue, 0);
+      const label = flowOptions?.label || seed.title;
+      notify(`Started ${label} Endless Queue (${initialQueue.length} tracks)`, { tone: "success" });
+
+      // 2. Background AudioMuse-AI / OpenSubsonic enrichment without blocking playback
+      const reqSeq = ++radioEnrichSeq;
+      void generateTunableRadio(
+        seed,
+        tuning,
+        catalog,
+        st.serverConfig.companionUrl,
+        st.companionConnected,
+        undefined,
+        [],
+        resolvedFlowOptions
+      )
+        .then((res) => {
+          if (reqSeq !== radioEnrichSeq) return;
+          if (res.source !== "audiomuse_ai" || res.tracks.length <= 2) return;
+          const live = get();
+          if (live.jamSession || live.queue.length === 0) return;
+          if (getFlowSessionSeed()?.id !== seed.id) return;
+
+          const safeIdx = Math.max(0, Math.min(live.queue.length - 1, live.queueIndex));
+          // Preserve currently playing track + next 1 pre-cached track so audio never hitches
+          const keepCount = Math.min(live.queue.length, safeIdx + 2);
+          const lockedHead = live.queue.slice(0, keepCount);
+          const lockedIds = new Set(lockedHead.map((t) => t.id));
+          const manualTail = live.queue
+            .slice(keepCount)
+            .filter((t) => manualQueuedTrackIds.has(t.id) && !lockedIds.has(t.id));
+          for (const t of manualTail) lockedIds.add(t.id);
+
+          const enrichedTail = res.tracks.slice(1).filter((t) => !lockedIds.has(t.id));
+          if (enrichedTail.length === 0) return;
+
+          markAutoQueued(enrichedTail);
+          const nextQueue = [...lockedHead, ...manualTail, ...enrichedTail];
+          set({ queue: nextQueue, shuffleOrder: [], shuffleCursor: 0 });
+          emitQueueUpdated();
+          get().syncUpcomingNextTrack({ triggerPreCache: true, syncAndroid: false });
+        })
+        .catch(() => {
+          // Keep instant local Flow queue on network error
+        });
+    },
+
+    rerollFlowQueue: () => {
+      const st = get();
+      const seedTrack = st.currentTrack ?? st.queue[st.queueIndex] ?? null;
+      const newSeed = rotateFlowSessionRolloutSeed();
+      const seedHex = getFlowSessionRolloutSeedHex();
+      if (!seedTrack || st.jamSession || st.tracks.length < 2) {
+        return { count: 0, seedHex };
+      }
+
+      const safeIdx = Math.max(0, Math.min(st.queue.length - 1, st.queueIndex));
+      const lockedHead = st.queue.slice(0, safeIdx + 1);
+      const currentTail = st.queue.slice(safeIdx + 1);
+      if (currentTail.length > 0) {
+        recordRecentRadioBatch(currentTail);
+      }
+
+      const manualTail = currentTail.filter((t) => manualQueuedTrackIds.has(t.id));
+      const keepIds = new Set([...lockedHead, ...manualTail].map((t) => t.id));
+      const desiredCount = Math.max(20, currentTail.length - manualTail.length);
+      const sonicMatches = mergeSonicMatches(
+        st.relatedTracks,
+        getCachedSonicMatches(seedTrack.id)
+      );
+
+      const freshBatch = buildFlowQueueBatch(
+        seedTrack,
+        st.tracks,
+        [...lockedHead, ...manualTail],
+        sonicMatches,
+        st.smartQueueMode,
+        desiredCount,
+        {
+          originalSeed: getFlowSessionSeed() ?? seedTrack,
+          seedContext: getFlowSeedContext(),
+          artists: st.artists,
+          sessionDepth: getSessionFeedbackState().sessionTrackDepth,
+          rolloutSeed: newSeed,
+        }
+      ).filter((t) => !keepIds.has(t.id));
+
+      if (freshBatch.length === 0) {
+        return { count: 0, seedHex };
+      }
+
+      // Clear old auto-queued IDs in the replaced tail and mark the fresh batch as auto-queued
+      for (const t of currentTail) {
+        if (!manualQueuedTrackIds.has(t.id)) {
+          autoQueuedTrackIds.delete(t.id);
+        }
+      }
+      markAutoQueued(freshBatch);
+
+      const nextQueue = [...lockedHead, ...manualTail, ...freshBatch];
+      set({ queue: nextQueue, shuffleOrder: [], shuffleCursor: 0 });
+      emitQueueUpdated();
+      get().syncUpcomingNextTrack({ triggerPreCache: true, syncAndroid: false });
+      return { count: freshBatch.length, seedHex };
+    },
 
     playTrack: (
       track,
@@ -920,24 +1390,39 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       const prevCurrentTime = s0.currentTime;
       const prevDuration = s0.duration > 0 ? s0.duration : (prevTrack?.durationSecs ?? 0);
 
-      // Track replay, completion, and Energy Curve session depth cleanly (once per session)
+      const isNewSessionQueue = Boolean(newQueue && newQueue.length > 0 && newQueue !== prevQueue);
+
+      // Track 4-zone play outcome, replay, completion, and Energy Curve session depth cleanly (once per session)
+      if (!fromJamSync && !isAutoAdvancing) {
+        touchInteraction();
+      }
       if (!fromJamSync && prevTrack) {
         if (prevTrack.id === track.id && prevCurrentTime > 0) {
-          recordCompletionFeedback(prevTrack, prevCurrentTime, prevDuration, { isReplay: true });
+          recordTransitionOutcome(prevTrack, prevCurrentTime, prevDuration, s0, {
+            isReplay: true,
+          });
           lastFeedbackPlaySessionId = prevPlaySessionId;
         } else if (prevTrack.id !== track.id) {
-          if (lastFeedbackPlaySessionId !== prevPlaySessionId && prevDuration > 0) {
-            if (recordCompletionFeedback(prevTrack, prevCurrentTime, prevDuration)) {
-              lastFeedbackPlaySessionId = prevPlaySessionId;
-            }
+          // Manual new song / Radio / playlist picks should NEVER punish the previous unfinished track as a skip.
+          // Real skips are recorded in nextTrack(); here only record completion if the previous track actually finished (>=85%).
+          const prevFinished =
+            isAutoAdvancing || (prevDuration > 0 && prevCurrentTime / prevDuration >= 0.85);
+          if (lastFeedbackPlaySessionId !== prevPlaySessionId && prevDuration > 0 && prevFinished) {
+            recordTransitionOutcome(prevTrack, prevCurrentTime, prevDuration, s0, {
+              isAutoEnd: isAutoAdvancing,
+            });
+            lastFeedbackPlaySessionId = prevPlaySessionId;
           }
           recordSessionTrackPlayed();
         }
       }
+      hadSeekBackInSession = false;
+      currentTrackWasManualPick = !fromJamSync && !isAutoAdvancing;
 
-      const isNewSessionQueue = Boolean(newQueue && newQueue.length > 0 && newQueue !== prevQueue);
       if (isNewSessionQueue) {
         clearPendingAutoQueueRerank();
+        resetSessionFeedback();
+        resetFlowLenses();
         manualQueuedTrackIds.clear();
         autoQueuedTrackIds.clear();
       }
@@ -953,10 +1438,29 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
               streamUrl: resolveTrackStreamUrl(track, client, prefs) ?? track.streamUrl,
             }
           : track;
+      const autoGenMeta = isNewSessionQueue ? consumeFlowGeneratedQueue(newQueue) : null;
+      let nextActivePlaylistId = s0.activeFlowPlaylistId;
       if (isNewSessionQueue || !getFlowSessionSeed()) {
         setFlowSessionSeed(resolvedTrack);
+        if (autoGenMeta?.isAutoGenerated && autoGenMeta.seedContext) {
+          setFlowSeedContext(autoGenMeta.seedContext);
+          nextActivePlaylistId = autoGenMeta.seedContext.playlistId ?? null;
+        } else {
+          nextActivePlaylistId = inferAndSetFlowSeedContext(resolvedTrack, newQueue, s0);
+        }
       }
-      if (isNewSessionQueue) {
+      const baseUserMode =
+        !s0.activeFlowPlaylistId ||
+        getPlaylistTransitionPref(s0.activeFlowPlaylistId) === "default"
+          ? s0.transitionMode
+          : s0.userTransitionMode;
+      const nextEffectiveTransition = isNewSessionQueue
+        ? syncEffectiveTransitionForPlaylist(nextActivePlaylistId, baseUserMode)
+        : s0.transitionMode;
+      if (autoGenMeta?.isAutoGenerated && newQueue && newQueue.length > 1) {
+        markAutoQueued(newQueue.slice(1));
+      }
+      if (isNewSessionQueue && !isPlaylistExcludedFromFlow(nextActivePlaylistId)) {
         recordManualPlayRedemption(resolvedTrack);
       }
 
@@ -1017,6 +1521,9 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
         playSessionId: nextPlaySessionId,
         scrobbledPlaySessionId: null,
         lastAutoEndedPlaySessionId: null,
+        activeFlowPlaylistId: nextActivePlaylistId,
+        userTransitionMode: baseUserMode,
+        transitionMode: nextEffectiveTransition,
         duration: resolvedTrack.durationSecs,
         currentTime: 0,
         activeLyrics: resolvedTrack.syncedLyrics ?? [],
@@ -1058,11 +1565,23 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           );
         }
         audioEngine.preloadNext(resolvedNext);
+        const curSt = get();
+        if (!IS_GAMIFY_LITE && curSt.queue.length > 1 && curSt.repeatMode !== "one") {
+          const upcomingBatch = curSt.queue.slice(curSt.queueIndex + 1, curSt.queueIndex + 6);
+          if (upcomingBatch.length > 0) {
+            void audioEngine.prewarmQueueLoudness(upcomingBatch);
+          }
+        }
       }
 
-      // Record exact timestamped play event (v2.5.0 Wrapped/Streaks), emit plugin event & trigger Next-N pre-cache
+      // Reset Long-Listen tap state, emit plugin event & trigger Next-N pre-cache
+      // (Enriched play history with listenedSecs/completionPct/outcome is recorded on track transition;
+      //  only record an immediate entry on cold start when there was no previous track and playlist is not excluded.)
       lastLongListenNextClickMs = 0;
-      recordPlayEvent(resolvedTrack);
+      if (!prevTrack && !isPlaylistExcludedFromFlow(nextActivePlaylistId)) {
+        const startCtx = buildOutcomeGuardrailContext({ ...s0, activeFlowPlaylistId: nextActivePlaylistId });
+        recordPlayEvent(resolvedTrack, Date.now(), { afkDampened: startCtx.afkDampened });
+      }
       gamifyPluginRegistry.emit("track:changed", { track: resolvedTrack });
       emitPlaybackState();
       emitQueueUpdated();
@@ -1199,6 +1718,7 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
 
     togglePlay: () => {
       clearPendingMultiSkip();
+      touchInteraction();
       const s = get();
       if (s.jamSession) {
         const canControl =
@@ -1267,7 +1787,33 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
         s.sendRemoteCommand({ targetDeviceId: remoteTarget, command: "next" });
         return;
       }
+      if (!isAutoEnd && handleSmartSkipInProgressGuard()) {
+        return;
+      }
       if (isAndroidTauriRuntime() && s.currentTrack?.source !== "local_private") {
+        if (!isAutoEnd && (s.dynamicSkipEnabled || s.smartSkipEnabled) && s.isPlaying) {
+          const safeIdx = Math.max(0, Math.min(s.queue.length - 1, s.queueIndex));
+          const nextIdx = s.queue.length > 0 ? (safeIdx + 1) % s.queue.length : 0;
+          const nextTarget = s.queue[nextIdx];
+          if (nextTarget) {
+            set({
+              smartSkipTarget: {
+                trackId: nextTarget.id,
+                title: nextTarget.title,
+                artist: nextTarget.artist,
+                coverArtUrl: nextTarget.coverArtUrl,
+                queueIndex: nextIdx,
+              },
+              smartSkipInstantArmed: false,
+            });
+            if (androidSmartSkipClearTimer !== null) clearTimeout(androidSmartSkipClearTimer);
+            const clearMs = Math.max(1800, Math.round((s.dynamicSkipDurationSec || 2.5) * 1000) + 600);
+            androidSmartSkipClearTimer = setTimeout(() => {
+              androidSmartSkipClearTimer = null;
+              clearSmartSkipGuard();
+            }, clearMs);
+          }
+        }
         sendAutoTransport("next");
         return;
       }
@@ -1297,15 +1843,18 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           const isDoubleTap =
             lastLongListenNextClickMs > 0 && now - lastLongListenNextClickMs < 650;
           if (!isDoubleTap) {
-            const cached = getCachedTrackBreaks(activeLongTrack.id);
-            if (!cached) {
-              const companionBase = s.companionConnected
-                ? resolveLongListenCompanionBase(s)
-                : "";
+            const embeddedBreaks =
+              Array.isArray(activeLongTrack.breaksSec) && activeLongTrack.breaksSec.length > 0
+                ? activeLongTrack.breaksSec
+                : null;
+            const cached = embeddedBreaks ?? getCachedTrackBreaks(activeLongTrack.id);
+            if (!cached && s.companionConnected) {
+              const companionBase = resolveLongListenCompanionBase(s);
               void fetchTrackBreaks(
                 companionBase,
                 companionAuthHeaders(s.serverConfig),
-                activeLongTrack
+                activeLongTrack,
+                longDur
               ).catch(() => {});
             }
             const breaks =
@@ -1330,30 +1879,32 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       }
 
       if (!isAutoEnd) {
+        touchInteraction();
         clearPendingAutoQueueRerank();
         clearActiveAutoMixTransition();
       }
 
-      // Record live session feedback (completion on auto-end / >=80%, or early skip on >=2s & <20% & <30s)
+      // Record live 4-zone play outcome & enriched play history (with AFK/sleep-timer/excluded-playlist guardrails).
+      // Never penalize a track that was skipped while paused (unless it had already reached >=85% completion).
       const leavingTrack = s.currentTrack ?? queue[queueIndex] ?? null;
       const leavingDuration = s.duration > 0 ? s.duration : (leavingTrack?.durationSecs ?? 0);
+      const isPausedManualSkip = !isAutoEnd && !s.isPlaying;
+      const alreadyFinished = leavingDuration > 0 && s.currentTime / leavingDuration >= 0.85;
       let wasEarlySkip = false;
-      if (leavingTrack && leavingDuration > 0 && lastFeedbackPlaySessionId !== s.playSessionId) {
-        if (isAutoEnd) {
-          recordCompletionFeedback(
-            leavingTrack,
-            Math.max(s.currentTime, leavingDuration),
-            leavingDuration
-          );
-          lastFeedbackPlaySessionId = s.playSessionId;
-        } else {
-          wasEarlySkip = recordEarlySkipFeedback(leavingTrack, s.currentTime, leavingDuration);
-          if (wasEarlySkip) {
-            lastFeedbackPlaySessionId = s.playSessionId;
-          } else if (recordCompletionFeedback(leavingTrack, s.currentTime, leavingDuration)) {
-            lastFeedbackPlaySessionId = s.playSessionId;
-          }
-        }
+      if (
+        leavingTrack &&
+        leavingDuration > 0 &&
+        lastFeedbackPlaySessionId !== s.playSessionId &&
+        (!isPausedManualSkip || alreadyFinished)
+      ) {
+        const listenedSecs = isAutoEnd
+          ? Math.max(s.currentTime, leavingDuration)
+          : Math.max(0, s.currentTime);
+        const outcomeRes = recordTransitionOutcome(leavingTrack, listenedSecs, leavingDuration, s, {
+          isAutoEnd,
+        });
+        wasEarlySkip = !isAutoEnd && outcomeRes.outcome === "early_skip" && !outcomeRes.ignored;
+        lastFeedbackPlaySessionId = s.playSessionId;
       }
 
       const effShuffleMode = resolveEffectiveShuffleMode(s);
@@ -1384,7 +1935,12 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           if (batch.length > 0) {
             markAutoQueued(batch);
             const extendedQueue = [...queue, ...batch];
-            dispatchSkip(batch[0], extendedQueue, queue.length, shouldMixSkip);
+            isAutoAdvancing = isAutoEnd;
+            try {
+              dispatchSkip(batch[0], extendedQueue, queue.length, shouldMixSkip);
+            } finally {
+              isAutoAdvancing = false;
+            }
             return;
           }
         }
@@ -1394,11 +1950,17 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
         return;
       }
       const nextIdx = (safeQueueIndex + 1) % queue.length;
-      dispatchSkip(queue[nextIdx], queue, nextIdx, shouldMixSkip);
+      isAutoAdvancing = isAutoEnd;
+      try {
+        dispatchSkip(queue[nextIdx], queue, nextIdx, shouldMixSkip);
+      } finally {
+        isAutoAdvancing = false;
+      }
     },
 
     prevTrack: () => {
       clearPendingMultiSkip();
+      touchInteraction();
       const s = get();
       if (s.jamSession) {
         const canControl =
@@ -1413,7 +1975,33 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
         s.sendRemoteCommand({ targetDeviceId: remoteTarget, command: "prev" });
         return;
       }
+      if (handleSmartSkipInProgressGuard()) {
+        return;
+      }
       if (isAndroidTauriRuntime() && s.currentTrack?.source !== "local_private") {
+        if ((s.dynamicSkipEnabled || s.smartSkipEnabled) && s.isPlaying && s.currentTime <= 3) {
+          const safeIdx = Math.max(0, Math.min(s.queue.length - 1, s.queueIndex));
+          const prevIdx = s.queue.length > 0 ? (safeIdx - 1 + s.queue.length) % s.queue.length : 0;
+          const prevTarget = s.queue[prevIdx];
+          if (prevTarget) {
+            set({
+              smartSkipTarget: {
+                trackId: prevTarget.id,
+                title: prevTarget.title,
+                artist: prevTarget.artist,
+                coverArtUrl: prevTarget.coverArtUrl,
+                queueIndex: prevIdx,
+              },
+              smartSkipInstantArmed: false,
+            });
+            if (androidSmartSkipClearTimer !== null) clearTimeout(androidSmartSkipClearTimer);
+            const clearMs = Math.max(1800, Math.round((s.dynamicSkipDurationSec || 2.5) * 1000) + 600);
+            androidSmartSkipClearTimer = setTimeout(() => {
+              androidSmartSkipClearTimer = null;
+              clearSmartSkipGuard();
+            }, clearMs);
+          }
+        }
         sendAutoTransport("prev");
         return;
       }
@@ -1435,15 +2023,18 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
         longDur >= LONG_LISTEN_MIN_DURATION_SEC &&
         loadLongListenSkipEnabled()
       ) {
-        const cached = getCachedTrackBreaks(activeLongTrack.id);
-        if (!cached) {
-          const companionBase = s.companionConnected
-            ? resolveLongListenCompanionBase(s)
-            : "";
+        const embeddedBreaks =
+          Array.isArray(activeLongTrack.breaksSec) && activeLongTrack.breaksSec.length > 0
+            ? activeLongTrack.breaksSec
+            : null;
+        const cached = embeddedBreaks ?? getCachedTrackBreaks(activeLongTrack.id);
+        if (!cached && s.companionConnected) {
+          const companionBase = resolveLongListenCompanionBase(s);
           void fetchTrackBreaks(
             companionBase,
             companionAuthHeaders(s.serverConfig),
-            activeLongTrack
+            activeLongTrack,
+            longDur
           ).catch(() => {});
         }
         const breaks =
@@ -1474,9 +2065,35 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       dispatchSkip(queue[prevIdx], queue, prevIdx, shouldMixSkip);
     },
 
+    instantSkipNow: () => {
+      clearPendingMultiSkip();
+      const s = get();
+      const target = s.smartSkipTarget;
+      clearSmartSkipGuard();
+      if (isAndroidTauriRuntime() && s.currentTrack?.source !== "local_private") {
+        sendAutoTransport("instant_skip");
+        return;
+      }
+      clearActiveAutoMixTransition();
+      if (target) {
+        const idx =
+          s.queue[target.queueIndex]?.id === target.trackId
+            ? target.queueIndex
+            : s.queue.findIndex((t) => t.id === target.trackId);
+        const trackObj = idx >= 0 ? s.queue[idx] : s.currentTrack;
+        if (trackObj) {
+          get().playTrack(trackObj, s.queue, idx >= 0 ? idx : s.queueIndex, false, false);
+        }
+      }
+    },
+
     seek: (sec) => {
       const s = get();
       if (!Number.isFinite(sec)) return;
+      touchInteraction();
+      if (sec <= s.currentTime - 10) {
+        hadSeekBackInSession = true;
+      }
       const remoteTarget = getActiveRemoteConnectDeviceId(s);
       if (remoteTarget) {
         const remoteDur = s.remotePlaybackState?.durationSec || sec;
@@ -1495,8 +2112,8 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           s.jamRole === "host" || s.jamSession.permissions.guestCanControlPlayback;
         if (!canControl) return;
       }
-      const dur = current.durationSecs ?? s.duration;
-      const clamped = Math.max(0, Math.min(dur || sec, sec));
+      const dur = Math.max(s.duration || 0, current.durationSecs || 0);
+      const clamped = dur > 0 ? Math.max(0, Math.min(dur, sec)) : Math.max(0, sec);
       if (isAndroidTauriRuntime() && current.source !== "local_private") {
         set({ currentTime: clamped });
         sendAutoSeek(clamped);
@@ -1628,11 +2245,13 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       const curMode = resolveEffectiveShuffleMode(s);
       const nextMode: ShuffleMode =
         curMode === "off" ? "smart" : curMode === "smart" ? "random" : "off";
+      audioEngine.setShuffleEnabled(nextMode !== "off");
       get().setShuffleMode(nextMode);
     },
 
     playShuffled: (tracks, mode = "smart") => {
       if (!tracks || tracks.length === 0) return;
+      touchInteraction();
       const order =
         mode === "smart"
           ? buildSmartShuffleOrder(tracks, -1, {
@@ -1641,9 +2260,18 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
             })
           : buildShuffleOrder(tracks.length, Math.floor(Math.random() * tracks.length));
       const shuffledQueue = order.map((i) => tracks[i]).filter(Boolean);
+      const taggedPl = peekPlaylistPlaybackQueue(tracks);
+      if (taggedPl) {
+        registerPlaylistPlaybackQueue(shuffledQueue, taggedPl);
+      }
       const startTrack = shuffledQueue[0] ?? tracks[0];
+      const stBefore = get();
       get().playTrack(startTrack, shuffledQueue, 0);
+      const plId = inferAndSetFlowSeedContext(startTrack, shuffledQueue, stBefore, true);
+      const effTransition = syncEffectiveTransitionForPlaylist(plId, get().userTransitionMode);
       set({
+        activeFlowPlaylistId: plId,
+        transitionMode: effTransition,
         unshuffledQueue: [...tracks],
         shuffleMode: mode,
         shuffle: true,
@@ -1759,14 +2387,96 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     },
 
     setTransitionMode: (transitionMode) => {
-      audioEngine.setTransitionMode(transitionMode);
-      persistTransitionMode(transitionMode);
-      set({ transitionMode });
+      const resolved: TransitionMode =
+        IS_GAMIFY_LITE && transitionMode === "myxer" ? "auto_mix" : transitionMode;
+      audioEngine.setTransitionMode(resolved);
+      persistTransitionMode(resolved);
+      set({
+        userTransitionMode: resolved,
+        transitionMode: resolved,
+        nextMyxerPreview: audioEngine.getNextMyxerPreview(),
+      });
+    },
+
+    setMyxerPreset: (preset) => {
+      audioEngine.setMyxerPreset(preset);
+      set({
+        myxerPreset: preset,
+        nextMyxerPreview: audioEngine.getNextMyxerPreview(),
+      });
+    },
+
+    setMyxerTuning: (patch) => {
+      const next = audioEngine.setMyxerTuning(patch);
+      set({
+        myxerTuning: next,
+        nextMyxerPreview: audioEngine.getNextMyxerPreview(),
+      });
+    },
+
+    setGamifyMixPlusEnabled: (enabled) => {
+      const resolved = IS_GAMIFY_LITE ? false : setGamifyMixPlusEnabledStorage(enabled);
+      (
+        audioEngine as { setGamifyMixPlusEnabled?: (v: boolean) => void }
+      ).setGamifyMixPlusEnabled?.(resolved);
+      set({
+        gamifyMixPlusEnabled: resolved,
+        nextMyxerPreview: audioEngine.getNextMyxerPreview(),
+      });
+      if (resolved) {
+        void hydrateGamifaiCacheFromIdb().then(() => {
+          const s = get();
+          const targets = [...s.queue, ...s.tracks];
+          if (targets.length === 0) return;
+          const cfg =
+            !s.serverConfig.companionUrl && s.gciToolsetEnabled
+              ? { ...s.serverConfig, companionUrl: "http://127.0.0.1:4534" }
+              : s.serverConfig;
+          void prefetchGamifaiProfiles(cfg, targets, { enqueueMissing: true });
+        });
+      }
+    },
+
+    applyPlaylistTransitionOverride: (playlistId) => {
+      const s = get();
+      const effective = syncEffectiveTransitionForPlaylist(playlistId, s.userTransitionMode);
+      set({ transitionMode: effective });
+      return effective;
+    },
+
+    quickSteerQueueTrack: (targetTrack, direction, overrideQueue, overrideActiveIndex) => {
+      const s = get();
+      const baseQueue = overrideQueue ?? s.queue;
+      const rawIdx = overrideActiveIndex ?? s.queueIndex;
+      const safeIdx =
+        baseQueue.length > 0 ? Math.max(0, Math.min(baseQueue.length - 1, rawIdx)) : -1;
+      const tail = safeIdx >= 0 ? baseQueue.slice(safeIdx + 1) : baseQueue;
+      const pinnedIds = buildPinnedTailIds(tail, false);
+      const anchor = (safeIdx >= 0 ? baseQueue[safeIdx] : null) ?? s.currentTrack ?? null;
+      const sonicMatches = mergeSonicMatches(s.relatedTracks, getCachedSonicMatches(anchor?.id));
+      const reranked = quickSteerAndRerankFlowTail(baseQueue, safeIdx, targetTrack, direction, {
+        manualTrackIds: pinnedIds,
+        sonicMatches,
+        mode: s.smartQueueMode,
+        catalog: s.tracks,
+        artists: s.artists,
+      });
+      set({
+        queue: reranked,
+        ...(safeIdx >= 0 ? { queueIndex: safeIdx } : {}),
+        shuffleOrder: [],
+        shuffleCursor: 0,
+      });
+      get().syncUpcomingNextTrack({ triggerPreCache: true, syncAndroid: true });
+      emitQueueUpdated();
+      return reranked;
     },
 
     previewAutoMixNow: () => {
-      audioEngine.setTransitionMode("auto_mix");
-      set({ transitionMode: "auto_mix" });
+      const cur = get().transitionMode;
+      const previewMode = cur === "myxer" ? "myxer" : "auto_mix";
+      audioEngine.setTransitionMode(previewMode);
+      set({ transitionMode: previewMode });
       audioEngine.previewAutoMixNow();
     },
 
@@ -1928,17 +2638,21 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       const s = get();
       clearPendingMultiSkip();
       clearPendingAutoQueueRerank();
+      resetFlowLenses();
       manualQueuedTrackIds.clear();
       autoQueuedTrackIds.clear();
       if (s.jamSession && s.jamRole === "host") {
         s.jamClearQueue();
       }
       const current = s.currentTrack;
+      const revertedTransition = syncEffectiveTransitionForPlaylist(null, s.userTransitionMode);
       set({
         queue: current ? [current] : [],
         queueIndex: 0,
         shuffleOrder: [],
         shuffleCursor: 0,
+        activeFlowPlaylistId: null,
+        transitionMode: revertedTransition,
       });
       get().syncUpcomingNextTrack({ triggerPreCache: false, syncAndroid: true });
       emitQueueUpdated();
@@ -2039,6 +2753,7 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       const clampedIdx = Math.max(0, Math.min(restored.length - 1, snap.queueIndex));
       clearPendingMultiSkip();
       clearPendingAutoQueueRerank();
+      resetFlowLenses();
       manualQueuedTrackIds.clear();
       autoQueuedTrackIds.clear();
       const target = restored[clampedIdx];
@@ -2056,11 +2771,14 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           : target;
       const nextTrackItem = restored[(clampedIdx + 1) % restored.length] ?? null;
 
+      const revertedTransition = syncEffectiveTransitionForPlaylist(null, get().userTransitionMode);
       set((s) => ({
         queue: restored,
         queueIndex: clampedIdx,
         shuffleOrder: [],
         shuffleCursor: 0,
+        activeFlowPlaylistId: null,
+        transitionMode: revertedTransition,
         currentTrack: resolvedTarget,
         playSessionId: s.playSessionId + 1,
         scrobbledPlaySessionId: null,
@@ -2289,6 +3007,9 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           isPlaying: false,
           isTransitioning: false,
           autoMixStatus: null,
+    nextMyxerPreview: null,
+    myxerPreset: audioEngine.getMyxerPreset(),
+    myxerTuning: audioEngine.getMyxerTuning(),
           currentTime: 0,
           duration: 0,
         });
@@ -2314,6 +3035,9 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           shuffleCursor: 0,
           isTransitioning: false,
           autoMixStatus: null,
+    nextMyxerPreview: null,
+    myxerPreset: audioEngine.getMyxerPreset(),
+    myxerTuning: audioEngine.getMyxerTuning(),
         });
         if (s.isPlaying) {
           get().playTrack(nextTrackItem, nextQueue, nextIndex, false, false);
@@ -2389,6 +3113,15 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
       }
 
       audioEngine.preloadNext(resolvedNext);
+
+      // Batch pre-warm Companion ebur128 loudness for the next 5 upcoming tracks
+      // so every upcoming song enters standby with exact LUFS locked before frame 0.
+      if (!IS_GAMIFY_LITE && queue.length > 1 && repeatMode !== "one") {
+        const upcomingBatch = queue.slice(queueIndex + 1, queueIndex + 6);
+        if (upcomingBatch.length > 0) {
+          void audioEngine.prewarmQueueLoudness(upcomingBatch);
+        }
+      }
 
       if (
         options?.syncAndroid &&
@@ -2495,6 +3228,7 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
     },
 
     setSleepTimer: (mode) => {
+      touchInteraction();
       if (typeof mode === "number" && (!Number.isFinite(mode) || mode <= 0)) {
         return;
       }
@@ -2549,6 +3283,10 @@ export const createPlaybackSlice: EmifySliceCreator<PlaybackSlice> = (set, get) 
           emitPlaybackState();
         }, ms);
       }
+    },
+
+    touchUserInteraction: () => {
+      touchInteraction();
     },
   };
 };

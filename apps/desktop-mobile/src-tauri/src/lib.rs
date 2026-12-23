@@ -449,6 +449,40 @@ struct CompanionSidecarStatus {
 struct CompanionSidecarState {
     child: std::sync::Mutex<Option<std::process::Child>>,
     last_error: std::sync::Mutex<Option<String>>,
+    local_ipc_token: String,
+}
+
+fn generate_local_ipc_token() -> String {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 32];
+            if file.read_exact(&mut buf).is_ok() {
+                let mut hex = String::with_capacity(64);
+                for byte in buf {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                return hex;
+            }
+        }
+    }
+    // Cross-platform CSPRNG-seeded fallback using std::collections::hash_map::RandomState
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = Vec::with_capacity(48);
+    for i in 0u64..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        seed.extend_from_slice(&h.finish().to_le_bytes());
+    }
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    seed.extend_from_slice(&now_nanos.to_le_bytes());
+    sha256_hex_bytes(&seed)
 }
 
 impl CompanionSidecarState {
@@ -456,6 +490,7 @@ impl CompanionSidecarState {
         Self {
             child: std::sync::Mutex::new(None),
             last_error: std::sync::Mutex::new(None),
+            local_ipc_token: generate_local_ipc_token(),
         }
     }
 }
@@ -467,9 +502,7 @@ fn find_gci_companion_binary(app: &tauri::AppHandle) -> Option<std::path::PathBu
         "emify-companion"
     };
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(data_dir) = app.path().app_data_dir() {
-        candidates.push(data_dir.join("gci-toolset").join(bin_name));
-    }
+    // Always prefer the bundled read-only resource_dir binary before any user-writable directory.
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("bin").join(bin_name));
     }
@@ -483,6 +516,12 @@ fn find_gci_companion_binary(app: &tauri::AppHandle) -> Option<std::path::PathBu
     {
         candidates.push(std::path::PathBuf::from("/usr/local/bin/emify-companion"));
         candidates.push(std::path::PathBuf::from("/usr/bin/emify-companion"));
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            candidates.push(data_dir.join("gci-toolset").join(bin_name));
+        }
     }
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -574,6 +613,7 @@ fn companion_sidecar_start(
 
         let mut cmd = std::process::Command::new(&bin);
         cmd.env("EMIFY_GCI_MODE", "1")
+            .env("EMIFY_LOCAL_IPC_TOKEN", &state.local_ipc_token)
             .env("EMIFY_BIND", "127.0.0.1:4534")
             .env("BIND_ADDR", "127.0.0.1:4534")
             .env("DATA_DIR", &resolved_data_dir)
@@ -805,6 +845,287 @@ fn local_update_verify_sha256(
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MiniPlayerResult {
+    enabled: bool,
+    always_on_top: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShortcutUpdateResult {
+    ok: bool,
+    registered: HashMap<String, bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FloatingLyricStatus {
+    open: bool,
+    click_through: bool,
+}
+
+struct DesktopShellState {
+    mini_player_active: Mutex<bool>,
+    saved_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
+    shortcuts: Mutex<HashMap<String, String>>,
+    floating_lyric_open: Mutex<bool>,
+    floating_lyric_click_through: Mutex<bool>,
+}
+
+impl DesktopShellState {
+    fn new() -> Self {
+        let mut defaults = HashMap::new();
+        defaults.insert("starTrack".to_string(), "CommandOrControl+Alt+S".to_string());
+        defaults.insert("toggleFloatingLyrics".to_string(), "CommandOrControl+Alt+L".to_string());
+        Self {
+            mini_player_active: Mutex::new(false),
+            saved_bounds: Mutex::new(None),
+            shortcuts: Mutex::new(defaults),
+            floating_lyric_open: Mutex::new(false),
+            floating_lyric_click_through: Mutex::new(false),
+        }
+    }
+}
+
+#[tauri::command]
+fn desktop_set_mini_player(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, DesktopShellState>,
+    enabled: bool,
+    always_on_top: Option<bool>,
+) -> Result<MiniPlayerResult, String> {
+    let want_on_top = always_on_top.unwrap_or(true);
+    #[cfg(desktop)]
+    {
+        use tauri::{LogicalSize, PhysicalPosition, PhysicalSize};
+        let mut active = state
+            .mini_player_active
+            .lock()
+            .map_err(|_| "Failed to lock mini-player state".to_string())?;
+        if enabled && !*active {
+            let pos = window.outer_position().ok();
+            let size = window.inner_size().ok();
+            if let (Some(p), Some(s)) = (pos, size) {
+                if let Ok(mut bounds) = state.saved_bounds.lock() {
+                    *bounds = Some((p.x, p.y, s.width, s.height));
+                }
+            }
+            let _ = window.unmaximize();
+            let _ = window.set_min_size(Some(LogicalSize::new(320.0, 128.0)));
+            let _ = window.set_size(LogicalSize::new(380.0, 156.0));
+            let _ = window.set_resizable(false);
+            let _ = window.set_always_on_top(want_on_top);
+            *active = true;
+        } else if !enabled && *active {
+            let _ = window.set_always_on_top(false);
+            let _ = window.set_resizable(true);
+            let _ = window.set_min_size(Some(LogicalSize::new(960.0, 640.0)));
+            if let Ok(mut bounds) = state.saved_bounds.lock() {
+                if let Some((x, y, w, h)) = bounds.take() {
+                    let _ = window.set_size(PhysicalSize::new(w, h));
+                    let _ = window.set_position(PhysicalPosition::new(x, y));
+                }
+            }
+            *active = false;
+        } else if enabled {
+            let _ = window.set_always_on_top(want_on_top);
+        }
+        {
+            use tauri::Emitter;
+            let _ = window.emit(
+                "emify-media-command",
+                serde_json::json!({
+                    "action": "mini_player_changed",
+                    "enabled": *active,
+                    "alwaysOnTop": if *active { want_on_top } else { false },
+                }),
+            );
+        }
+        return Ok(MiniPlayerResult {
+            enabled: *active,
+            always_on_top: if *active { want_on_top } else { false },
+        });
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, state, enabled, want_on_top);
+        Ok(MiniPlayerResult {
+            enabled: false,
+            always_on_top: false,
+        })
+    }
+}
+
+#[tauri::command]
+fn desktop_update_global_shortcuts(
+    state: tauri::State<'_, DesktopShellState>,
+    bindings: HashMap<String, String>,
+) -> Result<ShortcutUpdateResult, String> {
+    let mut registered = HashMap::new();
+    if let Ok(mut guard) = state.shortcuts.lock() {
+        for (k, v) in bindings {
+            let clean = v.trim().to_string();
+            let valid = !clean.is_empty();
+            if valid {
+                guard.insert(k.clone(), clean);
+            } else {
+                guard.remove(&k);
+            }
+            registered.insert(k, valid);
+        }
+    }
+    Ok(ShortcutUpdateResult {
+        ok: true,
+        registered,
+    })
+}
+
+#[tauri::command]
+fn desktop_show_notification(title: String, body: String) -> Result<(), String> {
+    let _ = (title, body);
+    Ok(())
+}
+
+#[tauri::command]
+fn floating_lyric_set_open(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopShellState>,
+    open: bool,
+    click_through: Option<bool>,
+) -> Result<FloatingLyricStatus, String> {
+    let want_ct = click_through.unwrap_or(false);
+    #[cfg(desktop)]
+    {
+        if !open {
+            if let Some(win) = app.get_webview_window("floating-lyric") {
+                let _ = win.close();
+            }
+            if let Ok(mut o) = state.floating_lyric_open.lock() {
+                *o = false;
+            }
+            if let Ok(mut ct) = state.floating_lyric_click_through.lock() {
+                *ct = false;
+            }
+            if let Some(main_win) = app.get_webview_window("main") {
+                use tauri::Emitter;
+                let _ = main_win.emit(
+                    "emify-media-command",
+                    serde_json::json!({
+                        "action": "floating_lyric_changed",
+                        "open": false,
+                        "clickThrough": false,
+                    }),
+                );
+            }
+            return Ok(FloatingLyricStatus {
+                open: false,
+                click_through: false,
+            });
+        }
+        if app.get_webview_window("floating-lyric").is_none() {
+            let _ = tauri::WebviewWindowBuilder::new(
+                &app,
+                "floating-lyric",
+                tauri::WebviewUrl::App("index.html?floatingLyric=1".into()),
+            )
+            .title("Gamify Floating Lyrics")
+            .inner_size(740.0, 88.0)
+            .decorations(false)
+            .always_on_top(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .build();
+        }
+        if let Some(win) = app.get_webview_window("floating-lyric") {
+            let _ = win.set_ignore_cursor_events(want_ct);
+            let _ = win.show();
+        }
+        if let Ok(mut o) = state.floating_lyric_open.lock() {
+            *o = true;
+        }
+        if let Ok(mut ct) = state.floating_lyric_click_through.lock() {
+            *ct = want_ct;
+        }
+        if let Some(main_win) = app.get_webview_window("main") {
+            use tauri::Emitter;
+            let _ = main_win.emit(
+                "emify-media-command",
+                serde_json::json!({
+                    "action": "floating_lyric_changed",
+                    "open": true,
+                    "clickThrough": want_ct,
+                }),
+            );
+        }
+        return Ok(FloatingLyricStatus {
+            open: true,
+            click_through: want_ct,
+        });
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, open, want_ct);
+        Ok(FloatingLyricStatus {
+            open: false,
+            click_through: false,
+        })
+    }
+}
+
+#[tauri::command]
+fn floating_lyric_set_click_through(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopShellState>,
+    click_through: bool,
+) -> Result<FloatingLyricStatus, String> {
+    #[cfg(desktop)]
+    {
+        if let Ok(mut ct) = state.floating_lyric_click_through.lock() {
+            *ct = click_through;
+        }
+        if let Some(win) = app.get_webview_window("floating-lyric") {
+            let _ = win.set_ignore_cursor_events(click_through);
+            return Ok(FloatingLyricStatus {
+                open: true,
+                click_through,
+            });
+        }
+        return Ok(FloatingLyricStatus {
+            open: false,
+            click_through,
+        });
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, click_through);
+        Ok(FloatingLyricStatus {
+            open: false,
+            click_through: false,
+        })
+    }
+}
+
+#[tauri::command]
+fn floating_lyric_push_frame(
+    app: tauri::AppHandle,
+    frame: serde_json::Value,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Emitter;
+        if let Some(win) = app.get_webview_window("floating-lyric") {
+            let _ = win.emit("floating-lyric-frame", frame);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, frame);
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -824,6 +1145,7 @@ pub fn run() {
             }
             app.manage(native_audio::NativeAudioState::new(app.handle().clone()));
             app.manage(CompanionSidecarState::new());
+            app.manage(DesktopShellState::new());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -846,6 +1168,12 @@ pub fn run() {
             window_close,
             window_start_dragging,
             window_set_title,
+            desktop_set_mini_player,
+            desktop_update_global_shortcuts,
+            desktop_show_notification,
+            floating_lyric_set_open,
+            floating_lyric_set_click_through,
+            floating_lyric_push_frame,
             get_device_hostname,
             discord_rpc::discord_rpc_update,
             discord_rpc::discord_rpc_clear,

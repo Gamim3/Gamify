@@ -29,12 +29,14 @@ import java.util.concurrent.ConcurrentHashMap
 @UnstableApi
 class ArtworkDiskCache(
     private val cacheDir: File,
-    private val ioExecutor: ListeningExecutorService
+    private val ioExecutor: ListeningExecutorService,
+    private val appContext: Context? = null
 ) : BitmapLoader {
 
     constructor(context: Context, ioExecutor: ListeningExecutorService) : this(
         File(context.cacheDir, "gamify_artwork_cache"),
-        ioExecutor
+        ioExecutor,
+        context.applicationContext
     )
 
     private val paletteCache = ConcurrentHashMap<String, ExtractedPalette>()
@@ -113,7 +115,12 @@ class ArtworkDiskCache(
 
     private fun fetchBitmap(uriStr: String, maxDimPx: Int): Bitmap? {
         return try {
-            if (uriStr.startsWith("file://")) {
+            if (uriStr.startsWith("content://")) {
+                val bytes = appContext?.contentResolver?.openInputStream(Uri.parse(uriStr))?.use {
+                    it.readBytes()
+                } ?: return null
+                decodeSampledFromBytes(bytes, maxDimPx)
+            } else if (uriStr.startsWith("file://")) {
                 val path = Uri.parse(uriStr).path ?: return null
                 decodeSampledFromFile(File(path), maxDimPx)
             } else if (uriStr.startsWith("http://") || uriStr.startsWith("https://")) {

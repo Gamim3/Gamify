@@ -1,4 +1,4 @@
-const CACHE_NAME = "emify-shell-v2";
+const CACHE_NAME = "emify-shell-v46";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.json"];
 const BYPASS_PREFIXES = ["/rest/", "/api/", "/ws/"];
 const MAX_CACHE_ENTRIES = 100;
@@ -94,7 +94,8 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          if (res.ok && res.type === "basic") {
+          const contentType = res.headers.get("content-type") || "";
+          if (res.ok && res.type === "basic" && contentType.toLowerCase().includes("text/html")) {
             const copy = res.clone();
             putWithCap(CACHE_NAME, "/index.html", copy).catch(() => {});
           }

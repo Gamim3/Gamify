@@ -352,7 +352,8 @@ export class NativeAudioController {
 
   setTransition(mode: TransitionMode, crossfadeSecs: number): void {
     if (!this.isAvailable() || !this.api?.setTransition) return;
-    void this.api.setTransition({ mode, crossfadeSecs }).catch(() => {});
+    const nativeMode = mode === "myxer" ? "auto_mix" : mode;
+    void this.api.setTransition({ mode: nativeMode, crossfadeSecs }).catch(() => {});
   }
 
   async listOutputDevices(): Promise<NativeAudioDevice[]> {

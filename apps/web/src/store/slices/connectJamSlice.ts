@@ -1,4 +1,5 @@
 import { audioEngine } from "../../lib/audioEngine";
+import { IS_GAMIFY_LITE } from "../../lib/appFlavor";
 import {
   detectDevicePlatform,
   resolveLocalDeviceName,
@@ -7,14 +8,9 @@ import {
 } from "../../lib/deviceIdentity";
 import { getNativeBridge } from "../../lib/nativeBridge";
 import { castManager, type ManualCastTargetInput } from "../../lib/castManager";
+import { resolveEffectiveCompanionBase } from "../../lib/pluginSidecarClient";
 import { generateTunableRadio } from "../../lib/radioEngine";
 import { notify } from "../useToastStore";
-import {
-  deleteSpotiDromeTracked,
-  downloadFromSpotiDrome,
-  listSpotiDromeJobs,
-  listSpotiDromeTracked,
-} from "../../lib/spotidromeClient";
 import {
   computeJamPlaybackPositionMs,
   createJamRoom,
@@ -51,6 +47,7 @@ import {
   companionAuthHeaders,
   getActiveMusicProvider,
   getActiveSubsonicClient,
+  getCachedCompanionSession,
 } from "../clientContext";
 import type { EmifySliceCreator } from "../types";
 
@@ -297,6 +294,11 @@ export interface ConnectJamSlice {
   ensureJamInfiniteQueueAhead: () => Promise<void>;
   jamVoteTrack: (itemId: string) => void;
   jamVoteSkip: () => void;
+  publishJamLyrics: (
+    trackId: string,
+    lines: Array<{ timeMs: number; text: string }>,
+    synced?: boolean
+  ) => Promise<boolean>;
   jamReorderQueue: (fromIndex: number, toIndex: number) => void;
   jamRemoveFromQueue: (itemId: string) => void;
   jamLockQueue: (locked?: boolean) => void;
@@ -315,11 +317,6 @@ export interface ConnectJamSlice {
   leaveJam: () => void;
 
   uploadFileToCompanion: (file: File) => Promise<void>;
-  queueYoutubeIngest: (
-    url: string,
-    autoSync: boolean,
-    format?: string
-  ) => Promise<void>;
   refreshCompanionData: () => Promise<void>;
   deleteSubscription: (id: string) => Promise<void>;
   cancelIngestJob: (jobId: string) => Promise<void>;
@@ -339,6 +336,33 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
   let lastPlaybackBroadcastAtMs = 0;
   let lastPlaybackBroadcastTrackId: string | undefined = undefined;
   let lastPlaybackBroadcastIsPlaying: boolean | undefined = undefined;
+  let hostJamWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let lastPublishedHostLyricsKey: string | null = null;
+
+  const stopHostJamWatchdog = () => {
+    if (hostJamWatchdogTimer !== null) {
+      clearInterval(hostJamWatchdogTimer);
+      hostJamWatchdogTimer = null;
+    }
+  };
+
+  const ensureHostJamWatchdog = () => {
+    if (hostJamWatchdogTimer !== null) return;
+    hostJamWatchdogTimer = setInterval(() => {
+      const st = get();
+      if (st.jamRole !== "host" || !st.jamSession) {
+        stopHostJamWatchdog();
+        return;
+      }
+      if (
+        !st.serverConfig.demoMode &&
+        Boolean(st.serverConfig.companionUrl?.trim()) &&
+        realtimeClient.getStatus() === "disconnected"
+      ) {
+        st.connectRealtime();
+      }
+    }, 4000);
+  };
 
   const clearPendingJamAdds = () => {
     for (let i = pendingJamCommands.length - 1; i >= 0; i--) {
@@ -405,6 +429,8 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
   });
 
   const resetJamState = () => {
+    stopHostJamWatchdog();
+    lastPublishedHostLyricsKey = null;
     clearAllPendingJamCommands();
     return {
       jamSession: null,
@@ -478,14 +504,19 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
       const deviceName = s.localDeviceName || resolveLocalDeviceName();
 
       const doConnect = (resolvedName: string) => {
+        const currentConfig = get().serverConfig;
+        const cachedSession = !isGuest
+          ? getCachedCompanionSession(currentConfig, rawBase)
+          : null;
         realtimeClient.connect(
           {
             companionUrl: rawBase,
             deviceId: get().localDeviceId,
             deviceName: resolvedName,
             platform,
-            user: !isGuest ? get().serverConfig.username || undefined : undefined,
-            password: !isGuest ? get().serverConfig.password || undefined : undefined,
+            sessionToken: cachedSession?.token || undefined,
+            user: !isGuest ? currentConfig.username || undefined : undefined,
+            password: !isGuest ? currentConfig.password || undefined : undefined,
             guestToken: isGuest
               ? get().jamParticipantToken || get().guestJamToken || undefined
               : undefined,
@@ -683,6 +714,7 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
         case "jam_state_sync": {
           clearPendingJamAdds();
           const s = get();
+          const prevJamTrackId = s.jamSession?.currentTrack?.trackId ?? null;
           let nextRole = s.jamRole;
           if (nextRole === "none") {
             if (msg.session.hostDeviceId === s.localDeviceId) {
@@ -693,22 +725,49 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
               nextRole = "participant";
             }
           }
+          if (nextRole === "host") {
+            ensureHostJamWatchdog();
+          }
           const clockOffsetMs = msg.serverTsMs - Date.now();
+          const incomingSkipVoters = msg.session.skipVoterIds ?? [];
+          const memberCount = msg.session.participants?.length ?? 1;
+          const thresholdReachedInPayload =
+            nextRole === "host" &&
+            Boolean(msg.session.currentTrack) &&
+            incomingSkipVoters.length * 2 >= Math.max(2, memberCount);
+          const shouldClearSkipVoters =
+            incomingSkipVoters.length > 0 &&
+            (thresholdReachedInPayload ||
+              (prevJamTrackId !== null &&
+                msg.session.currentTrack?.trackId !== prevJamTrackId));
+
+          const normalizedSession: JamSession = shouldClearSkipVoters
+            ? {
+                ...msg.session,
+                skipVoterIds: [],
+              }
+            : msg.session;
+
           set({
-            jamSession: msg.session,
+            jamSession: normalizedSession,
             jamRole: nextRole,
-            jamRoomCode: msg.session.roomCode,
-            jamPartyRemoteOnly: msg.session.partyRemoteOnly,
+            jamRoomCode: normalizedSession.roomCode,
+            jamPartyRemoteOnly: normalizedSession.partyRemoteOnly,
             jamEndedReason: null,
             clockOffsetMs,
           });
 
-          // Drive the main audio player on the Host (always) and authenticated
-          // Participants (in Synced Listening mode; guest_jam uses JamGuestView's <audio>)
+          if (thresholdReachedInPayload) {
+            get().nextTrack();
+            break;
+          }
+
+          // Drive the main audio player on the Host (always, even in background when
+          // ConnectJamView is unmounted!) and authenticated Participants
           const shouldDriveMainPlayer =
             s.sessionStatus !== "guest_jam" &&
             (nextRole === "host" ||
-              (nextRole === "participant" && !msg.session.partyRemoteOnly));
+              (nextRole === "participant" && !normalizedSession.partyRemoteOnly));
 
           if (shouldDriveMainPlayer) {
             const subClient = getActiveSubsonicClient();
@@ -741,16 +800,16 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
               };
             };
 
-            const jamTrack = msg.session.currentTrack;
+            const jamTrack = normalizedSession.currentTrack;
             if (jamTrack) {
               const targetTrack = toPlayableTrack(jamTrack);
-              const jamQueueTracks = msg.session.queue.map((q) => toPlayableTrack(q));
+              const jamQueueTracks = normalizedSession.queue.map((q) => toPlayableTrack(q));
               const fullQueue = jamQueueTracks.some((t) => t.id === targetTrack.id)
                 ? jamQueueTracks
                 : [targetTrack, ...jamQueueTracks];
 
               const expectedPosMs = computeJamPlaybackPositionMs(
-                msg.session,
+                normalizedSession,
                 clockOffsetMs,
                 Date.now()
               );
@@ -758,7 +817,7 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
               if (s.currentTrack?.id !== targetTrack.id) {
                 const syncStartSec = expectedPosMs > 1200 ? expectedPosMs / 1000 : 0;
                 const shouldJamMix =
-                  msg.session.isPlaying &&
+                  normalizedSession.isPlaying &&
                   s.isPlaying &&
                   (s.dynamicSkipEnabled || s.smartSkipEnabled) &&
                   expectedPosMs < 25_000;
@@ -769,7 +828,7 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
                 } else if (syncStartSec > 0) {
                   set({ currentTime: syncStartSec });
                 }
-                if (!msg.session.isPlaying) {
+                if (!normalizedSession.isPlaying) {
                   audioEngine.pause();
                   set({ isPlaying: false });
                 }
@@ -784,14 +843,18 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
                   audioEngine.seek(expectedPosMs / 1000);
                   set({ currentTime: expectedPosMs / 1000 });
                 }
-                if (msg.session.isPlaying && !s.isPlaying) {
+                if (normalizedSession.isPlaying && !s.isPlaying) {
                   void audioEngine.togglePlay();
-                } else if (!msg.session.isPlaying && s.isPlaying) {
+                } else if (!normalizedSession.isPlaying && s.isPlaying) {
                   audioEngine.pause();
                   set({ isPlaying: false });
                 }
               }
-            } else if (s.isPlaying) {
+            } else if (nextRole === "host" && prevJamTrackId !== null) {
+              // 50% Vote-to-Skip or skip triggered on Companion when Jam queue was empty while
+              // host may be browsing HomeView or LibraryView with local album/playlist tracks queued.
+              get().nextTrack();
+            } else if (s.isPlaying && !(nextRole === "host" && prevJamTrackId === null && s.currentTrack)) {
               audioEngine.pause();
               set({ isPlaying: false });
             }
@@ -1427,6 +1490,7 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
               jamEndedReason: null,
               jamError: null,
             });
+            ensureHostJamWatchdog();
             const rtStatus = realtimeClient.getStatus();
             if (rtStatus === "connected" || rtStatus === "connecting") {
               realtimeClient.reconnectForRoom(data.session.roomCode);
@@ -1549,12 +1613,16 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
                 resolvedIsGuest ? data.participantToken : undefined
               );
             } else {
+              const cachedSession = !resolvedIsGuest
+                ? getCachedCompanionSession(s.serverConfig, companionUrl)
+                : null;
               realtimeClient.connect(
                 {
                   companionUrl,
                   deviceId: s.localDeviceId,
                   deviceName: displayName.trim() || "Gamify Guest",
                   platform: "Web",
+                  sessionToken: cachedSession?.token || undefined,
                   user: !resolvedIsGuest
                     ? s.serverConfig.username || undefined
                     : undefined,
@@ -1860,6 +1928,25 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
           jamError: null,
         });
       }
+
+      if (
+        !IS_GAMIFY_LITE &&
+        !s.serverConfig.demoMode &&
+        s.jamHostToken &&
+        s.jamHostToken !== "demo-host-token" &&
+        !("trackId" in track) &&
+        Array.isArray(track.syncedLyrics) &&
+        track.syncedLyrics.length > 0
+      ) {
+        void get().publishJamLyrics(
+          ref.trackId,
+          track.syncedLyrics.map((l) => ({
+            timeMs: Math.max(0, Math.round(l.timeSec * 1000)),
+            text: l.text,
+          })),
+          true
+        );
+      }
     },
 
     jamClearQueue: () => {
@@ -1947,11 +2034,7 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
       win.__gamifyJamInfInFlight = true;
       win.__gamifyJamInfLastTs = now;
       try {
-        const authHeaders: Record<string, string> = {};
-        if (s.serverConfig.username && s.serverConfig.password) {
-          authHeaders["X-Emify-User"] = s.serverConfig.username;
-          authHeaders["X-Emify-Pass"] = s.serverConfig.password;
-        }
+        const authHeaders = companionAuthHeaders(s.serverConfig);
         const res = await generateTunableRadio(
           seedTrack,
           "Blend",
@@ -1981,6 +2064,44 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
       }
     },
 
+    publishJamLyrics: async (trackId, lines, synced = true) => {
+      if (IS_GAMIFY_LITE) return false;
+      const s = get();
+      if (s.jamRole !== "host" || s.serverConfig.demoMode) return false;
+      const roomCode = s.jamSession?.roomCode ?? s.jamRoomCode;
+      const companionBase = resolveGuestCompanionBase(s.serverConfig.companionUrl);
+      if (!roomCode || !companionBase || !trackId || lines.length === 0) return false;
+      const dedupeKey = `${roomCode}::${trackId}::${lines.length}`;
+      if (lastPublishedHostLyricsKey === dedupeKey) return true;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...companionAuthHeaders(s.serverConfig),
+      };
+      if (s.jamHostToken) headers["X-Jam-Host-Token"] = s.jamHostToken;
+      try {
+        const res = await fetch(
+          `${companionBase}/api/v1/jam/${encodeURIComponent(roomCode)}/lyrics`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              trackId,
+              synced,
+              source: "host",
+              lines: lines.slice(0, 500),
+            }),
+          }
+        );
+        if (res.ok) {
+          lastPublishedHostLyricsKey = dedupeKey;
+          return true;
+        }
+      } catch {
+        // ignore network errors
+      }
+      return false;
+    },
+
     jamVoteSkip: () => {
       const s = get();
       const session = s.jamSession;
@@ -1993,22 +2114,97 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
         return;
       }
 
-      const sent = realtimeClient.send({
-        type: "jam_command",
-        roomCode,
-        action: "vote_skip",
-      });
-      if (!sent && !s.serverConfig.demoMode) {
-        set({ jamError: "Realtime connection is not active." });
-        return;
-      }
-
       const pid = s.jamParticipantId || s.localDeviceId;
       const currentVoters = session.skipVoterIds ?? [];
       const hasVoted = currentVoters.includes(pid);
       const nextVoters = hasVoted
         ? currentVoters.filter((v) => v !== pid)
         : [...currentVoters, pid];
+
+      const sent = realtimeClient.send({
+        type: "jam_command",
+        roomCode,
+        action: "vote_skip",
+      });
+
+      if (!sent && !s.serverConfig.demoMode) {
+        const companionBase = resolveGuestCompanionBase(s.serverConfig.companionUrl);
+        const token =
+          (isHost ? s.jamHostToken : null) ||
+          s.jamParticipantToken ||
+          s.jamGuestToken ||
+          s.guestJamToken ||
+          undefined;
+        if (!companionBase || (!token && s.sessionStatus === "guest_jam")) {
+          set({ jamError: "Realtime connection is not active." });
+          return;
+        }
+        set({
+          jamSession: {
+            ...session,
+            skipVoterIds: nextVoters,
+          },
+          jamError: null,
+        });
+        const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (isHost && s.jamHostToken) {
+          headers["X-Jam-Host-Token"] = s.jamHostToken;
+        } else if (token) {
+          headers["X-Jam-Token"] = token;
+        } else {
+          Object.assign(headers, companionAuthHeaders(s.serverConfig));
+        }
+        void fetch(
+          `${companionBase}/api/v1/jam/${encodeURIComponent(roomCode)}/vote-skip${qs}`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ participantId: pid }),
+          }
+        )
+          .then(async (r) => {
+            if (!r.ok) {
+              const msg = (await r.text().catch(() => "")) || "Vote-to-skip failed.";
+              set({ jamError: msg });
+              return;
+            }
+            const data = (await r.json().catch(() => null)) as {
+              skipped?: boolean;
+              skipVoterIds?: string[];
+            } | null;
+            const cur = get().jamSession;
+            if (cur && data && Array.isArray(data.skipVoterIds)) {
+              set({
+                jamSession: {
+                  ...cur,
+                  skipVoterIds: data.skipVoterIds,
+                },
+              });
+            }
+          })
+          .catch(() => {
+            set({ jamError: "Realtime connection is not active." });
+          });
+        return;
+      }
+
+      if (
+        s.serverConfig.demoMode &&
+        isHost &&
+        nextVoters.length * 2 >= Math.max(2, session.participants.length)
+      ) {
+        set({
+          jamSession: {
+            ...session,
+            skipVoterIds: [],
+          },
+          jamError: null,
+        });
+        get().nextTrack();
+        return;
+      }
+
       set({
         jamSession: {
           ...session,
@@ -2196,25 +2392,78 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
               anchorServerTsMs: Date.now() + s.clockOffsetMs,
             },
           });
-        } else if (action === "next" && session.queue.length > 0) {
-          const [head, ...rest] = session.queue;
-          set({
-            jamSession: {
-              ...session,
-              currentTrack: {
-                trackId: head.trackId,
-                title: head.title,
-                artist: head.artist,
-                album: head.album,
-                durationSec: head.durationSec,
-                coverUrl: head.coverUrl,
+        } else if (action === "next") {
+          if (session.queue.length > 0) {
+            const [head, ...rest] = session.queue;
+            set({
+              jamSession: {
+                ...session,
+                currentTrack: {
+                  trackId: head.trackId,
+                  title: head.title,
+                  artist: head.artist,
+                  album: head.album,
+                  durationSec: head.durationSec,
+                  coverUrl: head.coverUrl,
+                },
+                queue: rest,
+                positionMs: 0,
+                isPlaying: true,
+                skipVoterIds: [],
+                anchorServerTsMs: Date.now() + s.clockOffsetMs,
               },
-              queue: rest,
-              positionMs: 0,
-              isPlaying: true,
-              anchorServerTsMs: Date.now() + s.clockOffsetMs,
-            },
-          });
+            });
+            const localHead =
+              s.tracks.find((t) => t.id === head.trackId) ??
+              s.queue.find((t) => t.id === head.trackId);
+            if (s.jamRole === "host" && localHead && s.serverConfig.demoMode) {
+              s.playTrack(localHead, s.queue.length > 0 ? s.queue : [localHead], 0, true);
+            }
+          } else if (s.jamRole === "host") {
+            const activeId = session.currentTrack?.trackId ?? s.currentTrack?.id ?? null;
+            const curIdx =
+              s.queueIndex >= 0 && s.queue[s.queueIndex]
+                ? s.queueIndex
+                : activeId
+                  ? s.queue.findIndex((t) => t.id === activeId)
+                  : -1;
+            const nextIdx =
+              curIdx >= 0 && curIdx + 1 < s.queue.length
+                ? curIdx + 1
+                : s.repeatMode === "all" && s.queue.length > 0
+                  ? 0
+                  : -1;
+            const nextLocal = nextIdx >= 0 ? s.queue[nextIdx] : undefined;
+            if (
+              nextLocal &&
+              nextLocal.source !== "local_private" &&
+              (nextLocal.id !== activeId || s.repeatMode === "all")
+            ) {
+              s.playTrack(nextLocal, s.queue, nextIdx);
+              return;
+            }
+            audioEngine.pause();
+            set({
+              isPlaying: false,
+              jamSession: {
+                ...session,
+                currentTrack: undefined,
+                positionMs: 0,
+                isPlaying: false,
+                skipVoterIds: [],
+              },
+            });
+            if (!session.currentTrack) {
+              return;
+            }
+          } else {
+            set({
+              jamSession: {
+                ...session,
+                skipVoterIds: [],
+              },
+            });
+          }
         }
       }
 
@@ -2406,53 +2655,10 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
       set((s) => ({ ingestJobs: [job, ...s.ingestJobs] }));
     },
 
-    queueYoutubeIngest: async (url, autoSync, _format = "opus") => {
-      const { serverConfig, companionConnected, spotidromeConfig, sessionStatus } = get();
-      const isDemo = serverConfig.demoMode || sessionStatus === "demo";
-      if (spotidromeConfig.enabled && spotidromeConfig.url.trim()) {
-        try {
-          await downloadFromSpotiDrome(spotidromeConfig, {
-            url,
-            isPlaylist: url.includes("list="),
-            syncPlaylist: autoSync,
-            trackForSync: autoSync,
-          });
-          await get().refreshCompanionData();
-          notify("Queued download via SpotiDrome", { tone: "success" });
-          return;
-        } catch (err) {
-          if (!isDemo && !(serverConfig.companionUrl?.trim() && companionConnected)) {
-            notify(
-              `SpotiDrome download failed: ${err instanceof Error ? err.message : "Unknown error"}`,
-              { tone: "warning" }
-            );
-            return;
-          }
-        }
-      }
-      notify(
-        "External media downloaders are disabled in public Gamify builds. Use Local Upload for your own files.",
-        { tone: "warning" }
-      );
-    },
-
     refreshCompanionData: async () => {
-      const { serverConfig, spotidromeConfig } = get();
-      if (spotidromeConfig.enabled && spotidromeConfig.url.trim()) {
-        try {
-          const [jobs, subs] = await Promise.all([
-            listSpotiDromeJobs(spotidromeConfig),
-            listSpotiDromeTracked(spotidromeConfig),
-          ]);
-          set({ ingestJobs: jobs, subscriptions: subs });
-          return;
-        } catch {
-          // fall through to Gamify Connect if configured
-        }
-      }
-      const companionUrl = serverConfig.companionUrl?.trim();
-      if (!companionUrl) return;
-      const base = companionUrl.replace(/\/+$/, "");
+      const { serverConfig, gciToolsetEnabled } = get();
+      const base = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
+      if (!base) return;
 
       try {
         const headers = companionAuthHeaders(serverConfig);
@@ -2464,23 +2670,22 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
           const rawJobs = (await jobsRes.json()) as Array<{
             id: string;
             sourceLabel: string;
-            kind: { youtube_url?: { auto_sync?: boolean }; direct_upload?: unknown };
+            kind: { direct_upload?: unknown };
             status: string;
             progressPct: number;
             createdAt: string;
             error?: string;
           }>;
-          const mappedJobs: IngestJob[] = rawJobs.map((j) => ({
+          const nativeJobs: IngestJob[] = rawJobs.map((j) => ({
             id: j.id,
             sourceLabel: j.sourceLabel,
-            kind: j.kind.youtube_url ? "youtube" : "upload",
-            autoSync: j.kind.youtube_url?.auto_sync,
+            kind: "upload",
             status: normalizeCompanionStatus(j.status),
             progressPct: j.progressPct,
             createdAt: new Date(j.createdAt).toLocaleTimeString(),
             error: j.error,
           }));
-          set({ ingestJobs: mappedJobs, companionConnected: true });
+          set({ ingestJobs: nativeJobs, companionConnected: true });
         }
         if (subsRes.ok) {
           const subs = (await subsRes.json()) as PlaylistSubscription[];
@@ -2492,21 +2697,13 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
     },
 
     deleteSubscription: async (id) => {
-      const { serverConfig, companionConnected, spotidromeConfig } = get();
-      if (spotidromeConfig.enabled && spotidromeConfig.url.trim()) {
-        await deleteSpotiDromeTracked(spotidromeConfig, id).catch(() => {});
-        set((s) => ({ subscriptions: s.subscriptions.filter((sub) => sub.id !== id) }));
-        return;
-      }
-      const companionUrl = serverConfig.companionUrl?.trim();
-      if (companionUrl && companionConnected) {
-        await fetch(
-          `${companionUrl.replace(/\/+$/, "")}/api/v1/subscriptions/${id}`,
-          {
-            method: "DELETE",
-            headers: companionAuthHeaders(serverConfig),
-          }
-        ).catch(() => {});
+      const { serverConfig, companionConnected, gciToolsetEnabled } = get();
+      const base = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
+      if (base && companionConnected) {
+        await fetch(`${base}/api/v1/subscriptions/${id}`, {
+          method: "DELETE",
+          headers: companionAuthHeaders(serverConfig),
+        }).catch(() => {});
       }
       set((s) => ({
         subscriptions: s.subscriptions.filter((sub) => sub.id !== id),
@@ -2514,20 +2711,13 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
     },
 
     cancelIngestJob: async (jobId) => {
-      const { serverConfig, companionConnected } = get();
-      const companionUrl = serverConfig.companionUrl?.trim();
-      if (companionUrl && companionConnected) {
-        const base =
-          companionUrl === "same-origin" && typeof window !== "undefined"
-            ? window.location.origin
-            : companionUrl.replace(/\/+$/, "");
-        await fetch(
-          `${base}/api/v1/ingest/jobs/${encodeURIComponent(jobId)}/cancel`,
-          {
-            method: "POST",
-            headers: companionAuthHeaders(serverConfig),
-          }
-        ).catch(() => {});
+      const { serverConfig, companionConnected, gciToolsetEnabled } = get();
+      const base = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
+      if (base && companionConnected) {
+        await fetch(`${base}/api/v1/ingest/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: "POST",
+          headers: companionAuthHeaders(serverConfig),
+        }).catch(() => {});
       }
       set((s) => ({
         ingestJobs: s.ingestJobs.map((j) =>
@@ -2539,13 +2729,9 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
     },
 
     cancelAllIngestJobs: async () => {
-      const { serverConfig, companionConnected } = get();
-      const companionUrl = serverConfig.companionUrl?.trim();
-      if (companionUrl && companionConnected) {
-        const base =
-          companionUrl === "same-origin" && typeof window !== "undefined"
-            ? window.location.origin
-            : companionUrl.replace(/\/+$/, "");
+      const { serverConfig, companionConnected, gciToolsetEnabled } = get();
+      const base = resolveEffectiveCompanionBase(serverConfig.companionUrl, gciToolsetEnabled);
+      if (base && companionConnected) {
         await fetch(`${base}/api/v1/ingest/jobs/cancel-all`, {
           method: "POST",
           headers: companionAuthHeaders(serverConfig),

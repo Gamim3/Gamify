@@ -18,8 +18,19 @@ class NativeAudioDaemonClient {
   findBinary() {
     const binName =
       process.platform === "win32" ? "emify-audio-daemon.exe" : "emify-audio-daemon";
+    let isPackaged = false;
+    try {
+      const electron = require("electron");
+      isPackaged = Boolean(electron?.app?.isPackaged);
+    } catch {
+      isPackaged = false;
+    }
+    const bundled = path.join(process.resourcesPath || "", "bin", binName);
+    if (isPackaged) {
+      return bundled && fs.existsSync(bundled) ? bundled : null;
+    }
     const candidates = [
-      path.join(process.resourcesPath || "", "bin", binName),
+      bundled,
       path.join(__dirname, "bin", binName),
       path.join(__dirname, "..", "..", "target", "release", binName),
       path.join(__dirname, "..", "..", "target", "debug", binName),

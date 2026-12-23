@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { audioEngine } from "../lib/audioEngine";
-import type { ParametricBand } from "../lib/parametricEq";
+import { evaluateParametricBandGainDb, type ParametricBand } from "../lib/parametricEq";
 
 const MIN_FREQ = 20;
 const MAX_FREQ = 20_000;
@@ -36,66 +36,10 @@ function yToDb(y: number, height: number): number {
 
 /**
  * Computes exact digital biquad magnitude response (in dB) at frequency `f` Hz
- * using the RBJ Audio EQ Cookbook coefficients.
+ * across all 6 RBJ Audio EQ Cookbook filter types (peaking, lowshelf, highshelf, highpass, lowpass, notch).
  */
-function biquadGainDbAtFreq(band: ParametricBand, f: number): number {
-  if (!band.enabled || Math.abs(band.gainDb) < 1e-3) return 0;
-
-  const w0 = (2 * Math.PI * Math.max(20, Math.min(20000, band.frequency))) / SAMPLE_RATE;
-  const cosW0 = Math.cos(w0);
-  const sinW0 = Math.sin(w0);
-  const A = Math.pow(10, band.gainDb / 40);
-  const q = Math.max(0.1, Math.min(18, band.q));
-  const alpha = sinW0 / (2 * q);
-
-  let b0 = 1;
-  let b1 = 0;
-  let b2 = 0;
-  let a0 = 1;
-  let a1 = 0;
-  let a2 = 0;
-
-  if (band.type === "peaking") {
-    b0 = 1 + alpha * A;
-    b1 = -2 * cosW0;
-    b2 = 1 - alpha * A;
-    a0 = 1 + alpha / A;
-    a1 = -2 * cosW0;
-    a2 = 1 - alpha / A;
-  } else if (band.type === "lowshelf") {
-    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
-    b0 = A * (A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha);
-    b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
-    b2 = A * (A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha);
-    a0 = A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha;
-    a1 = -2 * (A - 1 + (A + 1) * cosW0);
-    a2 = A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha;
-  } else {
-    // highshelf
-    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
-    b0 = A * (A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha);
-    b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
-    b2 = A * (A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha);
-    a0 = A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha;
-    a1 = 2 * (A - 1 - (A + 1) * cosW0);
-    a2 = A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha;
-  }
-
-  // Evaluate |H(e^jw)|^2 at query frequency f
-  const w = (2 * Math.PI * f) / SAMPLE_RATE;
-  const cw = Math.cos(w);
-  const sw = Math.sin(w);
-  const c2w = Math.cos(2 * w);
-  const s2w = Math.sin(2 * w);
-
-  const numRe = b0 + b1 * cw + b2 * c2w;
-  const numIm = -(b1 * sw + b2 * s2w);
-  const denRe = a0 + a1 * cw + a2 * c2w;
-  const denIm = -(a1 * sw + a2 * s2w);
-
-  const numSq = numRe * numRe + numIm * numIm;
-  const denSq = Math.max(1e-12, denRe * denRe + denIm * denIm);
-  return 10 * Math.log10(Math.max(1e-9, numSq / denSq));
+export function biquadGainDbAtFreq(band: ParametricBand, f: number): number {
+  return evaluateParametricBandGainDb(band, f, SAMPLE_RATE);
 }
 
 export function ParametricEqGraph({
@@ -320,7 +264,12 @@ export function ParametricEqGraph({
     const pt = getLocalCoords(e);
     if (!pt) return;
     const freq = Math.max(20, Math.min(20_000, xToFreq(pt.x, pt.w)));
-    const gainDb = Math.max(-15, Math.min(15, yToDb(pt.y, pt.plotH)));
+    const activeBand = bandsRef.current[draggingIdx];
+    const isGainless =
+      activeBand?.type === "highpass" ||
+      activeBand?.type === "lowpass" ||
+      activeBand?.type === "notch";
+    const gainDb = isGainless ? 0 : Math.max(-15, Math.min(15, yToDb(pt.y, pt.plotH)));
     onDragBand(draggingIdx, freq, gainDb);
   };
 

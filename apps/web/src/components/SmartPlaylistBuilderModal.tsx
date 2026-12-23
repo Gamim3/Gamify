@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { Download, Play, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
+import { Download, FolderPlus, Play, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   evaluateSmartPlaylist,
   exportToNavidromeNsp,
+  migrateSmartPlaylistToRuleGroup,
   SMART_PLAYLIST_PRESETS,
+  type SmartGroupOperator,
   type SmartPlaylistDefinition,
   type SmartRule,
   type SmartRuleField,
+  type SmartRuleGroup,
   type SmartRuleOperator,
   type SmartSortField,
 } from "../lib/smartPlaylist";
@@ -21,7 +25,9 @@ interface SmartPlaylistBuilderModalProps {
   onSave: (def: SmartPlaylistDefinition) => void;
 }
 
-const FIELD_OPTIONS: { value: SmartRuleField; label: string; kind: "number" | "text" | "bool" }[] = [
+type FieldKind = "number" | "text" | "bool" | "date" | "camelot";
+
+const BASE_FIELD_OPTIONS: { value: SmartRuleField; label: string; kind: FieldKind }[] = [
   { value: "bpm", label: "BPM", kind: "number" },
   { value: "year", label: "Year", kind: "number" },
   { value: "codec", label: "Codec / Format", kind: "text" },
@@ -35,6 +41,21 @@ const FIELD_OPTIONS: { value: SmartRuleField; label: string; kind: "number" | "t
   { value: "title", label: "Title", kind: "text" },
   { value: "album", label: "Album", kind: "text" },
 ];
+
+const V2_FIELD_OPTIONS: { value: SmartRuleField; label: string; kind: FieldKind }[] = [
+  { value: "mood", label: "Mood", kind: "text" },
+  { value: "mirEnergy", label: "MIR Energy (0–100)", kind: "number" },
+  { value: "camelotKey", label: "Camelot Key (1A–12B)", kind: "camelot" },
+  { value: "language", label: "Language (e.g. ja, en)", kind: "text" },
+  { value: "bitDepth", label: "Bit Depth (16 / 24)", kind: "number" },
+  { value: "created", label: "Date Added", kind: "date" },
+  { value: "lastPlayed", label: "Last Played", kind: "date" },
+  { value: "starredAt", label: "Date Favorited", kind: "date" },
+];
+
+const FIELD_OPTIONS = IS_GAMIFY_LITE
+  ? BASE_FIELD_OPTIONS
+  : [...BASE_FIELD_OPTIONS, ...V2_FIELD_OPTIONS];
 
 const NUMERIC_OPS: { value: SmartRuleOperator; label: string }[] = [
   { value: "gte", label: ">=" },
@@ -52,6 +73,78 @@ const TEXT_OPS: { value: SmartRuleOperator; label: string }[] = [
   { value: "neq", label: "not equals" },
 ];
 
+const DATE_OPS: { value: SmartRuleOperator; label: string }[] = [
+  { value: "inLastDays", label: "in last N days" },
+  { value: "notInLastDays", label: "not in last N days" },
+];
+
+const CAMELOT_OPS: { value: SmartRuleOperator; label: string }[] = [
+  { value: "harmonic_compatible", label: "harmonic neighbors (±1 / A↔B)" },
+  { value: "eq", label: "exact key" },
+  { value: "neq", label: "not key" },
+];
+
+const BOOL_OPS: { value: SmartRuleOperator; label: string }[] = [
+  { value: "eq", label: "is" },
+  { value: "neq", label: "is not" },
+];
+
+const ALL_FIELD_OPTIONS = [...BASE_FIELD_OPTIONS, ...V2_FIELD_OPTIONS];
+
+function createDefaultGroup(): SmartRuleGroup {
+  return {
+    id: `grp-${Date.now().toString(36)}`,
+    operator: "AND",
+    rules: [{ id: "rule-1", field: "rating", operator: "gte", value: "4" }],
+    groups: [],
+  };
+}
+
+function defaultRuleForField(field: SmartRuleField, prevRule: SmartRule): SmartRule {
+  const meta = FIELD_OPTIONS.find((f) => f.value === field);
+  const next: SmartRule = { ...prevRule, field };
+  if (meta?.kind === "bool") {
+    next.operator = "eq";
+    next.value = "true";
+  } else if (meta?.kind === "date") {
+    next.operator = "inLastDays";
+    next.value = "30";
+  } else if (meta?.kind === "camelot") {
+    next.operator = "harmonic_compatible";
+    next.value = "8A";
+  } else if (meta?.kind === "text") {
+    next.operator = "contains";
+    next.value = "";
+  } else {
+    next.operator = "gte";
+    next.value = field === "bitDepth" ? "24" : field === "mirEnergy" ? "60" : "";
+  }
+  return next;
+}
+
+function updateGroupTree(
+  group: SmartRuleGroup,
+  targetGroupId: string,
+  updater: (g: SmartRuleGroup) => SmartRuleGroup
+): SmartRuleGroup {
+  if (group.id === targetGroupId) {
+    return updater(group);
+  }
+  return {
+    ...group,
+    groups: group.groups.map((child) => updateGroupTree(child, targetGroupId, updater)),
+  };
+}
+
+function removeSubgroupFromTree(group: SmartRuleGroup, targetGroupId: string): SmartRuleGroup {
+  return {
+    ...group,
+    groups: group.groups
+      .filter((child) => child.id !== targetGroupId)
+      .map((child) => removeSubgroupFromTree(child, targetGroupId)),
+  };
+}
+
 export function SmartPlaylistBuilderModal({
   open,
   initial,
@@ -64,11 +157,8 @@ export function SmartPlaylistBuilderModal({
 
   const [name, setName] = useState(initial?.name ?? "My Smart Playlist");
   const [description, setDescription] = useState(initial?.description ?? "");
-  const [match, setMatch] = useState<"all" | "any">(initial?.match ?? "all");
-  const [rules, setRules] = useState<SmartRule[]>(
-    initial?.rules?.length
-      ? initial.rules
-      : [{ id: "rule-1", field: "rating", operator: "gte", value: "4" }]
+  const [rootGroup, setRootGroup] = useState<SmartRuleGroup>(() =>
+    initial ? migrateSmartPlaylistToRuleGroup(initial) : createDefaultGroup()
   );
   const [sortBy, setSortBy] = useState<SmartSortField>(initial?.sortBy ?? "plays");
   const [sortDir, setSortDir] = useState<"asc" | "desc">(initial?.sortDir ?? "desc");
@@ -79,12 +169,7 @@ export function SmartPlaylistBuilderModal({
     if (!open) return;
     setName(initial?.name ?? "My Smart Playlist");
     setDescription(initial?.description ?? "");
-    setMatch(initial?.match ?? "all");
-    setRules(
-      initial?.rules?.length
-        ? initial.rules
-        : [{ id: "rule-1", field: "rating", operator: "gte", value: "4" }]
-    );
+    setRootGroup(initial ? migrateSmartPlaylistToRuleGroup(initial) : createDefaultGroup());
     setSortBy(initial?.sortBy ?? "plays");
     setSortDir(initial?.sortDir ?? "desc");
     setLimit(initial?.limit ?? 50);
@@ -107,40 +192,256 @@ export function SmartPlaylistBuilderModal({
       id: initial?.id ?? `sp-${Date.now().toString(36)}`,
       name: name.trim() || "Untitled Smart Playlist",
       description: description.trim() || undefined,
-      match,
-      rules,
+      match: rootGroup.operator === "OR" ? "any" : "all",
+      rules: rootGroup.rules,
+      ...(IS_GAMIFY_LITE ? {} : { rootGroup }),
       sortBy,
       sortDir,
       limit: Math.max(1, Math.min(1000, Number(limit) || 50)),
       updatedAt: Date.now(),
     }),
-    [initial?.id, name, description, match, rules, sortBy, sortDir, limit]
+    [initial?.id, name, description, rootGroup, sortBy, sortDir, limit]
   );
 
   const matchedTracks = useMemo(() => evaluateSmartPlaylist(draft, tracks), [draft, tracks]);
 
   if (!open) return null;
 
-  const updateRule = (id: string, patch: Partial<SmartRule>) => {
-    setRules((prev) =>
-      prev.map((r) => {
-        if (r.id !== id) return r;
-        const next = { ...r, ...patch };
-        if (patch.field) {
-          const meta = FIELD_OPTIONS.find((f) => f.value === patch.field);
-          if (meta?.kind === "bool") {
-            next.operator = "eq";
-            next.value = "true";
-          } else if (meta?.kind === "text") {
-            next.operator = "contains";
-            next.value = "";
-          } else {
-            next.operator = "gte";
-            next.value = "";
+  const setGroupOperator = (groupId: string, operator: SmartGroupOperator) => {
+    setRootGroup((prev) => updateGroupTree(prev, groupId, (g) => ({ ...g, operator })));
+  };
+
+  const addRuleToGroup = (groupId: string) => {
+    setRootGroup((prev) =>
+      updateGroupTree(prev, groupId, (g) => ({
+        ...g,
+        rules: [
+          ...g.rules,
+          { id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, field: "genre", operator: "contains", value: "" },
+        ],
+      }))
+    );
+  };
+
+  const updateRuleInGroup = (groupId: string, ruleId: string, patch: Partial<SmartRule>) => {
+    setRootGroup((prev) =>
+      updateGroupTree(prev, groupId, (g) => ({
+        ...g,
+        rules: g.rules.map((r) => {
+          if (r.id !== ruleId) return r;
+          if (patch.field && patch.field !== r.field) {
+            return defaultRuleForField(patch.field, r);
           }
-        }
-        return next;
-      })
+          return { ...r, ...patch };
+        }),
+      }))
+    );
+  };
+
+  const removeRuleInGroup = (groupId: string, ruleId: string) => {
+    setRootGroup((prev) =>
+      updateGroupTree(prev, groupId, (g) => ({
+        ...g,
+        rules: g.rules.filter((r) => r.id !== ruleId),
+      }))
+    );
+  };
+
+  const addSubgroupToGroup = (groupId: string) => {
+    if (IS_GAMIFY_LITE) return;
+    setRootGroup((prev) =>
+      updateGroupTree(prev, groupId, (g) => ({
+        ...g,
+        groups: [
+          ...g.groups,
+          {
+            id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            operator: g.operator === "AND" ? "OR" : "AND",
+            rules: [
+              {
+                id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                field: "genre",
+                operator: "contains",
+                value: "",
+              },
+            ],
+            groups: [],
+          },
+        ],
+      }))
+    );
+  };
+
+  const removeSubgroup = (groupId: string) => {
+    setRootGroup((prev) => removeSubgroupFromTree(prev, groupId));
+  };
+
+  const renderGroup = (group: SmartRuleGroup, depth: number) => {
+    const isRoot = depth === 0;
+    const canDeleteLastRule = !isRoot || group.groups.length > 0 || group.rules.length > 1;
+
+    return (
+      <div
+        key={group.id}
+        data-testid={`smart-rule-group-${depth}`}
+        className={`space-y-2 rounded-2xl border p-2.5 ${
+          isRoot
+            ? "border-white/[0.08] bg-white/[0.02]"
+            : "ml-3 border-violet-400/25 bg-violet-500/[0.05]"
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              {isRoot ? "Rules" : "Subgroup"}
+            </span>
+            <div className="inline-flex rounded-lg border border-white/10 bg-black/25 p-0.5">
+              {(["AND", "OR"] as const).map((op) => (
+                <button
+                  key={op}
+                  type="button"
+                  onClick={() => setGroupOperator(group.id, op)}
+                  className={`rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
+                    group.operator === op
+                      ? "bg-violet-500/30 text-violet-100"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {op}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => addRuleToGroup(group.id)}
+              className="inline-flex items-center gap-1 rounded-lg bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/30"
+            >
+              <Plus className="h-3 w-3" /> Add Rule
+            </button>
+            {!IS_GAMIFY_LITE && depth < 3 && (
+              <button
+                type="button"
+                data-testid={`add-subgroup-btn-${depth}`}
+                onClick={() => addSubgroupToGroup(group.id)}
+                className="inline-flex items-center gap-1 rounded-lg border border-violet-400/30 bg-violet-500/10 px-2 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/25"
+              >
+                <FolderPlus className="h-3 w-3" /> + Add Subgroup
+              </button>
+            )}
+            {!isRoot && (
+              <button
+                type="button"
+                onClick={() => removeSubgroup(group.id)}
+                aria-label="Remove subgroup"
+                className="rounded-lg p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {group.rules.map((rule) => {
+          const meta =
+            FIELD_OPTIONS.find((f) => f.value === rule.field) ??
+            ALL_FIELD_OPTIONS.find((f) => f.value === rule.field) ??
+            FIELD_OPTIONS[0];
+          const fieldChoices = FIELD_OPTIONS.some((f) => f.value === rule.field)
+            ? FIELD_OPTIONS
+            : [...FIELD_OPTIONS, meta];
+          const ops =
+            meta.kind === "number"
+              ? NUMERIC_OPS
+              : meta.kind === "bool"
+                ? BOOL_OPS
+                : meta.kind === "date"
+                  ? DATE_OPS
+                  : meta.kind === "camelot"
+                    ? CAMELOT_OPS
+                    : TEXT_OPS;
+
+          return (
+            <div
+              key={rule.id}
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] p-2"
+            >
+              <select
+                aria-label="Rule field"
+                value={rule.field}
+                onChange={(e) =>
+                  updateRuleInGroup(group.id, rule.id, {
+                    field: e.target.value as SmartRuleField,
+                  })
+                }
+                className="rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-zinc-100"
+              >
+                {fieldChoices.map((f) => (
+                  <option key={f.value} value={f.value}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Rule operator"
+                value={rule.operator}
+                onChange={(e) =>
+                  updateRuleInGroup(group.id, rule.id, {
+                    operator: e.target.value as SmartRuleOperator,
+                  })
+                }
+                className="rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-zinc-100"
+              >
+                {ops.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              {meta.kind === "bool" ? (
+                <select
+                  aria-label="Rule value"
+                  value={rule.value}
+                  onChange={(e) => updateRuleInGroup(group.id, rule.id, { value: e.target.value })}
+                  className="flex-1 rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-zinc-100"
+                >
+                  <option value="true">Yes</option>
+                  <option value="false">No</option>
+                </select>
+              ) : (
+                <input
+                  aria-label="Rule value"
+                  type={meta.kind === "number" || meta.kind === "date" ? "number" : "text"}
+                  value={rule.value}
+                  onChange={(e) => updateRuleInGroup(group.id, rule.id, { value: e.target.value })}
+                  placeholder={
+                    meta.kind === "date"
+                      ? "30 (days)"
+                      : meta.kind === "camelot"
+                        ? "e.g. 8A"
+                        : meta.kind === "number"
+                          ? "0"
+                          : "value…"
+                  }
+                  className="min-w-[110px] flex-1 rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-white outline-none focus:border-violet-400/60"
+                />
+              )}
+              <button
+                type="button"
+                disabled={!canDeleteLastRule}
+                onClick={() => removeRuleInGroup(group.id, rule.id)}
+                aria-label="Remove rule"
+                className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-30"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          );
+        })}
+
+        {!IS_GAMIFY_LITE && group.groups.map((child) => renderGroup(child, depth + 1))}
+      </div>
     );
   };
 
@@ -172,6 +473,10 @@ export function SmartPlaylistBuilderModal({
     }
   };
 
+  const visiblePresets = IS_GAMIFY_LITE
+    ? SMART_PLAYLIST_PRESETS.filter((p) => !p.rootGroup)
+    : SMART_PLAYLIST_PRESETS;
+
   const modal = (
     <div
       role="dialog"
@@ -189,10 +494,13 @@ export function SmartPlaylistBuilderModal({
               <Sparkles className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-white">Smart Playlist Builder</h2>
+              <h2 className="text-base font-bold text-white">
+                Smart Playlist Builder{!IS_GAMIFY_LITE ? " v2" : ""}
+              </h2>
               <p className="text-xs text-zinc-400">
-                Dynamic rules evaluated live · {matchedTracks.length} matching track
-                {matchedTracks.length === 1 ? "" : "s"}
+                Dynamic rules evaluated live ·{" "}
+                <span className="font-semibold text-violet-200">{matchedTracks.length}</span>{" "}
+                matching track{matchedTracks.length === 1 ? "" : "s"}
               </p>
             </div>
           </div>
@@ -208,15 +516,14 @@ export function SmartPlaylistBuilderModal({
 
         {/* Quick Presets */}
         <div className="mb-4 flex flex-wrap gap-1.5">
-          {SMART_PLAYLIST_PRESETS.map((preset) => (
+          {visiblePresets.map((preset) => (
             <button
               key={preset.name}
               type="button"
               onClick={() => {
                 setName(preset.name);
                 setDescription(preset.description ?? "");
-                setMatch(preset.match);
-                setRules(preset.rules.map((r, i) => ({ ...r, id: `preset-${i}-${Date.now()}` })));
+                setRootGroup(migrateSmartPlaylistToRuleGroup(preset));
                 setSortBy(preset.sortBy);
                 setSortDir(preset.sortDir);
                 setLimit(preset.limit);
@@ -228,7 +535,7 @@ export function SmartPlaylistBuilderModal({
           ))}
         </div>
 
-        {/* Name + Match mode */}
+        {/* Name + Root Match mode */}
         <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-[11px] font-medium text-zinc-400">Playlist Name</label>
@@ -241,107 +548,28 @@ export function SmartPlaylistBuilderModal({
             />
           </div>
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-zinc-400">Match Mode</label>
+            <label className="mb-1 block text-[11px] font-medium text-zinc-400">Root Match Mode</label>
             <div className="flex gap-1.5">
-              {(["all", "any"] as const).map((m) => (
+              {(["AND", "OR"] as const).map((op) => (
                 <button
-                  key={m}
+                  key={op}
                   type="button"
-                  onClick={() => setMatch(m)}
+                  onClick={() => setGroupOperator(rootGroup.id, op)}
                   className={`flex-1 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-                    match === m
+                    rootGroup.operator === op
                       ? "border-violet-400/60 bg-violet-500/20 text-white"
                       : "border-white/10 bg-white/[0.04] text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  Match {m.toUpperCase()} rules
+                  Match {op === "AND" ? "ALL (AND)" : "ANY (OR)"}
                 </button>
               ))}
             </div>
           </div>
         </div>
 
-        {/* Rules */}
-        <div className="mb-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Rules
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                setRules((prev) => [
-                  ...prev,
-                  { id: `rule-${Date.now()}`, field: "genre", operator: "contains", value: "" },
-                ])
-              }
-              className="inline-flex items-center gap-1 rounded-lg bg-violet-500/20 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/30"
-            >
-              <Plus className="h-3 w-3" /> Add Rule
-            </button>
-          </div>
-          {rules.map((rule) => {
-            const meta = FIELD_OPTIONS.find((f) => f.value === rule.field) ?? FIELD_OPTIONS[0];
-            const ops = meta.kind === "number" ? NUMERIC_OPS : meta.kind === "bool" ? [{ value: "eq" as const, label: "is" }] : TEXT_OPS;
-            return (
-              <div key={rule.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] p-2">
-                <select
-                  aria-label="Rule field"
-                  value={rule.field}
-                  onChange={(e) => updateRule(rule.id, { field: e.target.value as SmartRuleField })}
-                  className="rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-zinc-100"
-                >
-                  {FIELD_OPTIONS.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Rule operator"
-                  value={rule.operator}
-                  onChange={(e) => updateRule(rule.id, { operator: e.target.value as SmartRuleOperator })}
-                  className="rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-zinc-100"
-                >
-                  {ops.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
-                {meta.kind === "bool" ? (
-                  <select
-                    aria-label="Rule value"
-                    value={rule.value}
-                    onChange={(e) => updateRule(rule.id, { value: e.target.value })}
-                    className="flex-1 rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-zinc-100"
-                  >
-                    <option value="true">Yes</option>
-                    <option value="false">No</option>
-                  </select>
-                ) : (
-                  <input
-                    aria-label="Rule value"
-                    type={meta.kind === "number" ? "number" : "text"}
-                    value={rule.value}
-                    onChange={(e) => updateRule(rule.id, { value: e.target.value })}
-                    placeholder={meta.kind === "number" ? "0" : "value…"}
-                    className="min-w-[110px] flex-1 rounded-lg border border-white/10 bg-[#141522] px-2.5 py-1.5 text-xs text-white outline-none focus:border-violet-400/60"
-                  />
-                )}
-                <button
-                  type="button"
-                  disabled={rules.length <= 1}
-                  onClick={() => setRules((prev) => prev.filter((r) => r.id !== rule.id))}
-                  aria-label="Remove rule"
-                  className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-30"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
+        {/* Recursive Rule Tree */}
+        <div className="mb-4">{renderGroup(rootGroup, 0)}</div>
 
         {/* Sort & Limit */}
         <div className="mb-4 grid grid-cols-3 gap-2">

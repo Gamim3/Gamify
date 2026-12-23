@@ -1,5 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import { Activity, Headphones, Mic2, Moon, Sliders, Sparkles, Upload, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Activity, Headphones, Mic2, Moon, Search, Sliders, Sparkles, Upload, X } from "lucide-react";
+import {
+  AUTOEQ_CATALOG_COUNT,
+  searchAutoEqCatalog,
+} from "../data/autoeqCatalog";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   audioEngine,
   EQ_FREQUENCIES,
@@ -13,6 +18,16 @@ import {
   type ParametricBand,
   type ParametricFilterType,
 } from "../lib/parametricEq";
+import {
+  buildOutputDspProfileFromEq,
+  getOutputDspProfilesVersion,
+  loadOutputDspProfiles,
+  removeOutputDspProfile,
+  resolveActiveOutputDescriptor,
+  saveOutputDspProfile,
+  setActiveBoundOutputKey,
+  subscribeOutputDspProfiles,
+} from "../store/slices/audioSlice";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 import type { ReplayGainMode, VocalPreset } from "../types/music";
@@ -47,6 +62,9 @@ export function EqualizerModal() {
   const setKaraokeEnabled = useEmifyStore((s) => s.setKaraokeEnabled);
   const setVocalAttenuation = useEmifyStore((s) => s.setVocalAttenuation);
   const setVocalPreset = useEmifyStore((s) => s.setVocalPreset);
+  const audioOutputDeviceId = useEmifyStore((s) => s.audioOutputDeviceId);
+  const activeCastTargetId = useEmifyStore((s) => s.activeCastTargetId);
+  const castTargets = useEmifyStore((s) => s.castTargets);
 
   const [dspSnapshot, setDspSnapshot] = useState<DspTelemetrySnapshot>(() =>
     audioEngine.getDspSnapshot()
@@ -54,7 +72,29 @@ export function EqualizerModal() {
   const [draftSpeed, setDraftSpeed] = useState<number | null>(null);
   const [autoEqPasteOpen, setAutoEqPasteOpen] = useState(false);
   const [autoEqText, setAutoEqText] = useState("");
+  const [autoEqSearchQuery, setAutoEqSearchQuery] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const outputProfilesVersion = useSyncExternalStore(
+    subscribeOutputDspProfiles,
+    getOutputDspProfilesVersion,
+    getOutputDspProfilesVersion
+  );
+  const outputDspProfiles =
+    !IS_GAMIFY_LITE && outputProfilesVersion >= 0 ? loadOutputDspProfiles() : {};
+  const activeCastTarget = castTargets.find((t) => t.targetId === activeCastTargetId);
+  const activeOutput = resolveActiveOutputDescriptor({
+    sinkId: audioOutputDeviceId || "default",
+    nativeOutputDeviceName: dspSnapshot.nativeOutputDeviceName,
+    activeCastTargetId,
+    activeCastTargetName: activeCastTarget?.name ?? null,
+  });
+  const boundOutputProfile = outputDspProfiles[activeOutput.key] ?? null;
+
+  const autoEqSearchResults = useMemo(() => {
+    if (IS_GAMIFY_LITE || !autoEqSearchQuery.trim()) return [];
+    return searchAutoEqCatalog(autoEqSearchQuery, 12);
+  }, [autoEqSearchQuery]);
   const displayedSpeed = draftSpeed ?? eq.playbackSpeed;
   const eqMode: "graphic" | "parametric" = eq.mode === "parametric" ? "parametric" : "graphic";
   const parametricBands: ParametricBand[] =
@@ -105,6 +145,27 @@ export function EqualizerModal() {
     return audioEngine.subscribeDsp(setDspSnapshot);
   }, [open]);
 
+  // Keep bound per-output profile synchronized ONLY when EQ actually changes while bound on the same output
+  // (never clobber a newly-detected output's saved profile simply because the modal opened).
+  const lastSyncedStateRef = useRef<{ outputKey: string; eqRef: typeof eq } | null>(null);
+  useEffect(() => {
+    if (!open) {
+      lastSyncedStateRef.current = null;
+      return;
+    }
+    const prev = lastSyncedStateRef.current;
+    lastSyncedStateRef.current = { outputKey: activeOutput.key, eqRef: eq };
+    if (IS_GAMIFY_LITE || !boundOutputProfile) return;
+    if (!prev || prev.outputKey !== activeOutput.key || prev.eqRef === eq) {
+      return;
+    }
+    setActiveBoundOutputKey(activeOutput.key);
+    saveOutputDspProfile(
+      activeOutput.key,
+      buildOutputDspProfileFromEq(activeOutput.key, activeOutput.label, eq)
+    );
+  }, [open, activeOutput.key, activeOutput.label, boundOutputProfile, eq]);
+
   if (!open) return null;
 
   const setBand = (idx: number, val: number) => {
@@ -115,7 +176,12 @@ export function EqualizerModal() {
 
   const updateParametricBand = (idx: number, patch: Partial<ParametricBand>) => {
     const next = parametricBands.map((b, i) => (i === idx ? { ...b, ...patch } : b));
-    updateEq({ enabled: true, mode: "parametric", preset: "Parametric", parametricBands: next });
+    updateEq({
+      enabled: true,
+      mode: "parametric",
+      preset: "Parametric",
+      parametricBands: next as typeof eq.parametricBands,
+    });
   };
 
   const applyAutoEqProfile = (name: string, preampDb: number, bands: ParametricBand[]) => {
@@ -124,7 +190,7 @@ export function EqualizerModal() {
       mode: "parametric",
       preset: name,
       preampDb,
-      parametricBands: bands,
+      parametricBands: bands as typeof eq.parametricBands,
     });
     notify(`Applied AutoEQ profile: ${name} (${bands.length} bands)`, { tone: "success" });
   };
@@ -249,7 +315,7 @@ export function EqualizerModal() {
                 onClick={() =>
                   updateEq({
                     mode: "parametric",
-                    parametricBands: parametricBands,
+                    parametricBands: parametricBands as typeof eq.parametricBands,
                   })
                 }
                 className={`min-h-[44px] min-w-[44px] rounded-lg px-3 py-1 text-[11px] font-semibold transition xl:min-h-[32px] ${
@@ -276,7 +342,7 @@ export function EqualizerModal() {
                   updateEq({
                     preampDb: 0,
                     preset: "Flat",
-                    parametricBands: parametricBands.map((b) => ({ ...b, gainDb: 0 })),
+                    parametricBands: DEFAULT_PARAMETRIC_BANDS.map((b) => ({ ...b })) as typeof eq.parametricBands,
                   });
                 }
               }}
@@ -286,6 +352,61 @@ export function EqualizerModal() {
             </button>
           </div>
         </div>
+
+        {/* Per-Output Auto-Switching DSP Profile Binding Bar (!IS_GAMIFY_LITE) */}
+        {!IS_GAMIFY_LITE && (
+          <div
+            data-testid="eq-output-binding-bar"
+            className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.02] px-3.5 py-2 text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded-full border border-violet-400/30 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-200">
+                <Headphones className="h-3 w-3" />
+                {activeOutput.kind === "dac"
+                  ? "DAC"
+                  : activeOutput.kind === "cast"
+                    ? "Cast"
+                    : "Output"}
+              </span>
+              <span className="truncate font-medium text-zinc-200" title={activeOutput.label}>
+                {activeOutput.label}
+              </span>
+              {boundOutputProfile && (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  Auto-Switch Bound
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(boundOutputProfile)}
+              data-testid="eq-bind-output-toggle"
+              onClick={() => {
+                if (boundOutputProfile) {
+                  removeOutputDspProfile(activeOutput.key);
+                  notify(`Unbound DSP preset from ${activeOutput.label}`, { tone: "default" });
+                } else {
+                  const prof = buildOutputDspProfileFromEq(
+                    activeOutput.key,
+                    activeOutput.label,
+                    eq
+                  );
+                  saveOutputDspProfile(activeOutput.key, prof);
+                  setActiveBoundOutputKey(activeOutput.key);
+                  notify(`Bound "${prof.preset}" to ${activeOutput.label}`, { tone: "success" });
+                }
+              }}
+              className={`rounded-xl px-2.5 py-1 text-[11px] font-semibold transition ${
+                boundOutputProfile
+                  ? "bg-violet-500/25 text-violet-100 ring-1 ring-violet-400/40 hover:bg-violet-500/35"
+                  : "border border-white/[0.08] bg-white/[0.05] text-zinc-300 hover:bg-white/[0.1] hover:text-white"
+              }`}
+            >
+              {boundOutputProfile ? "Bound to Output ✓" : "Bind Preset to Current Output"}
+            </button>
+          </div>
+        )}
 
         {eqMode === "graphic" ? (
           <>
@@ -422,6 +543,56 @@ export function EqualizerModal() {
               </div>
             </div>
 
+            {/* Offline Searchable AutoEQ Catalog (~500+ Headphone/IEM Models, !IS_GAMIFY_LITE) */}
+            {!IS_GAMIFY_LITE && (
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-black/30 px-2.5 py-1.5">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={autoEqSearchQuery}
+                    onChange={(e) => setAutoEqSearchQuery(e.target.value)}
+                    placeholder={`Search ${AUTOEQ_CATALOG_COUNT}+ offline AutoEQ headphones & IEMs (e.g. HD 650, Blessing 3, XM5)…`}
+                    aria-label="Search offline AutoEQ catalog"
+                    data-testid="autoeq-catalog-search"
+                    className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 outline-none"
+                  />
+                  {autoEqSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setAutoEqSearchQuery("")}
+                      className="rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-white/10 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {autoEqSearchResults.length > 0 && (
+                  <div
+                    data-testid="autoeq-catalog-results"
+                    className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-white/[0.08] bg-black/45 p-1.5"
+                  >
+                    {autoEqSearchResults.map((entry) => (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => {
+                          applyAutoEqProfile(entry.name, entry.preampDb, entry.bands);
+                          setAutoEqSearchQuery("");
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-violet-500/20 hover:text-white"
+                      >
+                        <span className="truncate font-medium">{entry.name}</span>
+                        <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 text-[9.5px] uppercase text-zinc-400">
+                          {entry.formFactor}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {autoEqPasteOpen && (
               <div className="space-y-2 rounded-xl border border-white/10 bg-black/30 p-3">
                 <textarea
@@ -525,6 +696,13 @@ export function EqualizerModal() {
                     <option value="peaking">PK</option>
                     <option value="lowshelf">LS</option>
                     <option value="highshelf">HS</option>
+                    {!IS_GAMIFY_LITE && (
+                      <>
+                        <option value="highpass">HP</option>
+                        <option value="lowpass">LP</option>
+                        <option value="notch">Notch</option>
+                      </>
+                    )}
                   </select>
                   <label className="flex items-center gap-1 text-zinc-400">
                     <span>Hz</span>
@@ -548,18 +726,29 @@ export function EqualizerModal() {
                     <input
                       type="number"
                       aria-label={`Band ${idx + 1} gain`}
-                      title="Double-click to reset to 0 dB"
+                      title={
+                        band.type === "highpass" || band.type === "lowpass" || band.type === "notch"
+                          ? "HP / LP / Notch filters do not use a dB gain parameter"
+                          : "Double-click to reset to 0 dB"
+                      }
                       min={-18}
                       max={18}
                       step={0.5}
-                      value={band.gainDb}
+                      disabled={
+                        band.type === "highpass" || band.type === "lowpass" || band.type === "notch"
+                      }
+                      value={
+                        band.type === "highpass" || band.type === "lowpass" || band.type === "notch"
+                          ? 0
+                          : band.gainDb
+                      }
                       onChange={(e) =>
                         updateParametricBand(idx, {
                           gainDb: Math.max(-18, Math.min(18, Number(e.target.value) || 0)),
                         })
                       }
                       onDoubleClick={() => updateParametricBand(idx, { gainDb: 0 })}
-                      className="w-full rounded-lg border border-white/10 bg-black/40 px-1.5 py-0.5 font-mono text-[11px] text-violet-200 outline-none focus:border-violet-400/50"
+                      className="w-full rounded-lg border border-white/10 bg-black/40 px-1.5 py-0.5 font-mono text-[11px] text-violet-200 outline-none focus:border-violet-400/50 disabled:cursor-not-allowed disabled:opacity-45"
                     />
                   </label>
                   <label className="flex items-center gap-1 text-zinc-400">
@@ -567,13 +756,13 @@ export function EqualizerModal() {
                     <input
                       type="number"
                       aria-label={`Band ${idx + 1} Q`}
-                      min={0.1}
-                      max={12}
-                      step={0.1}
+                      min={0.05}
+                      max={18}
+                      step={0.05}
                       value={band.q}
                       onChange={(e) =>
                         updateParametricBand(idx, {
-                          q: Math.max(0.1, Math.min(12, Number(e.target.value) || 1)),
+                          q: Math.max(0.05, Math.min(18, Number(e.target.value) || 0.71)),
                         })
                       }
                       className="w-full rounded-lg border border-white/10 bg-black/40 px-1.5 py-0.5 font-mono text-[11px] text-zinc-100 outline-none focus:border-violet-400/50"
@@ -675,6 +864,44 @@ export function EqualizerModal() {
                 ))}
               </div>
             </div>
+
+            {!IS_GAMIFY_LITE && eq.replayGain !== "off" && (
+              <div data-testid="loudness-offset-control">
+                <div className="mb-1 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-zinc-200">
+                    Loudness Target
+                  </span>
+                  <span className="font-mono tabular-nums text-violet-300">
+                    {(() => {
+                      const offset = dspSnapshot.loudnessOffsetDb ?? audioEngine.getLoudnessOffsetDb();
+                      const target = -16 + offset;
+                      const sign = offset > 0 ? "+" : "";
+                      return `${sign}${offset.toFixed(1)} dB (${target.toFixed(1)} LUFS)`;
+                    })()}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="Loudness Target Makeup Offset"
+                  data-testid="loudness-offset-slider"
+                  title="Adjust matched loudness target (-6 dB to +6 dB around -16 LUFS). Double-click to reset to 0 dB."
+                  min={-6}
+                  max={6}
+                  step={0.5}
+                  value={dspSnapshot.loudnessOffsetDb ?? audioEngine.getLoudnessOffsetDb()}
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value);
+                    audioEngine.setLoudnessOffsetDb(nextVal);
+                    setDspSnapshot(audioEngine.getDspSnapshot());
+                  }}
+                  onDoubleClick={() => {
+                    audioEngine.setLoudnessOffsetDb(0);
+                    setDspSnapshot(audioEngine.getDspSnapshot());
+                  }}
+                  className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-violet-400"
+                />
+              </div>
+            )}
 
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">

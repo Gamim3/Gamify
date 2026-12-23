@@ -21,14 +21,21 @@ import {
 } from "lucide-react";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
-import { MixCollageArt } from "../components/DiscoverMixesSection";
+import { anchorDailyCutFlow, MixCollageArt } from "../components/DiscoverMixesSection";
 import { FavoriteTracksCanvas } from "../components/FavoriteTracksCanvas";
 import { LookbackSceneLayer } from "../components/LookbackSceneLayer";
 import { PlayingEqBars } from "../components/PlayingEqBars";
 import { SwipeableTrackRow } from "../components/SwipeableTrackRow";
 import { WrappedStoryModal, computeWrappedStats } from "../components/WrappedStoryModal";
 import { useViewportProfile } from "../hooks/useViewportProfile";
-import { loadOrGenerateDailyMixes, subscribeDailyMixes } from "../lib/dailyMixEngine";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import {
+  buildCircadianDailyCut,
+  getHiddenDailyMixIds,
+  getNextCircadianRefreshAt,
+  loadOrGenerateDailyMixes,
+  subscribeDailyMixes,
+} from "../lib/dailyMixEngine";
 import {
   buildRecapMixPlaylist,
   dismissRecapBanner,
@@ -41,6 +48,7 @@ import {
 import {
   getLocalPlaylistsAccountKey,
   loadLocalPlaylists,
+  registerPlaylistPlaybackQueue,
   resolveLocalPlaylistTracks,
   subscribeLocalPlaylists,
   toPlaylistSummary,
@@ -87,18 +95,48 @@ export function HomeView() {
   const resyncingLibrary = useEmifyStore((s) => s.resyncingLibrary);
   const [homeSyncTick, setHomeSyncTick] = useState(0);
   const [dailyMixTick, setDailyMixTick] = useState(0);
+  const [circadianTick, setCircadianTick] = useState(0);
 
   useEffect(() => {
     return subscribeDailyMixes(() => setDailyMixTick((n) => n + 1));
   }, []);
+
+  // Auto-morph Circadian Cut at every 4-hour circadian window boundary (Gamify Full exclusive)
+  useEffect(() => {
+    if (IS_GAMIFY_LITE || typeof window === "undefined") return;
+    const msUntilRefresh = Math.max(5_000, getNextCircadianRefreshAt(new Date()) - Date.now() + 500);
+    const timer = window.setTimeout(() => {
+      setCircadianTick((n) => n + 1);
+    }, Math.min(msUntilRefresh, 4 * 3600 * 1000));
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        setCircadianTick((n) => n + 1);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [circadianTick]);
+
+  const circadianCut = useMemo(() => {
+    if (IS_GAMIFY_LITE || tracks.length === 0) return null;
+    return buildCircadianDailyCut(tracks, { now: new Date() });
+  }, [tracks, dailyMixTick, circadianTick]);
 
   // Scheduled Seasonal (Apr 1–7, Jul 1–7, Oct 1–7) & Yearly (Dec 1–14) Recap Banner
   const [recapDateTick, setRecapDateTick] = useState(0);
   useEffect(() => subscribeRecapDebugDate(() => setRecapDateTick((n) => n + 1)), []);
 
   const homeDailyMixes = useMemo(() => {
-    const daily = loadOrGenerateDailyMixes(tracks);
-    const lookbacks = getOrFreezeLookbackMixesForYear(tracks);
+    const hiddenSet = new Set(getHiddenDailyMixIds());
+    const daily = loadOrGenerateDailyMixes(tracks).filter((m) => !hiddenSet.has(m.id));
+    const lookbacks = getOrFreezeLookbackMixesForYear(tracks).filter((m) => !hiddenSet.has(m.id));
     return lookbacks.length > 0 ? [...lookbacks, ...daily] : daily;
   }, [tracks, dailyMixTick, recapDateTick]);
   const activeRecapWindow = useMemo(() => getActiveRecapWindow(), [recapDateTick]);
@@ -457,6 +495,7 @@ export function HomeView() {
   const handlePlayPlaylist = (localPl: LocalPlaylist) => {
     const resolved = resolveLocalPlaylistTracks(localPl, tracks);
     if (resolved.length > 0) {
+      registerPlaylistPlaybackQueue(resolved, localPl.id);
       playTrack(resolved[0], resolved);
       return;
     }
@@ -1245,6 +1284,60 @@ export function HomeView() {
               See all in Discover →
             </button>
           </div>
+
+          {/* Circadian Auto-Morphing Daily Cut Spotlight Hero Card (Gamify Full exclusive) */}
+          {!IS_GAMIFY_LITE && circadianCut && (
+            <div
+              data-testid="home-circadian-cut-hero"
+              className={`group relative overflow-hidden rounded-2xl border border-violet-400/25 bg-gradient-to-r ${circadianCut.accentGradient} p-4 shadow-lg shadow-black/30`}
+            >
+              <div className="relative z-10 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 items-center gap-3.5">
+                  <MixCollageArt
+                    coverUrls={circadianCut.coverUrls}
+                    gradient={circadianCut.accentGradient}
+                    sizeClass="h-16 w-16"
+                  />
+                  <div className="min-w-0">
+                    <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-violet-300/35 bg-violet-500/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-violet-100">
+                        <Sparkles className="h-2.5 w-2.5" />
+                        Circadian Cut · {circadianCut.windowLabel} ({circadianCut.windowHours})
+                      </span>
+                      <span className="rounded-full bg-black/30 px-2 py-0.5 text-[10px] font-medium tabular-nums text-zinc-300">
+                        ~{circadianCut.targetEnergy}% energy
+                        {circadianCut.avgBpm ? ` · ~${circadianCut.avgBpm} BPM` : ""}
+                      </span>
+                    </div>
+                    <h3 className="truncate text-sm font-bold text-white sm:text-base">
+                      {circadianCut.title}
+                    </h3>
+                    <p className="truncate text-xs text-zinc-300/85">{circadianCut.subtitle}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="home-circadian-cut-play"
+                  onClick={() => {
+                    const byId = new Map(tracks.map((t) => [t.id, t]));
+                    const list = circadianCut.trackIds
+                      .map((id) => byId.get(id))
+                      .filter((t): t is Track => Boolean(t));
+                    if (list.length > 0) {
+                      playTrack(list[0], list);
+                      anchorDailyCutFlow(circadianCut, list);
+                      notify(`Playing ${circadianCut.title}`, { tone: "success" });
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-violet-500 px-4 py-2.5 text-xs font-semibold text-white shadow-lg shadow-violet-600/30 transition hover:bg-violet-400"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>Play Flow</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex gap-3 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {homeDailyMixes.map((mix) => (
               <button
@@ -1255,7 +1348,10 @@ export function HomeView() {
                   const list = mix.trackIds
                     .map((id) => byId.get(id))
                     .filter((t): t is Track => Boolean(t));
-                  if (list.length > 0) playTrack(list[0], list);
+                  if (list.length > 0) {
+                    playTrack(list[0], list);
+                    anchorDailyCutFlow(mix, list);
+                  }
                 }}
                 data-lookback-tier={mix.kind === "lookback" ? mix.lookbackTier : undefined}
                 className={`group relative flex w-64 shrink-0 items-center gap-3 overflow-hidden rounded-2xl border bg-gradient-to-br ${mix.accentGradient} p-2.5 text-left transition hover:border-violet-400/40 ${

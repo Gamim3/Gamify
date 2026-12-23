@@ -333,6 +333,21 @@ describe("v2.7.0-dev-4.7: Long-Listen Break Skip, 5-Tile ContextMenu, 1-Click Ad
       expect(useEmifyStore.getState().currentTrack?.id).toBe(nextNormal.id);
       expect(useEmifyStore.getState().queueIndex).toBe(1);
     });
+
+    it("does not clamp Long-Listen Skip seek to 0 when track.durationSecs is 0 (e.g. local file before tag duration)", () => {
+      useEmifyStore.getState().enterDemoMode();
+      const baseTrack = useEmifyStore.getState().tracks[0];
+      const zeroDurLocalTrack = {
+        ...baseTrack,
+        id: "local-opus-zero-dur",
+        title: "Disco Inferno (Local)",
+        durationSecs: 0,
+        streamUrl: undefined,
+      };
+      (audioEngine as unknown as { currentTrack: typeof zeroDurLocalTrack }).currentTrack = zeroDurLocalTrack;
+      audioEngine.seek(240);
+      expect((audioEngine as unknown as { demoCurrentTime: number }).demoCurrentTime).toBe(240);
+    });
   });
 
   describe("5. Sonic Adventure moved from Internet Radio → Discover", () => {

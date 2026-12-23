@@ -6,7 +6,35 @@ import {
   saveLocalPrivateTrack,
 } from "./offlineCache";
 
-const AUDIO_EXTENSIONS = new Set(["mp3", "flac", "opus", "ogg", "m4a", "aac", "wav", "webm"]);
+const AUDIO_EXTENSIONS = new Set([
+  "mp3",
+  "flac",
+  "opus",
+  "ogg",
+  "oga",
+  "m4a",
+  "m4b",
+  "mp4",
+  "aac",
+  "wav",
+  "webm",
+]);
+
+const EXT_TO_MIME: Record<string, string> = {
+  mp3: "audio/mpeg",
+  flac: "audio/flac",
+  opus: "audio/ogg",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  m4a: "audio/mp4",
+  m4b: "audio/mp4",
+  mp4: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  webm: "audio/webm",
+};
+
+const FOLDER_COVER_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp"]);
 
 function makeLocalCover(title: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400">
@@ -104,12 +132,20 @@ function parseFilenameMetadata(file: File): { artist: string; title: string; alb
   // Extract album folder name if imported via webkitdirectory
   const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || "";
   const pathSegments = relPath.split("/").filter(Boolean);
-  const album = pathSegments.length >= 2 ? pathSegments[pathSegments.length - 2] : "Local Library";
+  let album = pathSegments.length >= 2 ? pathSegments[pathSegments.length - 2] : "Local Library";
+  let folderArtist = pathSegments.length >= 3 ? pathSegments[pathSegments.length - 3] : "";
+  if (!folderArtist && album.includes(" - ")) {
+    const [maybeArtist, ...maybeAlbum] = album.split(" - ");
+    if (maybeArtist.trim() && maybeAlbum.join(" - ").trim()) {
+      folderArtist = maybeArtist.trim();
+      album = maybeAlbum.join(" - ").trim();
+    }
+  }
 
   if (baseName.includes(" - ")) {
     const [artist, ...rest] = baseName.split(" - ");
     return {
-      artist: artist.trim() || "Local Artist",
+      artist: artist.trim() || folderArtist || "Local Artist",
       title: rest.join(" - ").trim() || baseName,
       album,
       suffix,
@@ -117,7 +153,7 @@ function parseFilenameMetadata(file: File): { artist: string; title: string; alb
   }
 
   return {
-    artist: pathSegments.length >= 3 ? pathSegments[pathSegments.length - 3] : "Local Artist",
+    artist: folderArtist || "Local Artist",
     title: baseName || file.name,
     album,
     suffix,
@@ -194,7 +230,20 @@ async function parseEmbeddedAudioMetadata(file: File): Promise<{
   coverArtUrl?: string;
 }> {
   try {
-    const parsed = await parseBlob(file, { duration: true, skipCovers: false });
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const inferredMime = file.type || EXT_TO_MIME[ext] || "";
+    const blobForParser: Blob =
+      !file.type && inferredMime && typeof file.slice === "function"
+        ? file.slice(0, file.size, inferredMime)
+        : file;
+
+    let parsed;
+    try {
+      parsed = await parseBlob(blobForParser, { duration: true, skipCovers: false });
+    } catch {
+      // Retry without full-file duration scan so huge .opus/.mp3 files never lose their tags & cover art
+      parsed = await parseBlob(blobForParser, { duration: false, skipCovers: false });
+    }
     const common = parsed.common;
     const format = parsed.format;
     const pic = common.picture?.[0];
@@ -244,11 +293,64 @@ async function parseEmbeddedAudioMetadata(file: File): Promise<{
   }
 }
 
+function getRelativeDir(file: File): string {
+  const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || "";
+  const idx = relPath.lastIndexOf("/");
+  return idx > 0 ? relPath.slice(0, idx) : "";
+}
+
+function scoreFolderCoverName(name: string): number {
+  const lower = name.toLowerCase();
+  if (/^(cover|folder|front|album|artwork|thumb)\b/.test(lower)) return 0;
+  if (/cover|front|folder|album|art/.test(lower)) return 1;
+  return 2;
+}
+
 export async function importLocalAudioFiles(
   fileList: FileList | File[],
   options?: { shouldAbort?: () => boolean; signal?: AbortSignal }
 ): Promise<Track[]> {
-  const files = Array.from(fileList).filter((f) => {
+  const allFiles = Array.from(fileList);
+
+  // Index folder-level cover images (cover.jpg, folder.png, front.webp, etc.) from webkitdirectory imports
+  const dirCoverFileMap = new Map<string, { file: File; priority: number }>();
+  for (const f of allFiles) {
+    const ext = f.name.split(".").pop()?.toLowerCase() ?? "";
+    if (!FOLDER_COVER_EXTENSIONS.has(ext) && !f.type.startsWith("image/")) continue;
+    const dir = getRelativeDir(f);
+    if (!dir) continue;
+    const priority = scoreFolderCoverName(f.name);
+    const existing = dirCoverFileMap.get(dir);
+    if (!existing || priority < existing.priority) {
+      dirCoverFileMap.set(dir, { file: f, priority });
+    }
+  }
+  const dirCoverDataUrlCache = new Map<string, string | null>();
+  const resolveDirCover = async (dir: string): Promise<string | undefined> => {
+    if (!dir) return undefined;
+    if (dirCoverDataUrlCache.has(dir)) {
+      return dirCoverDataUrlCache.get(dir) ?? undefined;
+    }
+    const candidate = dirCoverFileMap.get(dir);
+    if (!candidate) {
+      dirCoverDataUrlCache.set(dir, null);
+      return undefined;
+    }
+    try {
+      const buf = new Uint8Array(await candidate.file.arrayBuffer());
+      if (buf.length > 0 && buf.length <= 6 * 1024 * 1024) {
+        const dataUrl = await compressCoverArtToDataUrl(buf, candidate.file.type || "image/jpeg");
+        dirCoverDataUrlCache.set(dir, dataUrl);
+        return dataUrl;
+      }
+    } catch {
+      // ignore unreadable folder image
+    }
+    dirCoverDataUrlCache.set(dir, null);
+    return undefined;
+  };
+
+  const files = allFiles.filter((f) => {
     const ext = f.name.split(".").pop()?.toLowerCase() ?? "";
     return f.type.startsWith("audio/") || AUDIO_EXTENSIONS.has(ext);
   });
@@ -271,6 +373,7 @@ export async function importLocalAudioFiles(
     const title = embedded.title ?? fallback.title;
     const artist = embedded.artist ?? fallback.artist;
     const album = embedded.album ?? fallback.album;
+    const folderCover = embedded.coverArtUrl ? undefined : await resolveDirCover(getRelativeDir(file));
     const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const draft: Track = {
@@ -294,7 +397,7 @@ export async function importLocalAudioFiles(
       plays: 0,
       source: "local_private",
       palette: ["#6366f1", "#312e81", "#0f1018"],
-      coverArtUrl: embedded.coverArtUrl ?? makeLocalCover(title),
+      coverArtUrl: embedded.coverArtUrl ?? folderCover ?? makeLocalCover(title),
     };
 
     try {

@@ -120,8 +120,17 @@ function decodeCssEscapes(input: string): { output: string; hadSuspiciousEscape:
   for (let pass = 0; pass < 3; pass++) {
     let changed = false;
 
+    // 0. Strip CSS string line continuations (\ followed by CRLF, LF, CR, or FF)
+    // so quoted url("ht\
+    // tps://...") cannot evade protocol filtering.
+    const afterLineCont = current.replace(/\\(?:\r\n|[\r\n\f])/g, () => {
+      hadSuspiciousEscape = true;
+      changed = true;
+      return "";
+    });
+
     // 1. Decode CSS hex escapes: \1..6 hex digits + optional single whitespace
-    const afterHex = current.replace(
+    const afterHex = afterLineCont.replace(
       /\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/g,
       (match, hex: string) => {
         const codePoint = Number.parseInt(hex, 16);

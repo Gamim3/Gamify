@@ -30,7 +30,7 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
-/// Coalesces rapid Navidrome scan triggers (e.g. batch uploads or multi-track Yubal ingests)
+/// Coalesces rapid Navidrome scan triggers (e.g. batch uploads or multi-track direct ingests)
 /// into a single lightweight incremental scan (`fullScan=false`) after a short settle window.
 #[derive(Clone, Default)]
 pub struct ScanCoalescer {
@@ -99,6 +99,36 @@ impl ScanCoalescer {
             }
         });
     }
+
+    /// Triggers a Navidrome scan immediately (without the 2-second coalescer settle delay)
+    /// so Tag Studio writes return HTTP 200 only after Navidrome has actually been notified.
+    pub async fn trigger_immediate_scan(
+        &self,
+        http: Client,
+        creds: NavidromeCredentials,
+        full_scan: bool,
+    ) -> bool {
+        if creds.server_url.trim().is_empty() {
+            return false;
+        }
+        let nav = NavidromeClient::with_client(http, creds);
+        match nav.start_scan_with_mode(full_scan).await {
+            Ok(()) => {
+                info!(
+                    "Triggered immediate Navidrome scan (fullScan={})",
+                    full_scan
+                );
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "Immediate Navidrome scan trigger failed (fullScan={}): {e}",
+                    full_scan
+                );
+                false
+            }
+        }
+    }
 }
 
 /// RAII guard that removes a temporary upload file if dropped before being disarmed.
@@ -134,11 +164,19 @@ impl Drop for TempFileGuard {
 #[derive(Debug, Deserialize)]
 struct FfprobeOutput {
     format: Option<FfprobeFormat>,
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    tags: Option<std::collections::HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
     tags: Option<std::collections::HashMap<String, String>>,
 }
 
@@ -364,7 +402,7 @@ fn is_generic_album_name(album: &str) -> bool {
 }
 
 /// Copy file contents without calling `fchmod`/`set_permissions`, which fails with
-/// `EPERM (os error 1)` on NFSv4/TrueNAS ZFS (`aclmode=restricted`) and SMB/CIFS mounts.
+/// `EPERM (os error 1)` on NFSv4 ZFS (`aclmode=restricted`) and SMB/CIFS mounts.
 async fn copy_file_contents_only(src: &Path, dst: &Path) -> std::io::Result<u64> {
     use tokio::io::AsyncWriteExt;
     let mut reader = tokio::fs::File::open(src).await?;
@@ -375,6 +413,7 @@ async fn copy_file_contents_only(src: &Path, dst: &Path) -> std::io::Result<u64>
 }
 
 /// Probe detailed tags from an audio file using `ffprobe` with a 15-second kill-on-drop timeout.
+/// Reads BOTH `format.tags` (MP3/FLAC/M4A) AND audio `streams[*].tags` (Ogg/Opus Vorbis comments).
 async fn probe_tags_detailed(path: &Path) -> ProbedTrack {
     let mut cmd = Command::new("ffprobe");
     cmd.kill_on_drop(true).args([
@@ -383,6 +422,7 @@ async fn probe_tags_detailed(path: &Path) -> ProbedTrack {
         "-print_format",
         "json",
         "-show_format",
+        "-show_streams",
         "-i",
         path.to_str().unwrap_or_default(),
     ]);
@@ -392,12 +432,41 @@ async fn probe_tags_detailed(path: &Path) -> ProbedTrack {
     if let Ok(Ok(out)) = output {
         if out.status.success() {
             if let Ok(parsed) = serde_json::from_slice::<FfprobeOutput>(&out.stdout) {
-                if let Some(fmt) = parsed.format {
-                    let duration = fmt
-                        .duration
-                        .and_then(|d| d.parse::<f64>().ok())
-                        .map(|d| d.round() as u32);
-                    let tags = fmt.tags.unwrap_or_default();
+                let duration = parsed
+                    .format
+                    .as_ref()
+                    .and_then(|f| f.duration.as_deref())
+                    .and_then(|d| d.parse::<f64>().ok())
+                    .map(|d| d.round() as u32);
+                // Merge stream-level Vorbis comments (Opus/Ogg) first, then format-level tags
+                let mut tags: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                for stream in &parsed.streams {
+                    // Skip attached cover-art video streams whose `title` is "Cover"
+                    if stream
+                        .codec_type
+                        .as_deref()
+                        .is_some_and(|ct| ct.eq_ignore_ascii_case("video"))
+                    {
+                        continue;
+                    }
+                    if let Some(stags) = &stream.tags {
+                        for (k, v) in stags {
+                            if !v.trim().is_empty() {
+                                tags.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(ftags) = parsed.format.and_then(|f| f.tags) {
+                    for (k, v) in ftags {
+                        if !v.trim().is_empty() {
+                            tags.insert(k, v);
+                        }
+                    }
+                }
+
+                if !tags.is_empty() || duration.is_some() {
                     let get_tag = |keys: &[&str]| -> Option<String> {
                         for k in keys {
                             for (tk, tv) in &tags {
@@ -408,8 +477,8 @@ async fn probe_tags_detailed(path: &Path) -> ProbedTrack {
                         }
                         None
                     };
-                    let album_artist = get_tag(&["album_artist", "albumartist", "aART"]);
-                    let artist = get_tag(&["artist"])
+                    let album_artist = get_tag(&["album_artist", "albumartist", "aART", "albumartists"]);
+                    let artist = get_tag(&["artist", "artists", "performer"])
                         .or_else(|| album_artist.clone())
                         .unwrap_or_else(|| "Unknown Artist".into());
                     let album = get_tag(&["album"]).unwrap_or_else(|| "Singles".into());

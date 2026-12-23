@@ -18,19 +18,20 @@ import {
   X,
 } from "lucide-react";
 import {
-  analyzeAlbumCompletionLocal,
   analyzeTrackHealth,
-  checkAlbumCompletionRemote,
-  completeAlbumViaYubal,
   picardAlbumLookupRemote,
   tagTracksRemote,
 } from "../lib/libraryTools";
 import { isLosslessTrack } from "../lib/trackQuery";
+import {
+  getCachedGamifaiProfile,
+  prefetchGamifaiProfiles,
+} from "../lib/gamifaiClient";
 import { maskSubsonicUrl, resolveTrackStreamUrl } from "../lib/subsonic";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
-import type { Track } from "../types/music";
+import type { GamifaiTrackProfile, Track } from "../types/music";
 
 export interface TrackCredit {
   role: string;
@@ -403,6 +404,14 @@ export function TrackInspectorModal({
   const [liveTrack, setLiveTrack] = useState<Track | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
+  const [gamifaiProfile, setGamifaiProfile] = useState<GamifaiTrackProfile | null>(null);
+  const [gamifaiLoading, setGamifaiLoading] = useState(false);
+  const [companionLoudness, setCompanionLoudness] = useState<{
+    integratedLufs: number;
+    loudnessRangeLu: number | null;
+    truePeakLinear: number | null;
+    cached: boolean;
+  } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -417,7 +426,92 @@ export function TrackInspectorModal({
     setLiveTrack(null);
     setCopiedUri(false);
     setActionStatus(null);
+    setGamifaiProfile(track ? getCachedGamifaiProfile(track.id) : null);
+    setGamifaiLoading(false);
+    setCompanionLoudness(null);
   }, [track?.id, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !track || !companionConnected || track.source === "local_private") return;
+    const rawBase = (serverConfig.companionUrl ?? "").trim().replace(/\/+$/, "");
+    const base =
+      rawBase === "same-origin" && typeof window !== "undefined"
+        ? window.location.origin
+        : rawBase;
+    if (!base) return;
+    let cancelled = false;
+    void fetch(`${base}/api/v1/library/loudness`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...companionAuthHeaders(serverConfig),
+      },
+      body: JSON.stringify({
+        tracks: [{ trackId: track.id, path: track.path }],
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((items: Array<{
+        trackId?: string;
+        integratedLufs?: number | null;
+        loudnessRangeLu?: number | null;
+        truePeakLinear?: number | null;
+        cached?: boolean;
+      }> | null) => {
+        if (cancelled || !Array.isArray(items) || items.length === 0) return;
+        const hit = items[0];
+        if (typeof hit?.integratedLufs === "number" && Number.isFinite(hit.integratedLufs)) {
+          setCompanionLoudness({
+            integratedLufs: hit.integratedLufs,
+            loudnessRangeLu:
+              typeof hit.loudnessRangeLu === "number" && Number.isFinite(hit.loudnessRangeLu)
+                ? hit.loudnessRangeLu
+                : null,
+            truePeakLinear:
+              typeof hit.truePeakLinear === "number" && Number.isFinite(hit.truePeakLinear)
+                ? hit.truePeakLinear
+                : null,
+            cached: Boolean(hit.cached),
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, track?.id, track?.path, track?.source, companionConnected, serverConfig]);
+
+  useEffect(() => {
+    if (!isOpen || !track || !companionConnected) {
+      setGamifaiLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const cached = getCachedGamifaiProfile(track.id);
+    if (cached) {
+      setGamifaiProfile(cached);
+      setGamifaiLoading(false);
+      return;
+    }
+    setGamifaiLoading(true);
+    void prefetchGamifaiProfiles(serverConfig, [track], {
+      enqueueMissing: false,
+      forceRefresh: true,
+    })
+      .then(() => {
+        if (!cancelled) {
+          setGamifaiProfile(getCachedGamifaiProfile(track.id));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setGamifaiLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setGamifaiLoading(false);
+    };
+  }, [isOpen, track?.id, companionConnected, serverConfig]);
 
   const refreshServerMetadata = async () => {
     if (!track || sessionStatus !== "authenticated" || track.source === "local_private") {
@@ -435,6 +529,28 @@ export function TrackInspectorModal({
       setRefreshing(false);
     }
   };
+
+  useEffect(() => {
+    if (!isOpen || !track || sessionStatus !== "authenticated" || track.source === "local_private") {
+      return;
+    }
+    const client = getActiveSubsonicClient();
+    if (!client) return;
+    let cancelled = false;
+    setRefreshing(true);
+    void client
+      .getSong(track.id)
+      .then((fresh) => {
+        if (!cancelled) setLiveTrack(fresh);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setRefreshing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, track?.id, track?.source, sessionStatus]);
 
   useEffect(() => {
     if (!isOpen || !track) return;
@@ -495,52 +611,6 @@ export function TrackInspectorModal({
       } catch {
         // ignore clipboard permission issues
       }
-    }
-  };
-
-  const handleCompleteAlbumYubal = async () => {
-    setBusyTool("complete");
-    setActionStatus({ tone: "info", text: `Checking "${effective.album}" completion…` });
-    try {
-      const albumTracks = allTracks.filter(
-        (t) =>
-          (effective.albumId && t.albumId === effective.albumId) ||
-          t.album === effective.album
-      );
-      let rep = analyzeAlbumCompletionLocal(
-        { name: effective.album, artist: effective.artist, songCount: albumTracks.length },
-        albumTracks
-      );
-      try {
-        rep = await checkAlbumCompletionRemote(
-          serverConfig,
-          { name: effective.album, artist: effective.artist },
-          albumTracks
-        );
-      } catch {
-        // fallback to local heuristic
-      }
-      if (rep.missingTracks.length === 0) {
-        const msg = `"${effective.album}" is already complete (${rep.actualCount}/${rep.expectedCount})`;
-        setActionStatus({ tone: "success", text: msg });
-        notify(msg, { tone: "success" });
-      } else {
-        const res = await completeAlbumViaYubal(
-          serverConfig,
-          effective.album,
-          effective.artist,
-          rep.missingTracks
-        );
-        const msg = `Queued ${res.queued} missing track${res.queued === 1 ? "" : "s"} for "${effective.album}" via Yubal`;
-        setActionStatus({ tone: res.queued > 0 ? "success" : "warning", text: msg });
-        notify(msg, { tone: res.queued > 0 ? "success" : "warning" });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Album completion failed";
-      setActionStatus({ tone: "warning", text: msg });
-      notify(msg, { tone: "warning" });
-    } finally {
-      setBusyTool(null);
     }
   };
 
@@ -750,19 +820,6 @@ export function TrackInspectorModal({
                 <button
                   type="button"
                   disabled={Boolean(busyTool)}
-                  onClick={() => void handleCompleteAlbumYubal()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/15 px-3 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-                >
-                  {busyTool === "complete" ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3 w-3 text-amber-300" />
-                  )}
-                  Complete Album (Yubal)
-                </button>
-                <button
-                  type="button"
-                  disabled={Boolean(busyTool)}
                   onClick={() => void handleRepairCoverArt()}
                   className="inline-flex h-8 items-center gap-1.5 rounded-full border border-violet-400/35 bg-violet-500/15 px-3 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/25 disabled:opacity-50"
                 >
@@ -880,15 +937,24 @@ export function TrackInspectorModal({
               <div>
                 <div className="text-[11px] text-zinc-500">Track Gain</div>
                 <div className="mt-0.5 font-mono font-semibold text-zinc-100">
-                  {formatDb(effective.replayGainTrackDb)}
+                  {effective.replayGainTrackDb !== undefined
+                    ? formatDb(effective.replayGainTrackDb)
+                    : companionLoudness
+                      ? `${formatDb(-18 - companionLoudness.integratedLufs)}`
+                      : "Not tagged"}
                 </div>
+                {effective.replayGainTrackDb === undefined && companionLoudness && (
+                  <div className="text-[10px] text-emerald-300/85">Companion EBU R128</div>
+                )}
               </div>
               <div>
                 <div className="text-[11px] text-zinc-500">Track Peak</div>
                 <div className="mt-0.5 font-mono font-semibold text-zinc-100">
                   {effective.replayGainTrackPeak !== undefined
                     ? effective.replayGainTrackPeak.toFixed(4)
-                    : "—"}
+                    : companionLoudness?.truePeakLinear != null
+                      ? companionLoudness.truePeakLinear.toFixed(4)
+                      : "—"}
                 </div>
               </div>
               <div>
@@ -906,6 +972,24 @@ export function TrackInspectorModal({
                 </div>
               </div>
             </div>
+            {companionLoudness && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2.5 text-[11px]">
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/25">
+                  EBU R128 · {companionLoudness.cached ? "Cached" : "Measured"}
+                </span>
+                <span className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-zinc-200">
+                  Integrated: {companionLoudness.integratedLufs.toFixed(1)} LUFS
+                </span>
+                <span className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-zinc-200">
+                  -16 LUFS Trim: {formatDb(-16 - companionLoudness.integratedLufs)}
+                </span>
+                {companionLoudness.loudnessRangeLu !== null && (
+                  <span className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-zinc-200">
+                    LRA: {companionLoudness.loudnessRangeLu.toFixed(1)} LU
+                  </span>
+                )}
+              </div>
+            )}
           </section>
 
           {/* File Path & Active Stream Source */}
@@ -1011,6 +1095,171 @@ export function TrackInspectorModal({
             </div>
           </section>
 
+          {/* GamifAI / Mix+ Transition Profile */}
+          <section
+            data-testid="track-inspector-gamifai-section"
+            className="glass-card space-y-3 rounded-2xl p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-300">
+                <Sparkles className="h-3.5 w-3.5" />
+                GamifAI · Mix+ Transition Profile
+              </div>
+              {gamifaiProfile ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/25">
+                  <CheckCircle2 className="h-3 w-3" />
+                  Indexed · {gamifaiProfile.source}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-zinc-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-zinc-300 ring-1 ring-white/10">
+                  {gamifaiLoading ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <AlertTriangle className="h-3 w-3 text-amber-300" />
+                  )}
+                  {gamifaiLoading ? "Checking…" : "Not Indexed Yet"}
+                </span>
+              )}
+            </div>
+
+            {gamifaiProfile ? (
+              <>
+                <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                      BPM ({gamifaiProfile.bpmSource})
+                    </div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {Math.round(gamifaiProfile.bpm)} BPM
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      Grid {gamifaiProfile.beatGridOffsetSec.toFixed(2)}s
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">Beat Confidence</div>
+                    <div
+                      className={`mt-0.5 font-semibold ${
+                        gamifaiProfile.beatConfidence >= 0.55 ? "text-emerald-300" : "text-amber-300"
+                      }`}
+                    >
+                      {Math.round(gamifaiProfile.beatConfidence * 100)}%
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      {gamifaiProfile.beatConfidence >= 0.55 ? "Beatgrid Ready" : "Smooth Fade"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">Intro Window</div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {gamifaiProfile.introOnsetSec.toFixed(1)}s → {gamifaiProfile.introPhraseEndSec.toFixed(1)}s
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      {gamifaiProfile.coldOpen ? "Cold Open" : "Gradual Intro"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">Outro Window</div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {gamifaiProfile.outroPhraseStartSec.toFixed(1)}s → {gamifaiProfile.outroDecaySec.toFixed(1)}s
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      {typeof gamifaiProfile.outroRampDownSec === "number" &&
+                      Number.isFinite(gamifaiProfile.outroRampDownSec)
+                        ? `Ramp-Down ${gamifaiProfile.outroRampDownSec.toFixed(1)}s`
+                        : gamifaiProfile.abruptEnding
+                          ? "Abrupt Cut"
+                          : "Smooth Decay"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">Vocals (Start / End)</div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {gamifaiProfile.firstVocalSec !== null
+                        ? `${gamifaiProfile.firstVocalSec.toFixed(1)}s`
+                        : "—"}{" "}
+                      /{" "}
+                      {gamifaiProfile.lastVocalSec !== null
+                        ? `${gamifaiProfile.lastVocalSec.toFixed(1)}s`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                      Energy (In / Body / Out)
+                    </div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {Math.round(gamifaiProfile.introEnergy)} / {Math.round(gamifaiProfile.bodyEnergy)} /{" "}
+                      {Math.round(gamifaiProfile.outroEnergy)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                      Brightness (In / Out)
+                    </div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {Math.round(gamifaiProfile.introBrightness * 100)}% /{" "}
+                      {Math.round(gamifaiProfile.outroBrightness * 100)}%
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">Schema</div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      v{gamifaiProfile.schemaVersion} · {gamifaiProfile.source}
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                <span>No GamifAI intro/outro profile cached for this track yet.</span>
+                {companionConnected && effective.source !== "local_private" && (
+                  <button
+                    type="button"
+                    disabled={gamifaiLoading}
+                    onClick={async () => {
+                      setGamifaiLoading(true);
+                      try {
+                        await prefetchGamifaiProfiles(serverConfig, [effective], {
+                          enqueueMissing: true,
+                          forceRefresh: true,
+                        });
+                        let fresh = getCachedGamifaiProfile(effective.id);
+                        for (let attempt = 0; attempt < 8 && !fresh; attempt++) {
+                          await new Promise((r) => window.setTimeout(r, 1000));
+                          await prefetchGamifaiProfiles(serverConfig, [effective], {
+                            enqueueMissing: false,
+                            forceRefresh: true,
+                          });
+                          fresh = getCachedGamifaiProfile(effective.id);
+                        }
+                        setGamifaiProfile(fresh);
+                        notify(
+                          fresh
+                            ? `GamifAI indexed "${effective.title}"`
+                            : `Queued "${effective.title}" — check back in a moment`,
+                          { tone: fresh ? "success" : "default" }
+                        );
+                      } catch {
+                        notify("GamifAI analysis request failed", { tone: "warning" });
+                      } finally {
+                        setGamifaiLoading(false);
+                      }
+                    }}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-3 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-50"
+                  >
+                    {gamifaiLoading ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    Analyze with GamifAI
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
           {/* Album Completion, Multi-Album & Tag/BPM Health */}
           {trackHealth && (
             <section className="glass-card space-y-3 rounded-2xl p-4">
@@ -1079,15 +1328,32 @@ export function TrackInspectorModal({
                       setBusyTool("tag");
                       try {
                         const res = await tagTracksRemote(serverConfig, "full", [effective]);
-                        const detailMsg = res.results[0]?.message;
+                        const firstRes = res.results[0];
+                        const detailMsg = firstRes?.message;
+                        if (res.tagged > 0 && firstRes) {
+                          setLiveTrack((prev) => {
+                            const base = prev ?? effective;
+                            return {
+                              ...base,
+                              ...(firstRes.genre ? { genre: firstRes.genre } : {}),
+                              ...(firstRes.genres && firstRes.genres.length > 0
+                                ? { genres: firstRes.genres }
+                                : {}),
+                              ...(firstRes.bpm ? { bpm: firstRes.bpm } : {}),
+                              ...(firstRes.year ? { year: firstRes.year } : {}),
+                            };
+                          });
+                        }
                         notify(
                           res.tagged > 0
-                            ? `Auto-tagged "${effective.title}" & triggered scan`
+                            ? `Auto-tagged "${effective.title}"${detailMsg ? ` · ${detailMsg}` : " & triggered scan"}`
                             : detailMsg || "Track could not be tagged on disk",
                           { tone: res.tagged > 0 ? "success" : "warning" }
                         );
                         if (res.tagged > 0) {
-                          window.setTimeout(() => void refreshServerMetadata(), 1200);
+                          window.setTimeout(() => void refreshServerMetadata(), 2000);
+                          window.setTimeout(() => void refreshServerMetadata(), 6000);
+                          window.setTimeout(() => void refreshServerMetadata(), 12000);
                         }
                       } catch (err) {
                         notify(err instanceof Error ? err.message : "Auto-tag failed", { tone: "warning" });

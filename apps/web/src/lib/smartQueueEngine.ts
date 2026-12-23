@@ -15,7 +15,14 @@
 import type { Track } from "../types/music";
 import { estimatePerceivedEnergy } from "./acousticEnergy";
 import { camelotCompatibility, inferCamelotKey } from "./deepMixEngine";
-import { getPlayHistory } from "./playHistory";
+import {
+  classifyPlayOutcome,
+  computeEntityAffinity,
+  getPlayHistory,
+  INTERLUDE_MIN_DURATION_SECS,
+  type PlayHistoryEvent,
+  type PlayOutcome,
+} from "./playHistory";
 import {
   getEffectiveEnergyCurvePoints,
   recordEnergyCompletion,
@@ -53,11 +60,19 @@ export const SKIP_LANGUAGE_PENALTY = 10;
 export const SKIP_KEY_PENALTY = 8;
 
 export const COMPLETION_BOOST_CAP = 12;
+export const PASSIVE_COMPLETION_BOOST_CAP = 10;
 export const COMPLETION_HISTORY_WINDOW = 4;
 export const COMPLETION_DECAY_WEIGHTS = [1.0, 0.7, 0.45, 0.25] as const;
 export const COMPLETION_MOOD_BOOST = 8;
 export const COMPLETION_GENRE_BOOST = 6;
 export const COMPLETION_BPM_CLUSTER_BOOST = 6;
+
+export const SESSION_PENALTY_CEILING = 32;
+export const MID_SKIP_TRACK_PENALTY = 8;
+export const RAPID_BROWSE_WINDOW_MS = 20_000;
+export const RAPID_BROWSE_SKIP_THRESHOLD = 4;
+export const AFK_DAMPEN_MINUTES_THRESHOLD = 45;
+export const AFK_LEARNING_WEIGHT = 0.25;
 
 export type EnergyCurvePresetId =
   | "flat"
@@ -131,10 +146,21 @@ export const DEFAULT_ENERGY_CURVE_PROFILE: EnergyCurveProfile = {
   loopMode: "wave",
 };
 
+export type SkipIntentKind =
+  | "instant_vibe"
+  | "song_reject"
+  | "standard"
+  | "rapid_browse"
+  | "mid_skip";
+
 export interface RecentCompletionEntry {
   genres: string[];
   moods: string[];
   bpmCluster: number | null;
+  /** True when recorded from passive autoplay rather than an active user signal. */
+  isPassive?: boolean;
+  /** Learning weight multiplier (1.0 normal, 0.25 AFK/sleep-timer dampened, 0 when fall-off reached). */
+  weight?: number;
 }
 
 export interface SessionFeedbackState {
@@ -156,6 +182,25 @@ export interface SessionFeedbackState {
   sessionTrackDepth: number;
   lastSkippedArtist: string | null;
   lastSkippedAt: number | null;
+  /** v2.7.1 Dynamic Skip & Guardrail Telemetry */
+  lastSkipIntent: SkipIntentKind | null;
+  lastArtistAffinityMultiplier: number;
+  consecutiveEarlySkips: number;
+  rapidBrowseActive: boolean;
+  /** v2.7.1 Weighted in-session penalty/boost maps (positive magnitudes). */
+  skippedTracks?: Record<string, number>;
+  skippedArtistPenalties?: Record<string, number>;
+  skippedGenrePenalties?: Record<string, number>;
+  skippedMoodPenalties?: Record<string, number>;
+  skippedEnergyBandPenalties?: Record<number, number>;
+  boostedTracks?: Record<string, number>;
+  boostedArtists?: Record<string, number>;
+  boostedAlbums?: Record<string, number>;
+  recentSkipTimestamps?: number[];
+  consecutivePassiveGenrePlays?: number;
+  consecutivePassiveArtistPlays?: number;
+  lastPassiveGenre?: string | null;
+  lastPassiveArtist?: string | null;
 }
 
 function createEmptySessionFeedbackState(): SessionFeedbackState {
@@ -178,6 +223,23 @@ function createEmptySessionFeedbackState(): SessionFeedbackState {
     sessionTrackDepth: 0,
     lastSkippedArtist: null,
     lastSkippedAt: null,
+    lastSkipIntent: null,
+    lastArtistAffinityMultiplier: 1.0,
+    consecutiveEarlySkips: 0,
+    rapidBrowseActive: false,
+    skippedTracks: {},
+    skippedArtistPenalties: {},
+    skippedGenrePenalties: {},
+    skippedMoodPenalties: {},
+    skippedEnergyBandPenalties: {},
+    boostedTracks: {},
+    boostedArtists: {},
+    boostedAlbums: {},
+    recentSkipTimestamps: [],
+    consecutivePassiveGenrePlays: 0,
+    consecutivePassiveArtistPlays: 0,
+    lastPassiveGenre: null,
+    lastPassiveArtist: null,
   };
 }
 
@@ -228,6 +290,8 @@ export function getSessionFeedbackState(): SessionFeedbackState {
       genres: [...entry.genres],
       moods: [...entry.moods],
       bpmCluster: entry.bpmCluster,
+      ...(entry.isPassive !== undefined ? { isPassive: entry.isPassive } : {}),
+      ...(entry.weight !== undefined ? { weight: entry.weight } : {}),
     })),
     earlySkipCount: sessionFeedbackState.earlySkipCount,
     completionCount: sessionFeedbackState.completionCount,
@@ -235,6 +299,23 @@ export function getSessionFeedbackState(): SessionFeedbackState {
     sessionTrackDepth: sessionFeedbackState.sessionTrackDepth,
     lastSkippedArtist: sessionFeedbackState.lastSkippedArtist,
     lastSkippedAt: sessionFeedbackState.lastSkippedAt,
+    lastSkipIntent: sessionFeedbackState.lastSkipIntent,
+    lastArtistAffinityMultiplier: sessionFeedbackState.lastArtistAffinityMultiplier,
+    consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    rapidBrowseActive: sessionFeedbackState.rapidBrowseActive,
+    skippedTracks: { ...(sessionFeedbackState.skippedTracks ?? {}) },
+    skippedArtistPenalties: { ...(sessionFeedbackState.skippedArtistPenalties ?? {}) },
+    skippedGenrePenalties: { ...(sessionFeedbackState.skippedGenrePenalties ?? {}) },
+    skippedMoodPenalties: { ...(sessionFeedbackState.skippedMoodPenalties ?? {}) },
+    skippedEnergyBandPenalties: { ...(sessionFeedbackState.skippedEnergyBandPenalties ?? {}) },
+    boostedTracks: { ...(sessionFeedbackState.boostedTracks ?? {}) },
+    boostedArtists: { ...(sessionFeedbackState.boostedArtists ?? {}) },
+    boostedAlbums: { ...(sessionFeedbackState.boostedAlbums ?? {}) },
+    recentSkipTimestamps: [...(sessionFeedbackState.recentSkipTimestamps ?? [])],
+    consecutivePassiveGenrePlays: sessionFeedbackState.consecutivePassiveGenrePlays ?? 0,
+    consecutivePassiveArtistPlays: sessionFeedbackState.consecutivePassiveArtistPlays ?? 0,
+    lastPassiveGenre: sessionFeedbackState.lastPassiveGenre ?? null,
+    lastPassiveArtist: sessionFeedbackState.lastPassiveArtist ?? null,
   };
 }
 
@@ -637,7 +718,30 @@ export function computeEnergyCurveScore(
   );
   const candEnergy = estimateTrackEnergy(candidate);
   const energyDiff = Math.abs(candEnergy - targetEnergy);
-  return Math.max(-28, Math.round(28 - energyDiff * 0.78));
+
+  // Sculpted piecewise curve so the user's Energy Curve decisively shapes track selection
+  // instead of being drowned out by sonic-match (+40..+58) or artist-affinity (+28) bonuses:
+  // - Within 10 pts of target: strong reward (+55 down to +25)
+  // - 10..20 pts off target: transitions sharply into penalty (+25 down to -15)
+  // - >20 pts off target: steep penalty (-15 down to -140)
+  let score: number;
+  if (energyDiff <= 10) {
+    score = 55 - energyDiff * 3.0;
+  } else if (energyDiff <= 20) {
+    score = 25 - (energyDiff - 10) * 4.0;
+  } else {
+    score = Math.max(-140, -15 - (energyDiff - 20) * 4.5);
+  }
+
+  // Directional guard: prevent calm tracks from hijacking High Peaks (>= 70%)
+  // and prevent loud bangers from crashing Deep Cooldowns (<= 35%).
+  if (targetEnergy >= 70 && candEnergy < targetEnergy - 15) {
+    score -= 25;
+  } else if (targetEnergy <= 35 && candEnergy > targetEnergy + 15) {
+    score -= 25;
+  }
+
+  return Math.max(-165, Math.round(score));
 }
 
 /**
@@ -1303,7 +1407,10 @@ export function scoreTransitionFlow(
     else if (yearDiff <= 12) score += 4;
   }
 
-  score += Math.max(-12, 22 - energyDiff * 0.6);
+  const rawEnergyFlow = Math.max(-12, 22 - energyDiff * 0.6);
+  // When a sculpted non-flat Energy Curve is active, damp previous-track energy inertia
+  // so climbing from Warm-Up (50%) -> Peak (75%) isn't penalized for leaving the old energy level.
+  score += options?.deferBpmBoost ? rawEnergyFlow * 0.2 : rawEnergyFlow;
 
   if (harmonic === "exact") score += 14;
   else if (harmonic === "adjacent") score += 10;
@@ -1385,8 +1492,11 @@ export function recordEarlySkipFeedback(
   }
 
   sessionFeedbackState.earlySkipCount += 1;
+  sessionFeedbackState.consecutiveEarlySkips += 1;
   sessionFeedbackState.lastSkippedArtist = track.artist || null;
   sessionFeedbackState.lastSkippedAt = Date.now();
+  sessionFeedbackState.lastSkipIntent =
+    elapsedSec <= 8 ? "instant_vibe" : elapsedSec >= 15 ? "song_reject" : "standard";
   recordPersistentSkip(track, {
     genres: Array.from(tags.genres),
     moods: Array.from(tags.moods),
@@ -1478,11 +1588,566 @@ export function recordCompletionFeedback(
   recordEnergyCompletion(estimateTrackEnergy(track));
 
   sessionFeedbackState.completionCount += 1;
+  sessionFeedbackState.consecutiveEarlySkips = 0;
+  sessionFeedbackState.rapidBrowseActive = false;
   if (isReplay) {
     sessionFeedbackState.replayCount += 1;
   }
   notifyFeedbackListeners();
   return true;
+}
+
+/**
+ * Maps normalized logarithmic entity affinity (`0..1`) to a mode-scaled score contribution:
+ * - `balanced`: `0..+18`
+ * - `familiar`: `0..+28`
+ * - `discover`: `-8..+4` (gentle inversion so unfamiliar gems surface)
+ * - `deep_cuts`: `-4..+6`
+ */
+export function scoreModeScaledAffinity(affinityScore: number, mode: SmartQueueMode): number {
+  const a = Number.isFinite(affinityScore) ? Math.max(0, Math.min(1, affinityScore)) : 0;
+  switch (mode) {
+    case "familiar":
+      return Math.round(a * 28);
+    case "discover":
+      return Math.round(4 - a * 12);
+    case "deep_cuts":
+      return Math.round(6 - a * 10);
+    case "balanced":
+    default:
+      return Math.round(a * 18);
+  }
+}
+
+export interface TrackPlayOutcomeOptions {
+  isReplay?: boolean;
+  isManualPick?: boolean;
+  isStarred?: boolean;
+  hadSeekBack?: boolean;
+  /** Explicitly mark whether this completion came from passive autoplay. */
+  isPassiveAutoplay?: boolean;
+  sleepTimerActive?: boolean;
+  afkMinutes?: number;
+  excludedPlaylist?: boolean;
+  /** Optional explicit history array for affinity lookup (defaults to getPlayHistory()). */
+  history?: readonly PlayHistoryEvent[];
+  nowMs?: number;
+}
+
+export interface TrackPlayOutcomeResult {
+  outcome: PlayOutcome;
+  ignored: boolean;
+  ignoreReason?: "interlude" | "excluded_playlist" | "accidental_tap";
+  learningWeight: number;
+  skipIntent?: SkipIntentKind;
+  artistAffinityMultiplier?: number;
+  rapidBrowseActive: boolean;
+  consecutiveEarlySkips: number;
+}
+
+function syncRecentCompletionMaps(): void {
+  const nextBoostedGenres: Record<string, number> = {};
+  const nextBoostedMoods: Record<string, number> = {};
+  const nextBoostedBpmClusters: Record<number, number> = {};
+  for (const entry of sessionFeedbackState.recentCompletions) {
+    for (const genre of entry.genres) {
+      nextBoostedGenres[genre] = (nextBoostedGenres[genre] ?? 0) + 1;
+    }
+    for (const mood of entry.moods) {
+      nextBoostedMoods[mood] = (nextBoostedMoods[mood] ?? 0) + 1;
+    }
+    if (entry.bpmCluster !== null) {
+      nextBoostedBpmClusters[entry.bpmCluster] =
+        (nextBoostedBpmClusters[entry.bpmCluster] ?? 0) + 1;
+    }
+  }
+  sessionFeedbackState.boostedGenres = nextBoostedGenres;
+  sessionFeedbackState.boostedMoods = nextBoostedMoods;
+  sessionFeedbackState.boostedBpmClusters = nextBoostedBpmClusters;
+}
+
+/**
+ * Unified 4-Zone Play-Outcome & Dynamic Learning Engine (v2.7.1):
+ * - Interlude Guard (`< 60s`): ignored for vibe/skip learning.
+ * - Excluded Playlist Guard: skips Flow learning (`0x`).
+ * - AFK / Sleep-Timer Dampener (`sleepTimerActive` or `afkMinutes > 45`): scales weight to `0.25x`.
+ * - Early Skip (`< 20%` or `< 30s`, `>= 2s`):
+ *   * Rapid-Browse Guard (`>= 4` skips within `20s`): pauses persistent skip writes & applies a single gentle vibe pivot.
+ *   * Affinity-scaled artist penalty (`0.30x..1.0x`), shifting 60% of dampened delta onto Track + Energy/Mood.
+ *   * Timing intent (`2–8s` `instant_vibe` 1.3x Energy/Mood & 0.75x Artist; `15–30s` `song_reject` 1.3x Track & 0.75x Genre/Mood).
+ *   * `2+` consecutive early skips apply `1.5x` vibe pivot; cumulative genre/mood/energy penalties capped at `-32`.
+ * - Mid Skip (`20%–55%`): `-8` track-only penalty (no artist/genre/mood/energy punishment).
+ * - Neutral (`55%–84%`): no penalty.
+ * - Full Play (`>= 85%`) / Replay:
+ *   * Splits Passive Autoplay (`+3` Track / `+4` Vibe, cap `+10`, 4-track decay, falls off after `3+` consecutive passive plays of same genre/artist)
+ *     vs Active Signals (Replay / Star / Manual Pick / Seek-Back: `+10..+15` Track, `+6` Artist, `+5` Album, `+8` Mood, `+6` Genre)
+ *     + skip redemption & resets `consecutiveEarlySkips`.
+ */
+export function recordTrackPlayOutcome(
+  track: Track | null | undefined,
+  listenedSecs: number,
+  durationSecs?: number,
+  opts?: TrackPlayOutcomeOptions
+): TrackPlayOutcomeResult {
+  if (!track) {
+    return {
+      outcome: "neutral",
+      ignored: true,
+      learningWeight: 0,
+      rapidBrowseActive: sessionFeedbackState.rapidBrowseActive,
+      consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    };
+  }
+
+  const effectiveDur =
+    typeof durationSecs === "number" && Number.isFinite(durationSecs) && durationSecs > 0
+      ? durationSecs
+      : (track.durationSecs ?? 0);
+
+  if (!Number.isFinite(effectiveDur) || effectiveDur < INTERLUDE_MIN_DURATION_SECS) {
+    return {
+      outcome: "neutral",
+      ignored: true,
+      ignoreReason: "interlude",
+      learningWeight: 0,
+      rapidBrowseActive: sessionFeedbackState.rapidBrowseActive,
+      consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    };
+  }
+
+  const safeListened = Number.isFinite(listenedSecs) ? Math.max(0, listenedSecs) : 0;
+  const outcome = classifyPlayOutcome(safeListened, effectiveDur, opts?.isReplay === true);
+
+  if (opts?.excludedPlaylist) {
+    return {
+      outcome,
+      ignored: true,
+      ignoreReason: "excluded_playlist",
+      learningWeight: 0,
+      rapidBrowseActive: sessionFeedbackState.rapidBrowseActive,
+      consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    };
+  }
+
+  const isAfkDampened =
+    Boolean(opts?.sleepTimerActive) ||
+    (typeof opts?.afkMinutes === "number" &&
+      Number.isFinite(opts.afkMinutes) &&
+      opts.afkMinutes > AFK_DAMPEN_MINUTES_THRESHOLD);
+  const learningWeight = isAfkDampened ? AFK_LEARNING_WEIGHT : 1.0;
+  const nowMs = opts?.nowMs ?? Date.now();
+
+  const tags = extractTrackTags(track);
+  const trackEnergy = estimateTrackEnergy(track);
+  const energyBand = getEnergyBand(trackEnergy);
+  const bpmCluster = getBpmCluster(track.bpm);
+  const normArtist = (track.artist || "").trim().toLowerCase();
+  const normAlbum = (track.album || "").trim().toLowerCase();
+
+  // Ensure optional maps exist on state
+  sessionFeedbackState.skippedTracks = sessionFeedbackState.skippedTracks ?? {};
+  sessionFeedbackState.skippedArtistPenalties = sessionFeedbackState.skippedArtistPenalties ?? {};
+  sessionFeedbackState.skippedGenrePenalties = sessionFeedbackState.skippedGenrePenalties ?? {};
+  sessionFeedbackState.skippedMoodPenalties = sessionFeedbackState.skippedMoodPenalties ?? {};
+  sessionFeedbackState.skippedEnergyBandPenalties =
+    sessionFeedbackState.skippedEnergyBandPenalties ?? {};
+  sessionFeedbackState.boostedTracks = sessionFeedbackState.boostedTracks ?? {};
+  sessionFeedbackState.boostedArtists = sessionFeedbackState.boostedArtists ?? {};
+  sessionFeedbackState.boostedAlbums = sessionFeedbackState.boostedAlbums ?? {};
+  sessionFeedbackState.recentSkipTimestamps = sessionFeedbackState.recentSkipTimestamps ?? [];
+
+  // 1. EARLY SKIP (<20% or <30s, >=2s)
+  if (outcome === "early_skip") {
+    const recentTs = sessionFeedbackState.recentSkipTimestamps.filter(
+      (ts) => nowMs - ts <= RAPID_BROWSE_WINDOW_MS
+    );
+    recentTs.push(nowMs);
+    sessionFeedbackState.recentSkipTimestamps = recentTs;
+
+    sessionFeedbackState.earlySkipCount += 1;
+    sessionFeedbackState.consecutiveEarlySkips += 1;
+    sessionFeedbackState.lastSkippedArtist = track.artist || null;
+    sessionFeedbackState.lastSkippedAt = nowMs;
+
+    // Rapid-Browse Guard (>=4 skips within 20s): pause persistent skip writes & apply single gentle pivot
+    if (recentTs.length >= RAPID_BROWSE_SKIP_THRESHOLD) {
+      sessionFeedbackState.rapidBrowseActive = true;
+      sessionFeedbackState.lastSkipIntent = "rapid_browse";
+
+      const gentlePivot = Math.max(2, Math.round(8 * learningWeight));
+      sessionFeedbackState.skippedEnergyBands[energyBand] =
+        (sessionFeedbackState.skippedEnergyBands[energyBand] ?? 0) + 1;
+      sessionFeedbackState.skippedEnergyBandPenalties[energyBand] = Math.min(
+        SESSION_PENALTY_CEILING,
+        (sessionFeedbackState.skippedEnergyBandPenalties[energyBand] ?? 0) + gentlePivot
+      );
+      for (const mood of tags.moods) {
+        sessionFeedbackState.skippedMoods[mood] = (sessionFeedbackState.skippedMoods[mood] ?? 0) + 1;
+        sessionFeedbackState.skippedMoodPenalties[mood] = Math.min(
+          SESSION_PENALTY_CEILING,
+          (sessionFeedbackState.skippedMoodPenalties[mood] ?? 0) + gentlePivot
+        );
+      }
+
+      notifyFeedbackListeners();
+      return {
+        outcome: "early_skip",
+        ignored: false,
+        learningWeight,
+        skipIntent: "rapid_browse",
+        artistAffinityMultiplier: sessionFeedbackState.lastArtistAffinityMultiplier,
+        rapidBrowseActive: true,
+        consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+      };
+    }
+
+    sessionFeedbackState.rapidBrowseActive = false;
+
+    const history = opts?.history ?? getPlayHistory();
+    const affinity = computeEntityAffinity(track, history);
+    const mult = affinity.skipPenaltyMultiplier;
+    sessionFeedbackState.lastArtistAffinityMultiplier = mult;
+
+    let intent: SkipIntentKind = "standard";
+    let vibeIntentScale = 1.0;
+    let artistIntentScale = 1.0;
+    let trackIntentScale = 1.0;
+
+    if (safeListened >= 2 && safeListened <= 8) {
+      intent = "instant_vibe";
+      vibeIntentScale = 1.3;
+      artistIntentScale = 0.75;
+    } else if (safeListened >= 15 && safeListened <= 30) {
+      intent = "song_reject";
+      trackIntentScale = 1.3;
+      vibeIntentScale = 0.75;
+    }
+    sessionFeedbackState.lastSkipIntent = intent;
+
+    const consecutiveVibeScale = sessionFeedbackState.consecutiveEarlySkips >= 2 ? 1.5 : 1.0;
+
+    const baseArtistPen = SKIP_ARTIST_PENALTY;
+    const effectiveArtistDelta = baseArtistPen * mult * artistIntentScale * learningWeight;
+    const dampenedShift = (1 - mult) * baseArtistPen * 0.6 * learningWeight;
+    const trackShift = dampenedShift * 0.5;
+    const vibeShift = dampenedShift * 0.5;
+
+    const trackDelta = 16 * trackIntentScale * learningWeight + trackShift;
+    const energyDelta =
+      SKIP_ENERGY_BAND_PENALTY * vibeIntentScale * consecutiveVibeScale * learningWeight + vibeShift;
+    const moodDelta =
+      SKIP_MOOD_PENALTY * vibeIntentScale * consecutiveVibeScale * learningWeight + vibeShift;
+    const genreDelta =
+      SKIP_GENRE_PENALTY * vibeIntentScale * consecutiveVibeScale * learningWeight;
+
+    if (normArtist) {
+      sessionFeedbackState.skippedArtists[normArtist] =
+        (sessionFeedbackState.skippedArtists[normArtist] ?? 0) + 1;
+      sessionFeedbackState.skippedArtistPenalties[normArtist] = Math.min(
+        40,
+        Math.round((sessionFeedbackState.skippedArtistPenalties[normArtist] ?? 0) + effectiveArtistDelta)
+      );
+    }
+
+    if (track.id) {
+      sessionFeedbackState.skippedTracks[track.id] = Math.min(
+        40,
+        Math.round((sessionFeedbackState.skippedTracks[track.id] ?? 0) + trackDelta)
+      );
+    }
+
+    sessionFeedbackState.skippedEnergyBands[energyBand] =
+      (sessionFeedbackState.skippedEnergyBands[energyBand] ?? 0) + 1;
+    sessionFeedbackState.skippedEnergyBandPenalties[energyBand] = Math.min(
+      SESSION_PENALTY_CEILING,
+      Math.round((sessionFeedbackState.skippedEnergyBandPenalties[energyBand] ?? 0) + energyDelta)
+    );
+
+    if (bpmCluster !== null) {
+      sessionFeedbackState.skippedBpmClusters[bpmCluster] =
+        (sessionFeedbackState.skippedBpmClusters[bpmCluster] ?? 0) + 1;
+    }
+
+    for (const genre of tags.genres) {
+      sessionFeedbackState.skippedGenres[genre] = (sessionFeedbackState.skippedGenres[genre] ?? 0) + 1;
+      sessionFeedbackState.skippedGenrePenalties[genre] = Math.min(
+        SESSION_PENALTY_CEILING,
+        Math.round((sessionFeedbackState.skippedGenrePenalties[genre] ?? 0) + genreDelta)
+      );
+    }
+
+    for (const mood of tags.moods) {
+      sessionFeedbackState.skippedMoods[mood] = (sessionFeedbackState.skippedMoods[mood] ?? 0) + 1;
+      sessionFeedbackState.skippedMoodPenalties[mood] = Math.min(
+        SESSION_PENALTY_CEILING,
+        Math.round((sessionFeedbackState.skippedMoodPenalties[mood] ?? 0) + moodDelta)
+      );
+    }
+
+    const era = getTrackEra(track.year);
+    if (era) {
+      sessionFeedbackState.skippedEras[era] = (sessionFeedbackState.skippedEras[era] ?? 0) + 1;
+    }
+    const lang = normalizeTrackLanguage(track.language);
+    if (lang) {
+      sessionFeedbackState.skippedLanguages[lang] =
+        (sessionFeedbackState.skippedLanguages[lang] ?? 0) + 1;
+    }
+    const camelotKey = inferCamelotKey(track);
+    if (camelotKey) {
+      sessionFeedbackState.skippedKeys[camelotKey] =
+        (sessionFeedbackState.skippedKeys[camelotKey] ?? 0) + 1;
+    }
+
+    recordPersistentSkip(track, {
+      genres: Array.from(tags.genres),
+      moods: Array.from(tags.moods),
+      energyBand,
+      nowMs,
+      artistWeight: Math.max(0.1, Math.round(mult * artistIntentScale * learningWeight * 100) / 100),
+      trackWeight: Math.max(0.1, Math.round(trackIntentScale * learningWeight * 100) / 100),
+      vibeWeight: Math.max(0.1, Math.round(0.75 * vibeIntentScale * learningWeight * 100) / 100),
+    });
+
+    if (!isAfkDampened) {
+      const curCurve = getEnergyCurveProfile();
+      const curTarget = getEnergyCurveTargetForDepth(curCurve, sessionFeedbackState.sessionTrackDepth);
+      const phaseIdx = Math.min(3, Math.floor(curTarget.progress * 4));
+      recordEnergyEarlySkip(trackEnergy, phaseIdx, curTarget.targetEnergy);
+    }
+
+    notifyFeedbackListeners();
+    return {
+      outcome: "early_skip",
+      ignored: false,
+      learningWeight,
+      skipIntent: intent,
+      artistAffinityMultiplier: mult,
+      rapidBrowseActive: false,
+      consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    };
+  }
+
+  // 2. MID SKIP (20%–55%): light -8 track-only penalty, no artist/genre/mood/energy punishment
+  if (outcome === "mid_skip") {
+    sessionFeedbackState.lastSkipIntent = "mid_skip";
+    sessionFeedbackState.rapidBrowseActive = false;
+    const trackPen = Math.max(1, Math.round(MID_SKIP_TRACK_PENALTY * learningWeight));
+    if (track.id) {
+      sessionFeedbackState.skippedTracks[track.id] = Math.min(
+        24,
+        (sessionFeedbackState.skippedTracks[track.id] ?? 0) + trackPen
+      );
+    }
+    notifyFeedbackListeners();
+    return {
+      outcome: "mid_skip",
+      ignored: false,
+      learningWeight,
+      skipIntent: "mid_skip",
+      rapidBrowseActive: false,
+      consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    };
+  }
+
+  // 3. NEUTRAL (55%–84% or <2s accidental tap): no penalty
+  if (outcome === "neutral") {
+    if (safeListened < EARLY_SKIP_MIN_SECONDS) {
+      return {
+        outcome: "neutral",
+        ignored: true,
+        ignoreReason: "accidental_tap",
+        learningWeight,
+        rapidBrowseActive: sessionFeedbackState.rapidBrowseActive,
+        consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+      };
+    }
+    sessionFeedbackState.rapidBrowseActive = false;
+    return {
+      outcome: "neutral",
+      ignored: false,
+      learningWeight,
+      rapidBrowseActive: false,
+      consecutiveEarlySkips: sessionFeedbackState.consecutiveEarlySkips,
+    };
+  }
+
+  // 4. FULL PLAY (>=85%) / REPLAY
+  sessionFeedbackState.consecutiveEarlySkips = 0;
+  sessionFeedbackState.rapidBrowseActive = false;
+  sessionFeedbackState.recentSkipTimestamps = [];
+
+  const isReplay = outcome === "replay" || opts?.isReplay === true;
+  const isActiveSignal = Boolean(
+    isReplay ||
+      opts?.isStarred ||
+      opts?.isManualPick ||
+      opts?.hadSeekBack ||
+      opts?.isPassiveAutoplay === false
+  );
+
+  let effectiveCompletionWeight = learningWeight;
+
+  if (!isActiveSignal) {
+    // Passive Autoplay completion: +3 Track / +4 Vibe, cap +10, falls off after 3+ consecutive passive plays of same genre/artist
+    const primaryGenre = Array.from(tags.genres)[0] ?? null;
+    if (normArtist && normArtist === sessionFeedbackState.lastPassiveArtist) {
+      sessionFeedbackState.consecutivePassiveArtistPlays =
+        (sessionFeedbackState.consecutivePassiveArtistPlays ?? 0) + 1;
+    } else {
+      sessionFeedbackState.lastPassiveArtist = normArtist || null;
+      sessionFeedbackState.consecutivePassiveArtistPlays = normArtist ? 1 : 0;
+    }
+    if (primaryGenre && primaryGenre === sessionFeedbackState.lastPassiveGenre) {
+      sessionFeedbackState.consecutivePassiveGenrePlays =
+        (sessionFeedbackState.consecutivePassiveGenrePlays ?? 0) + 1;
+    } else {
+      sessionFeedbackState.lastPassiveGenre = primaryGenre;
+      sessionFeedbackState.consecutivePassiveGenrePlays = primaryGenre ? 1 : 0;
+    }
+
+    const passiveFalloff =
+      (sessionFeedbackState.consecutivePassiveArtistPlays ?? 0) > 3 ||
+      (sessionFeedbackState.consecutivePassiveGenrePlays ?? 0) > 3;
+
+    if (passiveFalloff) {
+      effectiveCompletionWeight = 0;
+    } else if (track.id) {
+      const passiveTrackBoost = Math.round(3 * learningWeight);
+      if (passiveTrackBoost > 0) {
+        sessionFeedbackState.boostedTracks[track.id] = Math.min(
+          PASSIVE_COMPLETION_BOOST_CAP,
+          Math.max(sessionFeedbackState.boostedTracks[track.id] ?? 0, passiveTrackBoost)
+        );
+      }
+    }
+  } else {
+    // Active signal (Replay / Star / Manual Pick / Seek-Back): reset passive streak & apply full boost
+    sessionFeedbackState.consecutivePassiveArtistPlays = 0;
+    sessionFeedbackState.consecutivePassiveGenrePlays = 0;
+    sessionFeedbackState.lastPassiveArtist = null;
+    sessionFeedbackState.lastPassiveGenre = null;
+
+    const baseTrackBoost = isReplay || opts?.isStarred ? 15 : 10;
+    if (track.id) {
+      sessionFeedbackState.boostedTracks[track.id] = Math.min(
+        15,
+        Math.max(
+          sessionFeedbackState.boostedTracks[track.id] ?? 0,
+          Math.round(baseTrackBoost * learningWeight)
+        )
+      );
+    }
+    if (normArtist) {
+      sessionFeedbackState.boostedArtists[normArtist] = Math.min(
+        12,
+        Math.max(sessionFeedbackState.boostedArtists[normArtist] ?? 0, Math.round(6 * learningWeight))
+      );
+    }
+    if (normAlbum) {
+      sessionFeedbackState.boostedAlbums[normAlbum] = Math.min(
+        10,
+        Math.max(sessionFeedbackState.boostedAlbums[normAlbum] ?? 0, Math.round(5 * learningWeight))
+      );
+    }
+  }
+
+  if (effectiveCompletionWeight > 0) {
+    sessionFeedbackState.recentCompletions = [
+      {
+        genres: Array.from(tags.genres),
+        moods: Array.from(tags.moods),
+        bpmCluster,
+        isPassive: !isActiveSignal,
+        weight: effectiveCompletionWeight,
+      },
+      ...sessionFeedbackState.recentCompletions,
+    ].slice(0, COMPLETION_HISTORY_WINDOW);
+    syncRecentCompletionMaps();
+  }
+
+  // Clear / soften in-session skip penalties on completion / active signal
+  if (track.id && sessionFeedbackState.skippedTracks[track.id]) {
+    delete sessionFeedbackState.skippedTracks[track.id];
+  }
+  if (normArtist) {
+    delete sessionFeedbackState.skippedArtists[normArtist];
+    delete sessionFeedbackState.skippedArtistPenalties[normArtist];
+  }
+  if (sessionFeedbackState.skippedEnergyBands[energyBand]) {
+    const nextCount = sessionFeedbackState.skippedEnergyBands[energyBand] - 1;
+    if (nextCount <= 0) {
+      delete sessionFeedbackState.skippedEnergyBands[energyBand];
+      delete sessionFeedbackState.skippedEnergyBandPenalties[energyBand];
+    } else {
+      sessionFeedbackState.skippedEnergyBands[energyBand] = nextCount;
+      sessionFeedbackState.skippedEnergyBandPenalties[energyBand] = Math.max(
+        0,
+        Math.round((sessionFeedbackState.skippedEnergyBandPenalties[energyBand] ?? 0) * 0.5)
+      );
+    }
+  }
+  for (const genre of tags.genres) {
+    if (sessionFeedbackState.skippedGenres[genre]) {
+      const nextCount = sessionFeedbackState.skippedGenres[genre] - 1;
+      if (nextCount <= 0) {
+        delete sessionFeedbackState.skippedGenres[genre];
+        delete sessionFeedbackState.skippedGenrePenalties[genre];
+      } else {
+        sessionFeedbackState.skippedGenres[genre] = nextCount;
+        sessionFeedbackState.skippedGenrePenalties[genre] = Math.max(
+          0,
+          Math.round((sessionFeedbackState.skippedGenrePenalties[genre] ?? 0) * 0.5)
+        );
+      }
+    }
+  }
+  for (const mood of tags.moods) {
+    if (sessionFeedbackState.skippedMoods[mood]) {
+      const nextCount = sessionFeedbackState.skippedMoods[mood] - 1;
+      if (nextCount <= 0) {
+        delete sessionFeedbackState.skippedMoods[mood];
+        delete sessionFeedbackState.skippedMoodPenalties[mood];
+      } else {
+        sessionFeedbackState.skippedMoods[mood] = nextCount;
+        sessionFeedbackState.skippedMoodPenalties[mood] = Math.max(
+          0,
+          Math.round((sessionFeedbackState.skippedMoodPenalties[mood] ?? 0) * 0.5)
+        );
+      }
+    }
+  }
+
+  const redemptionReason: "completed" | "manual_play" | "replay" = isReplay
+    ? "replay"
+    : opts?.isManualPick
+      ? "manual_play"
+      : "completed";
+  if (!isAfkDampened || isActiveSignal) {
+    recordSkipMemoryRedemption(track, redemptionReason, {
+      genres: Array.from(tags.genres),
+      moods: Array.from(tags.moods),
+      energyBand,
+      nowMs,
+    });
+  }
+  if (!isAfkDampened) {
+    recordEnergyCompletion(trackEnergy);
+  }
+
+  sessionFeedbackState.completionCount += 1;
+  if (isReplay) {
+    sessionFeedbackState.replayCount += 1;
+  }
+  notifyFeedbackListeners();
+
+  return {
+    outcome,
+    ignored: false,
+    learningWeight,
+    rapidBrowseActive: false,
+    consecutiveEarlySkips: 0,
+  };
 }
 
 /**
@@ -1538,6 +2203,7 @@ export function computeSessionFeedbackAdjustment(
   let delta = 0;
 
   const normArtist = (candidate.artist || "").trim().toLowerCase();
+  const normAlbum = (candidate.album || "").trim().toLowerCase();
   const energyBand = getEnergyBand(estimateTrackEnergy(candidate));
   const candTags = extractTrackTags(candidate);
 
@@ -1547,17 +2213,31 @@ export function computeSessionFeedbackAdjustment(
     energyBand,
   });
 
+  const weightedArtistPen = normArtist ? (feedback.skippedArtistPenalties?.[normArtist] ?? 0) : 0;
   const inSessionArtistPen =
-    normArtist && (feedback.skippedArtists[normArtist] ?? 0) > 0 ? -SKIP_ARTIST_PENALTY : 0;
+    weightedArtistPen > 0
+      ? -weightedArtistPen
+      : normArtist && (feedback.skippedArtists[normArtist] ?? 0) > 0
+        ? -SKIP_ARTIST_PENALTY
+        : 0;
   // Take the stronger (more negative) of in-session vs escalated persistent artist penalty (no double-counting a 1st skip)
   delta += Math.min(inSessionArtistPen, persistentPen.artistPenalty);
-  // Apply persistent track penalty on repeat skips (>1 strike) or cross-session when artist isn't already penalized in-session
-  if (persistentPen.trackStrikes > 1 || inSessionArtistPen === 0) {
+
+  // Track-level penalty: supports mid_skip (-8 track-only), weighted early_skip track penalty, and persistent track strikes
+  const inSessionTrackPen = candidate.id ? -(feedback.skippedTracks?.[candidate.id] ?? 0) : 0;
+  if (inSessionTrackPen < 0) {
+    delta += Math.min(inSessionTrackPen, persistentPen.trackPenalty);
+  } else if (persistentPen.trackStrikes > 1 || inSessionArtistPen === 0) {
     delta += persistentPen.trackPenalty;
   }
 
+  const weightedEnergyPen = feedback.skippedEnergyBandPenalties?.[energyBand] ?? 0;
   const inSessionEnergyPen =
-    (feedback.skippedEnergyBands[energyBand] ?? 0) > 0 ? -SKIP_ENERGY_BAND_PENALTY : 0;
+    weightedEnergyPen > 0
+      ? -Math.min(SESSION_PENALTY_CEILING, weightedEnergyPen)
+      : (feedback.skippedEnergyBands[energyBand] ?? 0) > 0
+        ? -SKIP_ENERGY_BAND_PENALTY
+        : 0;
 
   const bpmCluster = getBpmCluster(candidate.bpm);
   if (bpmCluster !== null && (feedback.skippedBpmClusters[bpmCluster] ?? 0) > 0) {
@@ -1567,18 +2247,22 @@ export function computeSessionFeedbackAdjustment(
   let inSessionGenrePen = 0;
   if (feedback.skippedGenres) {
     for (const genre of candTags.genres) {
-      if ((feedback.skippedGenres[genre] ?? 0) > 0) {
-        inSessionGenrePen = -SKIP_GENRE_PENALTY;
-        break;
+      const wPen = feedback.skippedGenrePenalties?.[genre] ?? 0;
+      if (wPen > 0) {
+        inSessionGenrePen = Math.min(inSessionGenrePen, -Math.min(SESSION_PENALTY_CEILING, wPen));
+      } else if ((feedback.skippedGenres[genre] ?? 0) > 0) {
+        inSessionGenrePen = Math.min(inSessionGenrePen, -SKIP_GENRE_PENALTY);
       }
     }
   }
   let inSessionMoodPen = 0;
   if (feedback.skippedMoods) {
     for (const mood of candTags.moods) {
-      if ((feedback.skippedMoods[mood] ?? 0) > 0) {
-        inSessionMoodPen = -SKIP_MOOD_PENALTY;
-        break;
+      const wPen = feedback.skippedMoodPenalties?.[mood] ?? 0;
+      if (wPen > 0) {
+        inSessionMoodPen = Math.min(inSessionMoodPen, -Math.min(SESSION_PENALTY_CEILING, wPen));
+      } else if ((feedback.skippedMoods[mood] ?? 0) > 0) {
+        inSessionMoodPen = Math.min(inSessionMoodPen, -SKIP_MOOD_PENALTY);
       }
     }
   }
@@ -1609,6 +2293,7 @@ export function computeSessionFeedbackAdjustment(
   const bpmBoostScale = deferBpmBoost ? 0.5 : 1.0;
 
   let rawCompletionBoost = 0;
+  let allPassive = true;
 
   if (Array.isArray(feedback.recentCompletions) && feedback.recentCompletions.length > 0) {
     const windowSize = Math.min(
@@ -1617,18 +2302,31 @@ export function computeSessionFeedbackAdjustment(
     );
     for (let i = 0; i < windowSize; i++) {
       const entry = feedback.recentCompletions[i];
-      const weight = COMPLETION_DECAY_WEIGHTS[i];
-      if (entry.moods.some((m) => candTags.moods.has(m))) {
-        rawCompletionBoost += COMPLETION_MOOD_BOOST * weight;
-      }
-      if (Array.isArray(entry.genres) && entry.genres.some((g) => candTags.genres.has(g))) {
-        rawCompletionBoost += COMPLETION_GENRE_BOOST * weight;
-      }
-      if (bpmCluster !== null && entry.bpmCluster !== null && entry.bpmCluster === bpmCluster) {
-        rawCompletionBoost += COMPLETION_BPM_CLUSTER_BOOST * weight * bpmBoostScale;
+      const decayWeight = COMPLETION_DECAY_WEIGHTS[i];
+      const entryWeight = entry.weight ?? 1.0;
+      if (entryWeight <= 0) continue;
+      const w = decayWeight * entryWeight;
+      if (entry.isPassive) {
+        const moodMatch = entry.moods.some((m) => candTags.moods.has(m));
+        const genreMatch = Array.isArray(entry.genres) && entry.genres.some((g) => candTags.genres.has(g));
+        if (moodMatch || genreMatch) {
+          rawCompletionBoost += 4 * w;
+        }
+      } else {
+        allPassive = false;
+        if (entry.moods.some((m) => candTags.moods.has(m))) {
+          rawCompletionBoost += COMPLETION_MOOD_BOOST * w;
+        }
+        if (Array.isArray(entry.genres) && entry.genres.some((g) => candTags.genres.has(g))) {
+          rawCompletionBoost += COMPLETION_GENRE_BOOST * w;
+        }
+        if (bpmCluster !== null && entry.bpmCluster !== null && entry.bpmCluster === bpmCluster) {
+          rawCompletionBoost += COMPLETION_BPM_CLUSTER_BOOST * w * bpmBoostScale;
+        }
       }
     }
   } else {
+    allPassive = false;
     for (const mood of candTags.moods) {
       if ((feedback.boostedMoods[mood] ?? 0) > 0) {
         rawCompletionBoost += COMPLETION_MOOD_BOOST;
@@ -1649,7 +2347,19 @@ export function computeSessionFeedbackAdjustment(
   }
 
   if (rawCompletionBoost > 0) {
-    delta += Math.min(COMPLETION_BOOST_CAP, Math.round(rawCompletionBoost));
+    const cap = allPassive ? PASSIVE_COMPLETION_BOOST_CAP : COMPLETION_BOOST_CAP;
+    delta += Math.min(cap, Math.round(rawCompletionBoost));
+  }
+
+  // Track / Artist / Album positive boosts from active/passive completions
+  if (candidate.id && (feedback.boostedTracks?.[candidate.id] ?? 0) > 0) {
+    delta += feedback.boostedTracks![candidate.id];
+  }
+  if (normArtist && (feedback.boostedArtists?.[normArtist] ?? 0) > 0) {
+    delta += feedback.boostedArtists![normArtist];
+  }
+  if (normAlbum && (feedback.boostedAlbums?.[normAlbum] ?? 0) > 0) {
+    delta += feedback.boostedAlbums![normAlbum];
   }
 
   return delta;
@@ -2564,6 +3274,7 @@ export interface QueueRejectionEntry {
   score: number;
   reasonCode: QueueRejectionReasonCode;
   detail: string;
+  groupedCount?: number;
   timestamp: number;
 }
 
@@ -2571,19 +3282,79 @@ export const MAX_QUEUE_REJECTION_LOG = 40;
 
 let lastQueueRejectionLog: QueueRejectionEntry[] = [];
 const lastRejectionDedupKeys = new Set<string>();
+const lastRejectionGroupIndex = new Map<
+  string,
+  { idx: number; count: number; baseDetail: string; label: string }
+>();
 
 export function clearQueueRejectionLog(): void {
   lastQueueRejectionLog = [];
   lastRejectionDedupKeys.clear();
+  lastRejectionGroupIndex.clear();
 }
 
 export function recordQueueRejection(
   entry: Omit<QueueRejectionEntry, "timestamp"> & { timestamp?: number }
 ): void {
-  if (lastQueueRejectionLog.length >= MAX_QUEUE_REJECTION_LOG) return;
   const dedupKey = `${entry.trackId}::${entry.reasonCode}`;
   if (lastRejectionDedupKeys.has(dedupKey)) return;
   lastRejectionDedupKeys.add(dedupKey);
+
+  // Collapse repeated DONT_RECOMMEND_ARTIST / DONT_RECOMMEND_ALBUM tracks into 1 summary row
+  // per blocked artist/album so one blocked artist with 30+ songs doesn't drown out Cooldown,
+  // 72h Decay, and Below Cutoff diagnostics in the Dev Inspector.
+  if (
+    entry.reasonCode === "DONT_RECOMMEND_ARTIST" ||
+    entry.reasonCode === "DONT_RECOMMEND_ALBUM"
+  ) {
+    const groupKey =
+      entry.reasonCode === "DONT_RECOMMEND_ARTIST"
+        ? `DONT_RECOMMEND_ARTIST::${(entry.artist || "").trim().toLowerCase()}`
+        : `DONT_RECOMMEND_ALBUM::${entry.detail.trim().toLowerCase()}`;
+    const existing = lastRejectionGroupIndex.get(groupKey);
+    if (existing) {
+      existing.count += 1;
+      const row = lastQueueRejectionLog[existing.idx];
+      if (row) {
+        row.groupedCount = existing.count;
+        row.title =
+          entry.reasonCode === "DONT_RECOMMEND_ARTIST"
+            ? `${existing.label} (${existing.count} tracks blocked)`
+            : `${existing.label} (${existing.count} tracks blocked)`;
+        row.detail = `${existing.baseDetail} — ${existing.count} tracks blocked`;
+      }
+      return;
+    }
+    if (lastQueueRejectionLog.length >= MAX_QUEUE_REJECTION_LOG) return;
+    const idx = lastQueueRejectionLog.length;
+    const label =
+      entry.reasonCode === "DONT_RECOMMEND_ARTIST"
+        ? entry.artist || entry.title
+        : entry.title;
+    lastRejectionGroupIndex.set(groupKey, {
+      idx,
+      count: 1,
+      baseDetail: entry.detail,
+      label,
+    });
+    lastQueueRejectionLog.push({
+      trackId: entry.trackId,
+      title: entry.title,
+      artist: entry.artist,
+      bpm: typeof entry.bpm === "number" && Number.isFinite(entry.bpm) ? Math.round(entry.bpm) : null,
+      key: entry.key || "—",
+      score: Number.isFinite(entry.score) ? Math.round(entry.score) : 0,
+      reasonCode: entry.reasonCode,
+      detail: entry.detail,
+      groupedCount: 1,
+      timestamp: typeof entry.timestamp === "number" && Number.isFinite(entry.timestamp)
+        ? entry.timestamp
+        : Date.now(),
+    });
+    return;
+  }
+
+  if (lastQueueRejectionLog.length >= MAX_QUEUE_REJECTION_LOG) return;
   lastQueueRejectionLog.push({
     trackId: entry.trackId,
     title: entry.title,

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Dices,
   GripVertical,
   Heart,
   Languages,
@@ -10,10 +11,12 @@ import {
   Search,
   Shuffle,
   Sparkles,
+  ThumbsDown,
   Trash2,
   X,
 } from "lucide-react";
 import { audioEngine } from "../lib/audioEngine";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import {
   cycleLyricsSourceForTrack,
   LYRICS_SOURCE_LABELS,
@@ -83,7 +86,20 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
   const companionUrl = useEmifyStore((s) => s.serverConfig.companionUrl ?? "");
   const [remoteLyricsLoc, setRemoteLyricsLoc] = useState<LocalizedLyricsPayload | null>(null);
   const [offsetBarOpen, setOffsetBarOpen] = useState(false);
+  const [queueActionsOpen, setQueueActionsOpen] = useState(false);
+  const queueActionsRef = useRef<HTMLDivElement>(null);
   const setLyricsOffsetSec = useEmifyStore((s) => s.setLyricsOffsetSec);
+
+  useEffect(() => {
+    if (!queueActionsOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (queueActionsRef.current && !queueActionsRef.current.contains(e.target as Node)) {
+        setQueueActionsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [queueActionsOpen]);
 
   const playTrack = useEmifyStore((s) => s.playTrack);
   const playNext = useEmifyStore((s) => s.playNext);
@@ -437,8 +453,8 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
         </div>
       )}
 
-      {/* Sleek Fullscreen-Style Queue & MuseAI Header */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-white/[0.06] px-2.5 py-2">
+      {/* Sleek 1-Row Queue & MuseAI Header */}
+      <div className="flex shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-white/[0.06] px-2.5 py-2">
         <div className="flex min-w-0 shrink-0 items-center gap-0.5 rounded-full border border-white/[0.08] bg-white/[0.04] p-0.5">
           <button
             type="button"
@@ -476,40 +492,6 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            onClick={() => {
-              const count = optimizeUpcomingQueue();
-              if (count > 0) {
-                notify(`Smart-optimized ${count} upcoming tracks by BPM, key & energy`, {
-                  tone: "success",
-                });
-              }
-            }}
-            title="Smart Optimize Queue (Harmonic Key, BPM & Energy Flow)"
-            aria-label="Smart Optimize Queue"
-            className="flex h-6 w-6 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-violet-300 transition hover:border-violet-400/50 hover:bg-violet-500/15 hover:text-violet-200"
-          >
-            <Sparkles className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            onClick={shuffleUpcomingOnce}
-            title="Shuffle Upcoming Tracks"
-            aria-label="Shuffle Queue"
-            className="flex h-6 w-6 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
-          >
-            <Shuffle className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            onClick={clearQueue}
-            title="Clear Upcoming Queue"
-            aria-label="Clear Upcoming Queue"
-            className="flex h-6 w-6 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
-          >
-            <Trash2 className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
             onClick={() => setShowFilter((v) => !v)}
             title="Filter Queue"
             aria-label="Filter Queue"
@@ -521,6 +503,97 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
           >
             <Search className="h-3 w-3" />
           </button>
+
+          {/* Compact Queue Actions Dropdown (Re-roll, Smart Optimize, Shuffle, Clear) */}
+          <div ref={queueActionsRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setQueueActionsOpen((v) => !v)}
+              aria-expanded={queueActionsOpen}
+              aria-haspopup="menu"
+              aria-label="Queue Actions"
+              title="Queue Actions (Re-roll, Optimize, Shuffle, Clear)"
+              data-testid="queue-actions-menu-toggle"
+              className={`flex h-6 w-6 items-center justify-center rounded-full border transition ${
+                queueActionsOpen
+                  ? "border-violet-400/50 bg-violet-500/20 text-violet-200"
+                  : "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:border-violet-400/40 hover:bg-white/[0.1] hover:text-white"
+              }`}
+            >
+              <MoreHorizontal className="h-3.5 w-3.5" />
+            </button>
+
+            {queueActionsOpen && (
+              <div
+                role="menu"
+                aria-label="Queue actions"
+                className="absolute right-0 top-full z-50 mt-1.5 w-48 overflow-hidden rounded-xl border border-white/[0.12] bg-[#141522]/95 p-1 shadow-2xl backdrop-blur-xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="reroll-flow-button"
+                  onClick={() => {
+                    setQueueActionsOpen(false);
+                    const { count, seedHex } = useEmifyStore.getState().rerollFlowQueue();
+                    if (count > 0) {
+                      notify(`Re-rolled Flow queue (${seedHex}) · ${count} fresh tracks`, {
+                        tone: "success",
+                      });
+                    } else {
+                      notify("Start playing a track to re-roll the Flow queue");
+                    }
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-200 transition hover:bg-violet-500/20 hover:text-violet-100"
+                >
+                  <Dices className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                  <span>Re-roll Flow Queue</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setQueueActionsOpen(false);
+                    const count = optimizeUpcomingQueue();
+                    if (count > 0) {
+                      notify(`Smart-optimized ${count} upcoming tracks by BPM, key & energy`, {
+                        tone: "success",
+                      });
+                    }
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-200 transition hover:bg-violet-500/20 hover:text-violet-100"
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                  <span>Smart Optimize</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setQueueActionsOpen(false);
+                    shuffleUpcomingOnce();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] hover:text-white"
+                >
+                  <Shuffle className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <span>Shuffle Upcoming</span>
+                </button>
+                <div className="my-1 h-px bg-white/[0.08]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setQueueActionsOpen(false);
+                    clearQueue();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-300 transition hover:bg-rose-500/15 hover:text-rose-200"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Clear Upcoming Queue</span>
+                </button>
+              </div>
+            )}
+          </div>
           {mobileSheet && (
             <button
               type="button"
@@ -687,6 +760,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                   <div
                     onPointerDown={(e) => {
                       if (ptrReorderRef.current) return;
+                      if ((e.target as HTMLElement | null)?.closest("[data-row-steer='true']")) return;
                       if ((e.target as HTMLElement | null)?.closest("button")) return;
                       if (e.button !== 0 && e.pointerType === "mouse") return;
                       const startX = e.clientX;
@@ -710,6 +784,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                           tracks: [item],
                           contextList: queue,
                           queueIndex,
+                          fromQueue: true,
                           onNavigate: mobileSheet ? () => setMobileQueueOpen(false) : undefined,
                         });
                       }, 450);
@@ -777,7 +852,8 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                       setSwipingRowIdx(null);
                       setRowSwipeDx(0);
                     }}
-                    onClick={() => {
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement | null)?.closest("[data-row-steer='true']")) return;
                       if (performance.now() < suppressRowClickUntilRef.current) return;
                       if (isCurrent) {
                         togglePlay();
@@ -793,6 +869,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                         tracks: [item],
                         contextList: queue,
                         queueIndex,
+                        fromQueue: true,
                         onNavigate: mobileSheet ? () => setMobileQueueOpen(false) : undefined,
                       });
                     }}
@@ -905,6 +982,27 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                     <div className="truncate text-[11px] text-zinc-400">{item.artist}</div>
                   </div>
 
+                  {/* Subtle Quick Steer 'Less like this' ThumbsDown on Upcoming Rows (before Heart & Duration for flush alignment) */}
+                  {!IS_GAMIFY_LITE && queueIndex > currentQueueIndex && (
+                    <button
+                      type="button"
+                      data-row-steer="true"
+                      data-testid={`queue-row-steer-less-${queueIndex}`}
+                      aria-label="Less like this"
+                      title="Less like this"
+                      data-touch-target="inline"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        useEmifyStore.getState().quickSteerQueueTrack(item, "less");
+                        notify(`Less like "${item.title}" — softly steered upcoming queue`);
+                      }}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-500 opacity-55 transition hover:bg-amber-500/15 hover:text-amber-300 hover:opacity-100 group-hover:opacity-85"
+                    >
+                      <ThumbsDown className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
                   {/* Favorite Heart (visible when starred or on hover) */}
                   <button
                     type="button"
@@ -926,7 +1024,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                   </button>
 
                   {/* Duration */}
-                  <span className="shrink-0 text-[11px] tabular-nums text-zinc-500">
+                  <span className="w-9 shrink-0 text-right text-[11px] tabular-nums text-zinc-500">
                     {formatTime(item.durationSecs)}
                   </span>
 
@@ -935,6 +1033,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                     type="button"
                     aria-label={`Actions for ${item.title}`}
                     data-touch-target="inline"
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
                       const r = e.currentTarget.getBoundingClientRect();
@@ -944,6 +1043,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
                         tracks: [item],
                         contextList: queue,
                         queueIndex,
+                        fromQueue: true,
                         onNavigate: mobileSheet ? () => setMobileQueueOpen(false) : undefined,
                       });
                     }}

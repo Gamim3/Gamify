@@ -4,16 +4,18 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  BarChart3,
   Camera,
   Check,
+  Clock,
   CloudDownload,
   Disc3,
   Download,
   Edit3,
+  EyeOff,
   FileSpreadsheet,
   FileText,
   HardDrive,
+  Headphones,
   Heart,
   Layers,
   ListMusic,
@@ -23,6 +25,7 @@ import {
   MoreVertical,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Server,
@@ -37,25 +40,36 @@ import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { PlayingEqBars } from "../components/PlayingEqBars";
 import { UnifiedTrackTable } from "../components/UnifiedTrackTable";
 import { useViewportProfile } from "../hooks/useViewportProfile";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { camelotCompatibility, inferCamelotKey } from "../lib/deepMixEngine";
 import {
+  buildMagicEnhancedPlaylist,
   getLocalPlaylistById,
   getLocalPlaylistsAccountKey,
+  getPlaylistTransitionPref,
+  registerPlaylistPlaybackQueue,
   removeLocalPlaylist,
   renameLocalPlaylist,
   resolveLocalPlaylistTracks,
   setLocalPlaylistCoverArt,
+  setPlaylistTransitionPref,
   subscribeLocalPlaylists,
   syncPlaylistsWithCompanion,
   toPlaylistSummary,
   updateLocalPlaylist,
   type LocalPlaylist,
+  type PlaylistTransitionPref,
 } from "../lib/localPlaylists";
 import {
   exportCsvPlaylist,
   exportM3u,
   findPlaylistDuplicates,
 } from "../lib/playlistFormats";
+import {
+  isPlaylistExcludedFromFlow,
+  togglePlaylistExcludedFromFlow,
+} from "../lib/playHistory";
+import { samplePlaylistAnchors } from "../lib/smartQueueFlowEngine";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
@@ -303,6 +317,7 @@ export function PlaylistDetailView() {
   const openArtist = useEmifyStore((s) => s.openArtist);
   const openAlbum = useEmifyStore((s) => s.openAlbum);
   const playTrack = useEmifyStore((s) => s.playTrack);
+  const applyPlaylistTransitionOverride = useEmifyStore((s) => s.applyPlaylistTransitionOverride);
   const playNext = useEmifyStore((s) => s.playNext);
   const addToQueue = useEmifyStore((s) => s.addToQueue);
   const toggleStar = useEmifyStore((s) => s.toggleStar);
@@ -311,6 +326,8 @@ export function PlaylistDetailView() {
   const removeOfflineTracksBatch = useEmifyStore((s) => s.removeOfflineTracksBatch);
   const removeTrackFromPlaylist = useEmifyStore((s) => s.removeTrackFromPlaylist);
   const deletePlaylist = useEmifyStore((s) => s.deletePlaylist);
+  const favoritePlaylistIds = useEmifyStore((s) => s.favoritePlaylistIds);
+  const toggleFavoritePlaylist = useEmifyStore((s) => s.toggleFavoritePlaylist);
 
   const accountKey = useMemo(() => getLocalPlaylistsAccountKey(serverConfig), [serverConfig]);
 
@@ -328,11 +345,23 @@ export function PlaylistDetailView() {
   const [recOffset, setRecOffset] = useState(0);
   const [mobileRowMenuId, setMobileRowMenuId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [excludedFromFlow, setExcludedFromFlow] = useState<boolean>(() =>
+    isPlaylistExcludedFromFlow(playlistId)
+  );
+  const [magicEnhanceEnabled, setMagicEnhanceEnabled] = useState(false);
+  const [dismissedMagicIds, setDismissedMagicIds] = useState<Set<string>>(() => new Set());
+  const [transitionPref, setTransitionPref] = useState<PlaylistTransitionPref>(() =>
+    getPlaylistTransitionPref(playlistId)
+  );
   const menuRef = useRef<HTMLDivElement>(null);
   const offlineSet = useMemo(() => new Set(offlineTrackIds), [offlineTrackIds]);
 
   useEffect(() => {
     setLocalPlaylist(playlistId ? getLocalPlaylistById(accountKey, playlistId) : null);
+    setExcludedFromFlow(isPlaylistExcludedFromFlow(playlistId));
+    setTransitionPref(getPlaylistTransitionPref(playlistId));
+    setMagicEnhanceEnabled(false);
+    setDismissedMagicIds(new Set());
     setConfirmDelete(false);
     setMenuOpen(false);
     setRecOffset(0);
@@ -392,11 +421,14 @@ export function PlaylistDetailView() {
   const isLocalFirst = localPlaylist !== null;
 
   const tracks = useMemo<Track[]>(() => {
-    if (localPlaylist) {
-      return resolveLocalPlaylistTracks(localPlaylist, allTracks);
+    const resolved = localPlaylist
+      ? resolveLocalPlaylistTracks(localPlaylist, allTracks)
+      : storeSelectedTracks;
+    if (playlistId && resolved.length > 0) {
+      registerPlaylistPlaybackQueue(resolved, playlistId);
     }
-    return storeSelectedTracks;
-  }, [localPlaylist, allTracks, storeSelectedTracks]);
+    return resolved;
+  }, [localPlaylist, allTracks, storeSelectedTracks, playlistId]);
 
   const playlist = useMemo(() => {
     if (localPlaylist) {
@@ -415,6 +447,15 @@ export function PlaylistDetailView() {
         t.album.toLowerCase().includes(q)
     );
   }, [tracks, filterText]);
+
+  const magicEnhancedEntries = useMemo(() => {
+    if (IS_GAMIFY_LITE || !magicEnhanceEnabled) return null;
+    return buildMagicEnhancedPlaylist(filteredTracks, allTracks, {
+      dismissedIds: dismissedMagicIds,
+      everyN: 3,
+      playlistId,
+    });
+  }, [magicEnhanceEnabled, filteredTracks, allTracks, dismissedMagicIds, playlistId]);
 
   const pickerCandidates = useMemo(() => {
     const existing = new Set(tracks.map((t) => t.id));
@@ -851,11 +892,55 @@ export function PlaylistDetailView() {
     void openAlbum(albumObj);
   };
 
+  const handleToggleExcludeFromFlow = () => {
+    const next = togglePlaylistExcludedFromFlow(playlist.id);
+    setExcludedFromFlow(next);
+    notify(
+      next
+        ? `Excluded "${playlist.name}" from Flow & Lookback learning`
+        : `Included "${playlist.name}" in Flow & Lookback learning`,
+      { tone: "default" }
+    );
+  };
+
   const originLabel = localPlaylist
     ? localPlaylist.origin === "imported_server"
       ? "Imported from Server"
       : "Local Playlist"
     : "Server Playlist";
+
+  const originEyebrow = localPlaylist
+    ? localPlaylist.origin === "imported_server"
+      ? "IMPORTED"
+      : "LOCAL"
+    : "SERVER";
+
+  const isFavoritePlaylist = favoritePlaylistIds.includes(playlist.id);
+  const totalPlays = tracks.reduce((sum, t) => sum + (t.plays ?? 0), 0);
+  const eyebrowParts = [
+    "PLAYLIST",
+    originEyebrow,
+    `${tracks.length} TRACK${tracks.length === 1 ? "" : "S"}`,
+    durationDisplay ? durationDisplay.toUpperCase() : null,
+  ].filter(Boolean);
+
+  const startEndlessQueue = () => {
+    const seed = tracks[0];
+    if (!seed) return;
+    const st = useEmifyStore.getState();
+    st.startRadio(seed, "Blend", {
+      seedContext: {
+        kind: "playlist",
+        label: playlist.name,
+        playlistId: playlist.id,
+        playlistAnchors: samplePlaylistAnchors(tracks),
+        seedTrackId: seed.id,
+      },
+      artists: st.artists,
+      fallbackTracks: tracks,
+      label: playlist.name,
+    });
+  };
 
   return (
     <div className="@container min-w-0 space-y-4 pb-24 md:space-y-5 md:pb-8">
@@ -868,18 +953,19 @@ export function PlaylistDetailView() {
         Back
       </button>
 
-      {/* Refined Hero Header with Subtle Ambient Cover Backdrop Glow */}
+      {/* Editorial Playlist Hero with Ambient Cover Tint */}
       <section
+        data-testid="playlist-hero"
         onContextMenu={(e) => {
           e.preventDefault();
           setMenuOpen(true);
           setConfirmDelete(false);
         }}
-        className="glass-panel relative overflow-visible rounded-2xl border border-white/[0.08] p-4 sm:p-6"
+        className="glass-panel relative overflow-visible rounded-2xl border border-white/[0.08] p-4 sm:rounded-3xl sm:p-6"
       >
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
+          className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl sm:rounded-3xl"
         >
           {heroCover ? (
             <img
@@ -893,30 +979,58 @@ export function PlaylistDetailView() {
           <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-black/25 to-transparent" />
         </div>
 
-        <div className="relative z-10 flex min-w-0 flex-col gap-5 @md:flex-row @md:items-end">
-          <button
-            type="button"
-            data-testid="playlist-cover-edit-btn"
-            onClick={() => setCoverPickerOpen(true)}
-            title="Change playlist cover art"
-            className="group relative h-28 w-28 shrink-0 overflow-hidden rounded-xl bg-zinc-900 shadow-2xl ring-1 ring-white/15 @md:h-32 @md:w-32 @3xl:h-36 @3xl:w-36"
-          >
-            {heroCover ? (
-              <img
-                src={heroCover}
-                alt={playlist.name}
-                className="h-full w-full object-cover"
+        <div className="relative z-10 flex min-w-0 flex-col items-center gap-4 text-center @lg:flex-row @lg:items-center @lg:gap-6 @lg:text-left">
+          <div className="group/cover relative h-36 w-36 shrink-0 @lg:h-36 @lg:w-36 @2xl:h-44 @2xl:w-44">
+            <button
+              type="button"
+              data-testid="playlist-cover-edit-btn"
+              onClick={() => setCoverPickerOpen(true)}
+              title="Change playlist cover art"
+              className="group relative h-full w-full overflow-hidden rounded-2xl bg-zinc-900 shadow-2xl shadow-black/60 ring-1 ring-white/15"
+            >
+              {heroCover ? (
+                <img
+                  src={heroCover}
+                  alt={playlist.name}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-violet-950/80 to-zinc-900">
+                  <ListMusic className="h-12 w-12 text-violet-300/45" />
+                </div>
+              )}
+              <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/55 text-[11px] font-semibold text-white opacity-0 transition group-hover:opacity-100">
+                <Camera className="h-4 w-4" />
+                Change Art
+              </span>
+            </button>
+            <button
+              type="button"
+              data-testid="playlist-favorite-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleFavoritePlaylist(playlist.id);
+                notify(
+                  isFavoritePlaylist
+                    ? `Removed "${playlist.name}" from Favorite Playlists`
+                    : `Pinned "${playlist.name}" to Favorite Playlists`
+                );
+              }}
+              aria-label={isFavoritePlaylist ? `Unfavorite ${playlist.name}` : `Favorite ${playlist.name}`}
+              title={isFavoritePlaylist ? "Remove from Favorite Playlists" : "Pin to Favorite Playlists"}
+              className={`absolute bottom-2 right-2 z-10 flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition ${
+                isFavoritePlaylist
+                  ? "border-violet-400/50 bg-black/70 text-violet-400"
+                  : "border-white/15 bg-black/55 text-zinc-200 opacity-85 hover:bg-black/80 hover:text-white group-hover/cover:opacity-100"
+              }`}
+            >
+              <Heart
+                className={`h-4 w-4 ${
+                  isFavoritePlaylist ? "animate-heart-pop fill-violet-400 text-violet-400" : ""
+                }`}
               />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-violet-950/80 to-zinc-900">
-                <ListMusic className="h-11 w-11 text-violet-300/45" />
-              </div>
-            )}
-            <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/55 text-[11px] font-semibold text-white opacity-0 transition group-hover:opacity-100">
-              <Camera className="h-4 w-4" />
-              Change Art
-            </span>
-          </button>
+            </button>
+          </div>
 
           {coverPickerOpen && (
             <div
@@ -989,33 +1103,25 @@ export function PlaylistDetailView() {
             </div>
           )}
 
-          <div className="min-w-0 flex-1 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-violet-300">
-                Playlist
+          <div className="flex min-w-0 w-full flex-1 flex-col items-center space-y-2.5 @lg:items-start">
+            {/* Uppercase Eyebrow + Optional Excluded Pill */}
+            <div className="flex flex-wrap items-center justify-center gap-2 @lg:justify-start">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-400">
+                {eyebrowParts.join(" · ")}
               </span>
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                  localPlaylist?.origin === "imported_server"
-                    ? "border-sky-400/35 bg-sky-500/15 text-sky-200"
-                    : isLocalFirst
-                      ? "border-violet-400/35 bg-violet-500/15 text-violet-200"
-                      : "border-white/15 bg-white/[0.06] text-zinc-300"
-                }`}
-              >
-                {localPlaylist?.origin === "imported_server" ? (
-                  <CloudDownload className="h-2.5 w-2.5" />
-                ) : isLocalFirst ? (
-                  <HardDrive className="h-2.5 w-2.5" />
-                ) : (
-                  <Server className="h-2.5 w-2.5" />
-                )}
-                {originLabel}
-              </span>
+              {excludedFromFlow && (
+                <span
+                  data-testid="playlist-excluded-flow-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-200"
+                >
+                  <EyeOff className="h-2.5 w-2.5" />
+                  Excluded from Flow
+                </span>
+              )}
             </div>
 
             {editingName ? (
-              <form onSubmit={(e) => void handleRenameSave(e)} className="flex flex-wrap items-center gap-2">
+              <form onSubmit={(e) => void handleRenameSave(e)} className="flex w-full flex-wrap items-center gap-2">
                 <input
                   type="text"
                   autoFocus
@@ -1040,8 +1146,8 @@ export function PlaylistDetailView() {
                 </button>
               </form>
             ) : (
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <h1 className="line-clamp-2 text-2xl font-extrabold leading-tight tracking-tight text-white @2xl:text-3xl">
+              <div className="flex min-w-0 flex-wrap items-center justify-center gap-2 @lg:justify-start">
+                <h1 className="line-clamp-2 text-2xl font-black leading-tight tracking-tight text-white @xl:text-3xl @3xl:text-4xl">
                   {playlist.name}
                 </h1>
                 <button
@@ -1059,41 +1165,76 @@ export function PlaylistDetailView() {
               </div>
             )}
 
-            {/* Compact Playlist Stats Pill */}
-            <div
-              data-testid="playlist-stats-pill"
-              className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-full border border-white/[0.1] bg-black/30 px-3 py-1 text-[11px] font-medium text-zinc-300 backdrop-blur-md"
-            >
-              <span className="tabular-nums">
-                {tracks.length} {tracks.length === 1 ? "track" : "tracks"}
+            {/* Compact Metadata Pill Row (Origin + Transition Preference) */}
+            <div className="flex flex-wrap items-center justify-center gap-2 @lg:justify-start">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                  localPlaylist?.origin === "imported_server"
+                    ? "border-sky-400/30 bg-sky-500/10 text-sky-200"
+                    : isLocalFirst
+                      ? "border-violet-400/30 bg-violet-500/10 text-violet-200"
+                      : "border-white/12 bg-white/[0.05] text-zinc-300"
+                }`}
+              >
+                {localPlaylist?.origin === "imported_server" ? (
+                  <CloudDownload className="h-3 w-3" />
+                ) : isLocalFirst ? (
+                  <HardDrive className="h-3 w-3" />
+                ) : (
+                  <Server className="h-3 w-3" />
+                )}
+                {originLabel}
               </span>
-              <span className="text-zinc-600">·</span>
-              <span className="tabular-nums">{durationDisplay}</span>
-              <span className="text-zinc-600">·</span>
-              <span className="tabular-nums">
-                {artistBuckets.length} {artistBuckets.length === 1 ? "artist" : "artists"}
-              </span>
-              <span className="text-zinc-600">·</span>
-              <span className="tabular-nums">
-                {albumBuckets.length} {albumBuckets.length === 1 ? "album" : "albums"}
-              </span>
-              {tracks.length > 0 && (
-                <>
-                  <span className="text-zinc-600">·</span>
-                  <span className="tabular-nums text-emerald-300">
-                    {insights.losslessPct}% lossless
-                  </span>
-                </>
+
+              {!IS_GAMIFY_LITE && (
+                <select
+                  aria-label="Playlist transition mode"
+                  data-testid="playlist-transition-pref-select"
+                  value={transitionPref}
+                  onChange={(e) => {
+                    const next = setPlaylistTransitionPref(
+                      playlist.id,
+                      e.target.value as PlaylistTransitionPref
+                    );
+                    setTransitionPref(next);
+                    if (useEmifyStore.getState().activeFlowPlaylistId === playlist.id) {
+                      applyPlaylistTransitionOverride(playlist.id);
+                    }
+                    notify(
+                      `Playlist transition: ${
+                        next === "flowmix"
+                          ? "Always FlowMix"
+                          : next === "gapless"
+                            ? "Strict Gapless"
+                            : "Default"
+                      }`,
+                      { tone: "success" }
+                    );
+                  }}
+                  title="Per-playlist transition memory (auto-applies on playback)"
+                  className="h-7 shrink-0 rounded-full border border-white/15 bg-white/[0.06] px-2.5 text-[11px] font-semibold text-zinc-200 outline-none transition hover:border-violet-400/45 focus:border-violet-400/60"
+                >
+                  <option value="default" className="bg-[#151621]">Transition: Default</option>
+                  <option value="flowmix" className="bg-[#151621]">Always FlowMix</option>
+                  <option value="gapless" className="bg-[#151621]">Strict Gapless</option>
+                </select>
               )}
             </div>
 
-            {/* Clean Action Hierarchy + Compact Overflow Menu (No Button Hell) */}
-            <div className="flex flex-nowrap items-center gap-2 pt-1">
+            {/* Single-Row Container-Adaptive Action Bar (uniform neutral glass secondary buttons, Play-only violet accent) */}
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5 @lg:justify-start">
               <button
                 type="button"
-                onClick={() => tracks[0] && playTrack(tracks[0], tracks)}
+                onClick={() => {
+                  const playList =
+                    !IS_GAMIFY_LITE && magicEnhancedEntries
+                      ? magicEnhancedEntries.map((e) => e.track)
+                      : tracks;
+                  registerPlaylistPlaybackQueue(playList, playlist.id);
+                  if (playList[0]) playTrack(playList[0], playList);
+                }}
                 disabled={tracks.length === 0}
-                className="inline-flex h-10 shrink-0 items-center gap-2 rounded-xl bg-violet-600 px-4 text-xs font-semibold text-white shadow-lg shadow-violet-600/25 transition hover:bg-violet-500 disabled:opacity-50 md:h-9"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-violet-600 px-4 text-xs font-semibold text-white shadow-lg shadow-violet-600/25 transition hover:bg-violet-500 disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
                 Play
@@ -1104,56 +1245,64 @@ export function PlaylistDetailView() {
                 title="Shuffle playlist"
                 onClick={() => {
                   const shuffled = [...tracks].sort(() => Math.random() - 0.5);
+                  registerPlaylistPlaybackQueue(shuffled, playlist.id);
                   if (shuffled[0]) playTrack(shuffled[0], shuffled);
                 }}
                 disabled={tracks.length === 0}
-                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.07] px-3 text-xs font-medium text-zinc-100 transition hover:bg-white/[0.14] disabled:opacity-50 md:h-9 md:px-3.5"
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-50 @2xl:px-3.5"
               >
-                <Shuffle className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Shuffle</span>
+                <Shuffle className="h-3.5 w-3.5 text-zinc-400" />
+                <span className="hidden @2xl:inline">Shuffle</span>
               </button>
               <button
                 type="button"
-                onClick={() => setAddPickerOpen((v) => !v)}
-                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-violet-500/35 bg-violet-500/15 px-3 text-xs font-medium text-violet-200 transition hover:bg-violet-500/25 md:h-9 md:px-3.5"
+                aria-label="Endless Queue"
+                title="Start Endless Queue seeded from this playlist"
+                onClick={startEndlessQueue}
+                disabled={tracks.length === 0}
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-50 @2xl:px-3.5"
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Add Tracks</span>
-                <span className="sm:hidden">Add</span>
+                <Radio className="h-3.5 w-3.5 text-zinc-400" />
+                <span className="hidden @2xl:inline">Endless Queue</span>
               </button>
-
-              {/* Compact Delete trigger (desktop only; mobile uses overflow menu) */}
-              {!confirmDelete ? (
+              {!IS_GAMIFY_LITE && (
                 <button
                   type="button"
-                  aria-label="Delete"
-                  title={isLocalFirst ? "Remove from My Playlists" : "Delete Playlist"}
+                  role="switch"
+                  aria-checked={magicEnhanceEnabled}
+                  data-testid="playlist-magic-enhance-toggle"
+                  disabled={tracks.length === 0}
                   onClick={() => {
-                    setMenuOpen(false);
-                    setConfirmDelete(true);
+                    const next = !magicEnhanceEnabled;
+                    setMagicEnhanceEnabled(next);
+                    notify(
+                      next
+                        ? "Magic Enhance on — weaving 1 Flow suggestion every 3 tracks"
+                        : "Magic Enhance off — showing original playlist",
+                      { tone: next ? "success" : "default" }
+                    );
                   }}
-                  className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-zinc-400 transition hover:border-rose-400/35 hover:bg-rose-500/15 hover:text-rose-200 md:inline-flex"
+                  title="Non-destructively weave 1 Gamify Flow suggestion every 3 tracks"
+                  className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition disabled:opacity-40 @2xl:px-3.5 ${
+                    magicEnhanceEnabled
+                      ? "border-violet-400/50 bg-violet-500/20 text-violet-100"
+                      : "border-white/10 bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1] hover:text-white"
+                  }`}
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Sparkles className={`h-3.5 w-3.5 ${magicEnhanceEnabled ? "text-violet-300" : "text-zinc-400"}`} />
+                  <span className="hidden @3xl:inline">Magic Enhance</span>
                 </button>
-              ) : (
-                <div className="inline-flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteConfirm()}
-                    className="inline-flex h-9 items-center gap-1 rounded-xl bg-rose-500/25 px-3 text-xs font-semibold text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/35"
-                  >
-                    Confirm Delete?
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    className="inline-flex h-9 items-center rounded-xl border border-white/10 bg-white/[0.05] px-2.5 text-xs text-zinc-300"
-                  >
-                    Cancel
-                  </button>
-                </div>
               )}
+              <button
+                type="button"
+                aria-label="Add Tracks"
+                title="Add Tracks"
+                onClick={() => setAddPickerOpen((v) => !v)}
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white @2xl:px-3.5"
+              >
+                <Plus className="h-3.5 w-3.5 text-zinc-400" />
+                <span className="hidden @2xl:inline">Add Tracks</span>
+              </button>
 
               {/* Compact Overflow Menu (⋯) */}
               <div className="relative" ref={menuRef}>
@@ -1166,7 +1315,7 @@ export function PlaylistDetailView() {
                     setMenuOpen((v) => !v);
                     setConfirmDelete(false);
                   }}
-                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-white/[0.07] text-zinc-200 transition hover:bg-white/[0.14] md:h-9 md:w-9"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-200 transition hover:bg-white/[0.1] hover:text-white"
                 >
                   <MoreHorizontal className="h-4 w-4" />
                 </button>
@@ -1252,7 +1401,41 @@ export function PlaylistDetailView() {
                       <Download className="h-3.5 w-3.5 text-violet-300" />
                       Download Playlist
                     </button>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={excludedFromFlow}
+                      data-testid="playlist-exclude-flow-menuitem"
+                      onClick={() => {
+                        handleToggleExcludeFromFlow();
+                        setMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs transition ${
+                        excludedFromFlow
+                          ? "bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                          : "text-zinc-200 hover:bg-white/[0.08]"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <EyeOff className="h-3.5 w-3.5 text-amber-300" />
+                        Exclude from Flow &amp; Lookback
+                      </span>
+                      {excludedFromFlow && <Check className="h-3.5 w-3.5 text-amber-300" />}
+                    </button>
                     <div className="my-1 border-t border-white/[0.08]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={tracks.length === 0}
+                      onClick={() => {
+                        void handleDeduplicate();
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
+                    >
+                      <Layers className="h-3.5 w-3.5 text-emerald-300" />
+                      Deduplicate{insights.duplicateCount > 0 ? ` (${insights.duplicateCount})` : ""}
+                    </button>
                     <button
                       type="button"
                       role="menuitem"
@@ -1305,6 +1488,42 @@ export function PlaylistDetailView() {
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* Inline Editorial Stats Strip */}
+            <div
+              data-testid="playlist-stats-pill"
+              className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 pt-0.5 text-[11px] font-medium text-zinc-400 sm:justify-start"
+            >
+              <span className="inline-flex items-center gap-1 tabular-nums text-zinc-300">
+                <Headphones className="h-3 w-3 text-violet-300" />
+                {totalPlays} Plays
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span className="tabular-nums text-zinc-300">
+                {tracks.length} {tracks.length === 1 ? "track" : "tracks"}
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span className="inline-flex items-center gap-1 tabular-nums text-zinc-300">
+                <Clock className="h-3 w-3 text-violet-300" />
+                {durationDisplay}
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span className="tabular-nums text-zinc-300">
+                {artistBuckets.length} {artistBuckets.length === 1 ? "artist" : "artists"}
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span className="tabular-nums text-zinc-300">
+                {albumBuckets.length} {albumBuckets.length === 1 ? "album" : "albums"}
+              </span>
+              {tracks.length > 0 && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span className="tabular-nums text-emerald-300">
+                    {insights.losslessPct}% lossless
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -1360,104 +1579,90 @@ export function PlaylistDetailView() {
         </div>
       )}
 
-      {/* 4 Dedicated Tabs: No-Scroll 4-Column Pills on Phones · Full Labels on sm+ */}
-      <div
-        role="tablist"
-        aria-label="Playlist detail views"
-        className="grid grid-cols-4 gap-1 rounded-2xl border border-white/[0.08] bg-white/[0.025] p-1 sm:flex sm:items-center sm:p-1.5"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "tracks"}
-          onClick={() => setActiveTab("tracks")}
-          className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[11px] font-semibold transition sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-3.5 sm:text-xs ${
-            activeTab === "tracks"
-              ? "bg-violet-600 text-white shadow-sm"
-              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-          }`}
+      {/* Sleek Editorial Underline Tab Bar (All 4 Views + Right-Aligned Filter on Tracks) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08]">
+        <div
+          role="tablist"
+          aria-label="Playlist detail views"
+          className="flex items-center gap-4 overflow-x-auto sm:gap-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          <ListMusic className="hidden h-3.5 w-3.5 sm:inline-block" />
-          <span className="truncate">Tracks</span>
-          <span
-            className={`hidden rounded-full px-1.5 py-0.5 text-[10px] tabular-nums sm:inline-block ${
-              activeTab === "tracks" ? "bg-white/20 text-white" : "bg-white/[0.07] text-zinc-400"
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "tracks"}
+            onClick={() => setActiveTab("tracks")}
+            className={`-mb-px shrink-0 border-b-2 pb-2.5 text-xs font-semibold transition sm:text-sm ${
+              activeTab === "tracks"
+                ? "border-violet-400 text-white"
+                : "border-transparent text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            {tracks.length}
-          </span>
-        </button>
+            Tracks ({tracks.length})
+          </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "artists"}
-          aria-label={`Artists (${artistBuckets.length})`}
-          onClick={() => setActiveTab("artists")}
-          className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[11px] font-semibold transition sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-3.5 sm:text-xs ${
-            activeTab === "artists"
-              ? "bg-violet-600 text-white shadow-sm"
-              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-          }`}
-        >
-          <User className="hidden h-3.5 w-3.5 sm:inline-block" />
-          <span className="truncate">
-            Artists<span className="hidden sm:inline"> ({artistBuckets.length})</span>
-          </span>
-        </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "artists"}
+            aria-label={`Artists (${artistBuckets.length})`}
+            onClick={() => setActiveTab("artists")}
+            className={`-mb-px shrink-0 border-b-2 pb-2.5 text-xs font-semibold transition sm:text-sm ${
+              activeTab === "artists"
+                ? "border-violet-400 text-white"
+                : "border-transparent text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Artists ({artistBuckets.length})
+          </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "albums"}
-          aria-label={`Albums (${albumBuckets.length})`}
-          onClick={() => setActiveTab("albums")}
-          className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[11px] font-semibold transition sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-3.5 sm:text-xs ${
-            activeTab === "albums"
-              ? "bg-violet-600 text-white shadow-sm"
-              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-          }`}
-        >
-          <Disc3 className="hidden h-3.5 w-3.5 sm:inline-block" />
-          <span className="truncate">
-            Albums<span className="hidden sm:inline"> ({albumBuckets.length})</span>
-          </span>
-        </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "albums"}
+            aria-label={`Albums (${albumBuckets.length})`}
+            onClick={() => setActiveTab("albums")}
+            className={`-mb-px shrink-0 border-b-2 pb-2.5 text-xs font-semibold transition sm:text-sm ${
+              activeTab === "albums"
+                ? "border-violet-400 text-white"
+                : "border-transparent text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Albums ({albumBuckets.length})
+          </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "insights"}
-          aria-label="Details & Insights"
-          onClick={() => setActiveTab("insights")}
-          className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[11px] font-semibold transition sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-3.5 sm:text-xs ${
-            activeTab === "insights"
-              ? "bg-violet-600 text-white shadow-sm"
-              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-          }`}
-        >
-          <BarChart3 className="hidden h-3.5 w-3.5 sm:inline-block" />
-          <span className="truncate">
-            Details<span className="hidden sm:inline"> &amp; Insights</span>
-          </span>
-        </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "insights"}
+            aria-label="Details & Insights"
+            onClick={() => setActiveTab("insights")}
+            className={`-mb-px shrink-0 border-b-2 pb-2.5 text-xs font-semibold transition sm:text-sm ${
+              activeTab === "insights"
+                ? "border-violet-400 text-white"
+                : "border-transparent text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Details &amp; Insights
+          </button>
+        </div>
+
+        {activeTab === "tracks" && tracks.length > 0 && (
+          <div className="relative mb-2 w-full sm:w-56">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder="Filter playlist tracks…"
+              className="w-full rounded-full border border-white/[0.08] bg-white/[0.04] py-1 pl-8 pr-3 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-500/50"
+            />
+          </div>
+        )}
       </div>
 
       {/* TAB 1: TRACKS */}
       {activeTab === "tracks" && (
         <div className="space-y-5" role="tabpanel" aria-label="Tracks">
-          {tracks.length > 0 && (
-            <div className="relative max-w-xs">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-              <input
-                type="text"
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                placeholder="Filter playlist tracks…"
-                className="w-full rounded-lg border border-white/[0.08] bg-white/[0.04] py-1.5 pl-8 pr-3 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-500/50"
-              />
-            </div>
-          )}
 
           {isPhone ? (
             filteredTracks.length === 0 ? (
@@ -1479,7 +1684,10 @@ export function PlaylistDetailView() {
                   return (
                     <div
                       key={`${track.id}-${idx}`}
-                      onClick={() => playTrack(track, tracks)}
+                      onClick={() => {
+                        registerPlaylistPlaybackQueue(tracks, playlist.id);
+                        playTrack(track, tracks);
+                      }}
                       className={`relative flex items-center gap-3 px-3 py-2.5 transition active:bg-white/[0.08] ${
                         active ? "bg-violet-500/[0.1]" : ""
                       }`}
@@ -1646,6 +1854,107 @@ export function PlaylistDetailView() {
                 })}
               </div>
             )
+          ) : !IS_GAMIFY_LITE && magicEnhancedEntries ? (
+            <div
+              data-testid="playlist-magic-enhance-list"
+              className="overflow-hidden rounded-2xl border border-violet-400/20 bg-black/20 divide-y divide-white/[0.05]"
+            >
+              {magicEnhancedEntries.map((entry, idx) => {
+                const t = entry.track;
+                const isCurrent = t.id === currentTrackId;
+                const fullList = magicEnhancedEntries.map((e) => e.track);
+                return (
+                  <div
+                    key={`${entry.isMagicSuggestion ? "magic" : "pl"}-${t.id}-${idx}`}
+                    data-magic-suggestion={entry.isMagicSuggestion ? "true" : "false"}
+                    className={`flex items-center gap-3 px-3 py-2 transition ${
+                      entry.isMagicSuggestion
+                        ? "bg-violet-500/[0.09] hover:bg-violet-500/[0.15]"
+                        : "hover:bg-white/[0.04]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        registerPlaylistPlaybackQueue(fullList, playlist.id);
+                        playTrack(t, fullList);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    >
+                      <span className="w-6 shrink-0 text-right text-xs tabular-nums text-zinc-500">
+                        {entry.isMagicSuggestion ? (
+                          <Sparkles className="ml-auto h-3.5 w-3.5 text-violet-300" />
+                        ) : (
+                          entry.playlistIndex + 1
+                        )}
+                      </span>
+                      {t.coverArtUrl ? (
+                        <img
+                          src={t.coverArtUrl}
+                          alt={t.title}
+                          className="h-9 w-9 shrink-0 rounded-lg object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.06]">
+                          <Disc3 className="h-4 w-4 text-zinc-500" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`truncate text-xs font-semibold ${
+                              isCurrent ? "text-violet-300" : "text-white"
+                            }`}
+                          >
+                            {t.title}
+                          </span>
+                          {entry.isMagicSuggestion && (
+                            <span className="shrink-0 rounded-full border border-violet-400/40 bg-violet-500/20 px-1.5 py-0.5 text-[9px] font-bold text-violet-200">
+                              ✦ Flow Pick
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate text-[11px] text-zinc-400">
+                          {t.artist} · {t.album}
+                        </div>
+                      </div>
+                    </button>
+                    {entry.isMagicSuggestion && (
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid={`magic-keep-${t.id}`}
+                          onClick={() => {
+                            void handleAddTrack(t);
+                            notify(`Kept "${t.title}" in "${playlist.name}"`, { tone: "success" });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>Keep</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`magic-swap-${t.id}`}
+                          aria-label="Swap suggestion"
+                          title="Dismiss & swap suggestion"
+                          onClick={() => {
+                            setDismissedMagicIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(t.id);
+                              return next;
+                            });
+                          }}
+                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] text-zinc-400 transition hover:bg-rose-500/15 hover:text-rose-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             <UnifiedTrackTable
               tracks={filteredTracks}
@@ -1965,6 +2274,15 @@ export function PlaylistDetailView() {
               <span className="rounded-full border border-white/10 bg-white/[0.06] px-2.5 py-0.5 font-semibold text-zinc-200">
                 {originLabel}
               </span>
+              {excludedFromFlow && (
+                <span
+                  data-testid="playlist-excluded-flow-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200"
+                >
+                  <EyeOff className="h-2.5 w-2.5" />
+                  Excluded from Flow &amp; Lookback
+                </span>
+              )}
             </div>
           </div>
 

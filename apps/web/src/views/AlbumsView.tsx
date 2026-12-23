@@ -2,18 +2,28 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Disc3,
   Grid,
+  Infinity as InfinityIcon,
+  Layers,
   List,
   ListPlus,
   Loader2,
-  MoreVertical,
+  MoreHorizontal,
   Play,
   RefreshCw,
   Share2,
 } from "lucide-react";
 import { AlbumCdShelf } from "../components/AlbumCdShelf";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
-import { SUBPAGE_BTN_CLASS, SUBPAGE_SELECT_CLASS, SubpageToolbar } from "../components/SubpageToolbar";
+import {
+  SUBPAGE_BTN_CLASS,
+  SUBPAGE_PRIMARY_BTN_CLASS,
+  SUBPAGE_SELECT_CLASS,
+  SubpageToolbar,
+} from "../components/SubpageToolbar";
 import type { AlbumListType } from "../lib/subsonic";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { groupAlbumEditions } from "../lib/libraryTools";
+import type { Track } from "../types/music";
 import { getActiveSubsonicClient } from "../store/clientContext";
 import { computeTotalAlbumCount } from "../store/slices/catalogSlice";
 import { useEmifyStore } from "../store/useEmifyStore";
@@ -51,6 +61,7 @@ export function AlbumsView() {
   const openAlbum = useEmifyStore((s) => s.openAlbum);
   const openArtist = useEmifyStore((s) => s.openArtist);
   const loadAlbumAndPlay = useEmifyStore((s) => s.loadAlbumAndPlay);
+  const startRadio = useEmifyStore((s) => s.startRadio);
   const addToQueue = useEmifyStore((s) => s.addToQueue);
   const displayMode = useEmifyStore((s) => s.pageLayouts.albums);
   const setPageLayout = useEmifyStore((s) => s.setPageLayout);
@@ -59,6 +70,15 @@ export function AlbumsView() {
   const [albumMenu, setAlbumMenu] = useState<AlbumContextMenuState | null>(null);
   const [letterFilter, setLetterFilter] = useState<string>("All");
   const [decadeFilter, setDecadeFilter] = useState<string>("");
+  const [groupEditions, setGroupEditions] = useState<boolean>(() => {
+    if (IS_GAMIFY_LITE || typeof localStorage === "undefined") return false;
+    try {
+      const saved = localStorage.getItem("emify_albums_group_editions_v1");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
   const [letterAlbums, setLetterAlbums] = useState<Album[]>([]);
   const [loadingLetter, setLoadingLetter] = useState(false);
   const [renderCount, setRenderCount] = useState(ALBUM_RENDER_BATCH);
@@ -160,10 +180,42 @@ export function AlbumsView() {
     return list;
   }, [albums, letterAlbums, letterFilter, decadeFilter, albumListGenre, albumListType, demoMode, deferredSearch]);
 
-  const hasMoreLocal = renderCount < visibleAlbums.length;
+  const tracksByAlbumId = useMemo(() => {
+    const map = new Map<string, Track[]>();
+    if (IS_GAMIFY_LITE || !groupEditions) return map;
+    for (const t of tracks) {
+      if (!t.albumId) continue;
+      let list = map.get(t.albumId);
+      if (!list) {
+        list = [];
+        map.set(t.albumId, list);
+      }
+      list.push(t);
+    }
+    return map;
+  }, [tracks, groupEditions]);
+
+  const { displayAlbums, editionCountByAlbumId } = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (IS_GAMIFY_LITE || !groupEditions) {
+      return { displayAlbums: visibleAlbums, editionCountByAlbumId: counts };
+    }
+    const groups = groupAlbumEditions(visibleAlbums, tracksByAlbumId);
+    const primaries: Album[] = new Array(groups.length);
+    for (let i = 0; i < groups.length; i++) {
+      const grp = groups[i];
+      primaries[i] = grp.primary;
+      if (grp.editions.length > 1) {
+        counts.set(grp.primary.id, grp.editions.length);
+      }
+    }
+    return { displayAlbums: primaries, editionCountByAlbumId: counts };
+  }, [visibleAlbums, tracksByAlbumId, groupEditions]);
+
+  const hasMoreLocal = renderCount < displayAlbums.length;
   const renderedAlbums = useMemo(
-    () => visibleAlbums.slice(0, renderCount),
-    [visibleAlbums, renderCount]
+    () => displayAlbums.slice(0, renderCount),
+    [displayAlbums, renderCount]
   );
 
   // Automatic dynamic infinite-scroll: expands local DOM window first, then fetches next server page
@@ -176,7 +228,7 @@ export function AlbumsView() {
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
           if (hasMoreLocal) {
-            setRenderCount((c) => Math.min(visibleAlbums.length, c + ALBUM_RENDER_BATCH));
+            setRenderCount((c) => Math.min(displayAlbums.length, c + ALBUM_RENDER_BATCH));
           } else if (albumsHasMore && !loadingAlbums && letterFilter === "All") {
             void loadAlbums(albumListType, { append: true });
           }
@@ -186,7 +238,7 @@ export function AlbumsView() {
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [hasMoreLocal, visibleAlbums.length, albumsHasMore, loadingAlbums, albumListType, loadAlbums, letterFilter, displayMode]);
+  }, [hasMoreLocal, displayAlbums.length, albumsHasMore, loadingAlbums, albumListType, loadAlbums, letterFilter, displayMode]);
 
   const queueAlbum = async (album: Album) => {
     const allTracks = useEmifyStore.getState().tracks;
@@ -243,16 +295,118 @@ export function AlbumsView() {
     ? visibleAlbums.length.toLocaleString()
     : `${displayedTotalAlbums.toLocaleString()}${albumsHasMore && totalAlbumCount <= visibleAlbums.length ? "+" : ""}`;
 
+  const activeAlbumQuickTab =
+    albumListType === "starred" || albumListType === "newest" || albumListType === "frequent"
+      ? albumListType
+      : "all";
+
   return (
-    <div className={`min-w-0 space-y-4 ${displayMode === "shelf" ? "pb-0" : "pb-8"}`}>
+    <div className={`@container min-w-0 space-y-4 ${displayMode === "shelf" ? "pb-0" : "pb-8"}`}>
       <SubpageToolbar
+        eyebrow="LIBRARY · ALBUMS"
         title="Albums"
         countLabel={toolbarCountLabel}
+        statsStrip={
+          <>
+            <span>{displayedTotalAlbums.toLocaleString()} Albums</span>
+            {genres.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{genres.length} Genres</span>
+              </>
+            )}
+            {!IS_GAMIFY_LITE && groupEditions && editionCountByAlbumId.size > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{editionCountByAlbumId.size} Multi-Edition</span>
+              </>
+            )}
+          </>
+        }
+        primaryActions={
+          <>
+            <button
+              type="button"
+              disabled={displayAlbums.length === 0}
+              onClick={() => {
+                if (displayAlbums.length === 0) return;
+                const pick = displayAlbums[Math.floor(Math.random() * displayAlbums.length)];
+                if (pick) void loadAlbumAndPlay(pick);
+              }}
+              className={SUBPAGE_PRIMARY_BTN_CLASS}
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span>Play Random</span>
+            </button>
+            <button
+              type="button"
+              disabled={tracks.length === 0}
+              onClick={() => {
+                if (tracks.length === 0) return;
+                const seed = tracks[Math.floor(Math.random() * tracks.length)];
+                if (seed) {
+                  void startRadio(seed, "Blend", { fallbackTracks: tracks, label: "Albums" });
+                }
+              }}
+              className={`${SUBPAGE_BTN_CLASS} disabled:opacity-45`}
+            >
+              <InfinityIcon className="h-3.5 w-3.5 text-violet-300" />
+              <span>Endless Queue</span>
+            </button>
+            {!IS_GAMIFY_LITE && (
+              <button
+                type="button"
+                data-testid="albums-group-editions-toggle"
+                onClick={() => {
+                  setGroupEditions((prev) => {
+                    const next = !prev;
+                    try {
+                      localStorage.setItem("emify_albums_group_editions_v1", String(next));
+                    } catch {
+                      // ignore
+                    }
+                    return next;
+                  });
+                }}
+                aria-pressed={groupEditions}
+                title="Collapse Deluxe, Remaster & multi-codec editions into one album card"
+                className={`${SUBPAGE_BTN_CLASS} ${
+                  groupEditions
+                    ? "border-violet-400/40 bg-violet-500/15 text-violet-200"
+                    : ""
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span className="hidden @xl:inline">Group Editions</span>
+              </button>
+            )}
+          </>
+        }
+        underlineTabs={[
+          { id: "all", label: "All Albums" },
+          { id: "starred", label: "Favorites" },
+          { id: "newest", label: "Recently Added" },
+          { id: "frequent", label: "Most Played" },
+        ]}
+        activeTabId={activeAlbumQuickTab}
+        onTabChange={(tabId) => {
+          const nextType: AlbumListType =
+            tabId === "all" ? "alphabeticalByName" : (tabId as AlbumListType);
+          void loadAlbums(nextType, { append: false });
+        }}
+        tabsAriaLabel="Album quick filters"
         searchValue={searchQuery}
         onSearchChange={setSearchQuery}
         searchPlaceholder="Search albums…"
         letterValue={letterFilter}
         onLetterChange={setLetterFilter}
+        letterTrailing={
+          loadingLetter ? (
+            <span className="ml-2 inline-flex shrink-0 items-center gap-1 text-[11px] text-violet-300">
+              <Loader2 className="h-3 w-3 animate-spin" /> Loading {letterFilter}…
+            </span>
+          ) : undefined
+        }
         headerActions={
           <>
             <button
@@ -267,7 +421,7 @@ export function AlbumsView() {
               className={`${SUBPAGE_BTN_CLASS} disabled:opacity-50`}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingAlbums ? "animate-spin text-violet-400" : ""}`} />
-              <span className="hidden sm:inline">Resync</span>
+              <span className="hidden @xl:inline">Resync</span>
             </button>
             <div className="flex h-8 items-center rounded-lg border border-white/[0.08] bg-white/[0.04] p-0.5">
               <button
@@ -307,20 +461,21 @@ export function AlbumsView() {
           </>
         }
         filters={
+          <select
+            aria-label="Sort albums"
+            value={albumListType}
+            onChange={(e) => void loadAlbums(e.target.value as AlbumListType, { append: false })}
+            className={SUBPAGE_SELECT_CLASS}
+          >
+            {FEISHIN_ALBUM_SORTS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        }
+        secondaryFilters={
           <>
-            <select
-              aria-label="Sort albums"
-              value={albumListType}
-              onChange={(e) => void loadAlbums(e.target.value as AlbumListType, { append: false })}
-              className={SUBPAGE_SELECT_CLASS}
-            >
-              {FEISHIN_ALBUM_SORTS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-
             <select
               aria-label="Filter albums by genre"
               value={albumListGenre ?? ""}
@@ -353,14 +508,9 @@ export function AlbumsView() {
               <option value="1990s">1990s</option>
               <option value="classic">80s &amp; Earlier</option>
             </select>
-
-            {loadingLetter && (
-              <span className="inline-flex h-8 shrink-0 items-center gap-1 text-[11px] text-violet-300">
-                <Loader2 className="h-3 w-3 animate-spin" /> Loading {letterFilter}…
-              </span>
-            )}
           </>
         }
+        activeSecondaryFilterCount={(albumListGenre ? 1 : 0) + (decadeFilter ? 1 : 0)}
       />
 
       {/* Empty / Loading State */}
@@ -375,7 +525,7 @@ export function AlbumsView() {
         </div>
       ) : displayMode === "shelf" ? (
         <AlbumCdShelf
-          albums={visibleAlbums}
+          albums={displayAlbums}
           onContextMenuAlbum={(album, x, y) => setAlbumMenu({ x, y, album })}
           onReachEnd={() => {
             if (albumsHasMore && !loadingAlbums && letterFilter === "All") {
@@ -384,8 +534,8 @@ export function AlbumsView() {
           }}
         />
       ) : displayMode === "grid" ? (
-        /* Feishin Clean Square Album Grid */
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+        /* Container-Aware Auto-Fill Square Album Grid */
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-4 @xl:grid-cols-[repeat(auto-fill,minmax(156px,1fr))]">
           {renderedAlbums.map((album) => (
             <div
               key={album.id}
@@ -406,6 +556,15 @@ export function AlbumsView() {
                   decoding="async"
                   className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
                 />
+                {!IS_GAMIFY_LITE && (editionCountByAlbumId.get(album.id) ?? 0) > 1 && (
+                  <span
+                    data-testid="album-editions-badge"
+                    className="pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-violet-300/35 bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-violet-200 backdrop-blur-md"
+                  >
+                    <Layers className="h-2.5 w-2.5" />
+                    {editionCountByAlbumId.get(album.id)} Editions
+                  </span>
+                )}
                 <button
                   type="button"
                   data-touch-target="inline"
@@ -415,34 +574,11 @@ export function AlbumsView() {
                     const r = e.currentTarget.getBoundingClientRect();
                     setAlbumMenu({ x: r.right, y: r.bottom + 4, album });
                   }}
-                  className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
+                  className="absolute right-2 top-2 flex h-7 w-7 shrink-0 aspect-square items-center justify-center rounded-full bg-black/60 text-zinc-200 opacity-0 backdrop-blur-md transition hover:bg-black/85 group-hover:opacity-100"
                 >
-                  <MoreVertical className="h-3.5 w-3.5" />
+                  <MoreHorizontal className="h-3.5 w-3.5" />
                 </button>
-                <div className="absolute inset-x-0 bottom-0 flex items-center justify-end gap-1.5 bg-gradient-to-t from-black/75 via-black/30 to-transparent p-2 opacity-0 transition group-hover:opacity-100">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void shareAlbum(album);
-                    }}
-                    title="Share Album"
-                    aria-label={`Share ${album.name}`}
-                    className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-zinc-100 backdrop-blur-md transition hover:bg-violet-500 hover:text-white"
-                  >
-                    <Share2 className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      queueAlbum(album);
-                    }}
-                    title="Add Album to Queue"
-                    className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-zinc-100 backdrop-blur-md transition hover:bg-white/20"
-                  >
-                    <ListPlus className="h-3.5 w-3.5" />
-                  </button>
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-black/70 via-black/25 to-transparent p-2 opacity-0 transition group-hover:opacity-100">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -450,7 +586,8 @@ export function AlbumsView() {
                       void loadAlbumAndPlay(album);
                     }}
                     title="Play Album"
-                    className="flex h-9 w-9 items-center justify-center rounded-full bg-violet-500 text-white shadow-lg transition hover:bg-violet-400"
+                    aria-label={`Play ${album.name}`}
+                    className="pointer-events-auto flex h-9 w-9 shrink-0 aspect-square items-center justify-center rounded-full bg-violet-500 text-white shadow-lg transition hover:scale-105 hover:bg-violet-400"
                   >
                     <Play className="ml-0.5 h-4 w-4 fill-current" />
                   </button>
@@ -517,6 +654,15 @@ export function AlbumsView() {
                       <span className="truncate font-medium text-zinc-100 group-hover:text-white">
                         {album.name}
                       </span>
+                      {!IS_GAMIFY_LITE && (editionCountByAlbumId.get(album.id) ?? 0) > 1 && (
+                        <span
+                          data-testid="album-editions-badge"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-violet-300/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200"
+                        >
+                          <Layers className="h-2.5 w-2.5" />
+                          {editionCountByAlbumId.get(album.id)} Editions
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="px-3 py-2">
@@ -585,7 +731,7 @@ export function AlbumsView() {
                         }}
                         className="rounded p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
                       >
-                        <MoreVertical className="h-3.5 w-3.5" />
+                        <MoreHorizontal className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </td>
@@ -608,7 +754,7 @@ export function AlbumsView() {
             <button
               type="button"
               onClick={() =>
-                setRenderCount((c) => Math.min(visibleAlbums.length, c + ALBUM_RENDER_BATCH))
+                setRenderCount((c) => Math.min(displayAlbums.length, c + ALBUM_RENDER_BATCH))
               }
               className="rounded-md px-3 py-1 text-[11px] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
             >

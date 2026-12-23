@@ -7,6 +7,7 @@ import {
   Compass,
   Disc3,
   Download,
+  Fingerprint,
   Heart,
   Info,
   ListEnd,
@@ -19,11 +20,17 @@ import {
   Share2,
   Star,
   Tag,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Users,
   Wrench,
 } from "lucide-react";
 import { TagEditorModal } from "./TagEditorModal";
+import { QuickPicardModal } from "./QuickPicardModal";
+import { usePluginEnabled } from "./PluginSlotRenderer";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
 import {
   createLocalPlaylist,
   getLocalPlaylistsAccountKey,
@@ -33,7 +40,6 @@ import {
   updateLocalPlaylist,
   type LocalPlaylist,
 } from "../lib/localPlaylists";
-import { generateTunableRadio } from "../lib/radioEngine";
 import {
   isDontRecommendArtist,
   isDontRecommendTrack,
@@ -54,6 +60,7 @@ export interface ContextMenuState {
   contextList?: Track[];
   playlistId?: string;
   queueIndex?: number;
+  fromQueue?: boolean;
   onNavigate?: () => void;
   onSelectMultiple?: () => void;
 }
@@ -117,10 +124,8 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
   const openTrackInspector = useEmifyStore((s) => s.openTrackInspector);
   const openShareModal = useEmifyStore((s) => s.openShareModal);
   const setActiveTab = useEmifyStore((s) => s.setActiveTab);
-  const allTracks = useEmifyStore((s) => s.tracks);
   const serverConfig = useEmifyStore((s) => s.serverConfig);
   const companionUrl = serverConfig.companionUrl;
-  const companionConnected = useEmifyStore((s) => s.companionConnected);
   const createJamSession = useEmifyStore((s) => s.createJamSession);
 
   const accountKey = getLocalPlaylistsAccountKey(serverConfig);
@@ -132,6 +137,8 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
   );
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [tagEditorTracks, setTagEditorTracks] = useState<Track[] | null>(null);
+  const [quickPicardTrack, setQuickPicardTrack] = useState<Track | null>(null);
+  const picardPluginEnabled = usePluginEnabled(PICARD_TAGGER_PLUGIN_ID);
   const [isMobile, setIsMobile] = useState(isTouchSheetViewport);
   const [sheetDragY, setSheetDragY] = useState(0);
   const [sheetDragging, setSheetDragging] = useState(false);
@@ -233,9 +240,22 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
   }, [state, onClose]);
 
   if (!state || state.tracks.length === 0) {
-    return tagEditorTracks ? (
-      <TagEditorModal tracks={tagEditorTracks} onClose={() => setTagEditorTracks(null)} />
-    ) : null;
+    return (
+      <>
+        {tagEditorTracks ? (
+          <TagEditorModal tracks={tagEditorTracks} onClose={() => setTagEditorTracks(null)} />
+        ) : null}
+        {!IS_GAMIFY_LITE && picardPluginEnabled && quickPicardTrack ? (
+          <QuickPicardModal
+            open
+            onClose={() => setQuickPicardTrack(null)}
+            mode="track"
+            track={quickPicardTrack}
+            tracks={[quickPicardTrack]}
+          />
+        ) : null}
+      </>
+    );
   }
 
   const tracks = state.tracks;
@@ -273,20 +293,10 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
     onClose();
   };
 
-  const handleStartRadio = async () => {
+  const handleStartRadio = () => {
     if (isBatch) return;
     onClose();
-    const res = await generateTunableRadio(
-      primary,
-      "Blend",
-      allTracks,
-      companionUrl,
-      companionConnected
-    );
-    if (res.tracks.length > 0) {
-      playTrack(res.tracks[0], res.tracks);
-      notify(`Started ${primary.title} Radio (${res.tracks.length} tracks)`);
-    }
+    useEmifyStore.getState().startRadio(primary, "Blend");
   };
 
   const handleQueueAdventure = () => {
@@ -325,6 +335,18 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
         addToQueue(t);
       }
     }
+    onClose();
+  };
+
+  const handleQuickSteer = (direction: "more" | "less") => {
+    if (IS_GAMIFY_LITE || isBatch) return;
+    useEmifyStore.getState().quickSteerQueueTrack(primary, direction);
+    notify(
+      direction === "more"
+        ? `More like "${primary.title}" — steered upcoming queue`
+        : `Less like "${primary.title}" — softly steered upcoming queue`,
+      { tone: direction === "more" ? "success" : "default" }
+    );
     onClose();
   };
 
@@ -544,6 +566,34 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
         </div>
       </div>
 
+      {!IS_GAMIFY_LITE && !isBatch && Boolean(state.fromQueue) && (
+        <div
+          data-testid="context-menu-flow-steer"
+          className="grid grid-cols-2 gap-1.5 px-2 pb-1.5"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="context-menu-steer-more"
+            onClick={() => handleQuickSteer("more")}
+            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition hover:border-emerald-400/45 hover:bg-emerald-500/20 hover:text-white xl:min-h-[34px]"
+          >
+            <ThumbsUp className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">More like this</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="context-menu-steer-less"
+            onClick={() => handleQuickSteer("less")}
+            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-amber-400/25 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:border-amber-400/45 hover:bg-amber-500/20 hover:text-white xl:min-h-[34px]"
+          >
+            <ThumbsDown className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Less like this</span>
+          </button>
+        </div>
+      )}
+
       {isInQueue && (
         <button
           type="button"
@@ -710,6 +760,22 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
             <Info className="h-3.5 w-3.5 text-violet-300" />
             <span>Track Info &amp; DSP…</span>
           </button>
+
+          {!IS_GAMIFY_LITE && picardPluginEnabled && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="track-ctx-quick-picard"
+              onClick={() => {
+                setQuickPicardTrack(primary);
+                onClose();
+              }}
+              className={itemClass}
+            >
+              <Fingerprint className="h-3.5 w-3.5 text-emerald-300" />
+              <span>Quick Picard / Fingerprint Fix</span>
+            </button>
+          )}
         </>
       )}
 
@@ -1022,9 +1088,22 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
     menuContent
   );
 
-  const modal = tagEditorTracks ? (
-    <TagEditorModal tracks={tagEditorTracks} onClose={() => setTagEditorTracks(null)} />
-  ) : null;
+  const modal = (
+    <>
+      {tagEditorTracks ? (
+        <TagEditorModal tracks={tagEditorTracks} onClose={() => setTagEditorTracks(null)} />
+      ) : null}
+      {!IS_GAMIFY_LITE && picardPluginEnabled && quickPicardTrack ? (
+        <QuickPicardModal
+          open
+          onClose={() => setQuickPicardTrack(null)}
+          mode="track"
+          track={quickPicardTrack}
+          tracks={[quickPicardTrack]}
+        />
+      ) : null}
+    </>
+  );
 
   if (typeof document !== "undefined") {
     return (

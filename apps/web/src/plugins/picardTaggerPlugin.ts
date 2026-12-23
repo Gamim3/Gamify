@@ -82,9 +82,10 @@ export function detectSplitAlbums(albums: Album[], tracks: Track[]): SplitAlbumG
     );
     if (groupAlbums.length < 2 || distinctArtists.length < 2) continue;
 
-    // Collect tracks belonging to any of the split album IDs (fallback to normalized album name)
+    // Collect tracks belonging to any of the split album IDs (fallback to normalized album name + matching artist)
     const seenTrackIds = new Set<string>();
     const groupTracks: Track[] = [];
+    const groupArtistsLower = new Set(distinctArtists.map((a) => a.toLowerCase()));
     for (const alb of groupAlbums) {
       for (const tr of tracksByAlbumId.get(alb.id) ?? []) {
         if (!seenTrackIds.has(tr.id)) {
@@ -95,19 +96,32 @@ export function detectSplitAlbums(albums: Album[], tracks: Track[]): SplitAlbumG
     }
     if (groupTracks.length === 0) {
       for (const tr of tracksByAlbumKey.get(normKey) ?? []) {
-        if (!seenTrackIds.has(tr.id)) {
+        const trAA = (tr.albumArtist || tr.artist || "").trim().toLowerCase();
+        const trArt = (tr.artist || "").trim().toLowerCase();
+        if (
+          !seenTrackIds.has(tr.id) &&
+          (groupArtistsLower.has(trAA) || groupArtistsLower.has(trArt))
+        ) {
           seenTrackIds.add(tr.id);
           groupTracks.push(tr);
         }
       }
     }
 
-    // Suggest unified ALBUMARTIST: dominant primary artist if >= 50%, otherwise "Various Artists"
+    // Suggest unified ALBUMARTIST: dominant primary artist if strictly > 50% (or shared across >= 2 sub-albums),
+    // otherwise "Various Artists" (prevents 1-vs-1 ties between unrelated artists like Utsu-P vs JR JR from picking JR JR!).
+    const subAlbumPrimaryCounts = new Map<string, number>();
+    for (const alb of groupAlbums) {
+      const prim = extractPrimaryArtistName(alb.artist || "").toLowerCase();
+      if (prim) {
+        subAlbumPrimaryCounts.set(prim, (subAlbumPrimaryCounts.get(prim) ?? 0) + 1);
+      }
+    }
     const artistSources =
       groupTracks.length > 0
-        ? groupTracks.map((t) => extractPrimaryArtistName(t.artist || ""))
+        ? groupTracks.map((t) => extractPrimaryArtistName(t.albumArtist || t.artist || ""))
         : distinctArtists.map((a) => extractPrimaryArtistName(a));
-    const counts = new Map<string, { count: number; label: string }>();
+    const counts = new Map<string, { count: number; label: string; key: string }>();
     for (const name of artistSources) {
       if (!name) continue;
       const k = name.toLowerCase();
@@ -115,7 +129,7 @@ export function detectSplitAlbums(albums: Album[], tracks: Track[]): SplitAlbumG
       if (prev) {
         prev.count += 1;
       } else {
-        counts.set(k, { count: 1, label: name });
+        counts.set(k, { count: 1, label: name, key: k });
       }
     }
 
@@ -123,8 +137,10 @@ export function detectSplitAlbums(albums: Album[], tracks: Track[]): SplitAlbumG
     let suggestedCompilation = true;
     const total = Math.max(1, artistSources.filter(Boolean).length);
     const ranked = Array.from(counts.values()).sort((a, b) => b.count - a.count);
-    if (ranked[0] && ranked[0].count * 2 >= total) {
-      suggestedAlbumArtist = ranked[0].label;
+    const top = ranked[0];
+    const sharedAcrossSubAlbums = top ? (subAlbumPrimaryCounts.get(top.key) ?? 0) >= 2 : false;
+    if (top && (top.count * 2 > total || (top.count * 2 >= total && sharedAcrossSubAlbums))) {
+      suggestedAlbumArtist = top.label;
       suggestedCompilation = suggestedAlbumArtist.toLowerCase() === "various artists";
     }
 

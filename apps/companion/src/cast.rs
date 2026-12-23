@@ -427,14 +427,56 @@ async fn resolve_and_validate_cast_host(host: &str, port: u16) -> Result<Vec<Soc
     Ok(addrs)
 }
 
-async fn validate_cast_url_dns(raw: &str) -> Result<Url, String> {
+const MAX_CAST_XML_BYTES: usize = 256 * 1024;
+
+async fn read_bounded_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("Cast response exceeds {max_bytes} bytes limit"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading cast response: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Cast response exceeds {max_bytes} bytes limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn build_pinned_cast_client(
+    url: &Url,
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(timeout);
+    if let Some(url::Host::Domain(domain)) = url.host() {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build pinned cast HTTP client: {e}"))
+}
+
+async fn validate_cast_url_dns(raw: &str) -> Result<(Url, Vec<SocketAddr>), String> {
     let parsed = validate_cast_url(raw)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "Cast URL must contain a host".to_string())?;
     let port = parsed.port_or_known_default().unwrap_or(80);
-    resolve_and_validate_cast_host(host, port).await?;
-    Ok(parsed)
+    let addrs = resolve_and_validate_cast_host(host, port).await?;
+    Ok((parsed, addrs))
 }
 
 fn validate_cast_url(raw: &str) -> Result<Url, String> {
@@ -1297,18 +1339,17 @@ impl CastManager {
 
         let mut results = Vec::new();
         for loc in locations {
-            let Ok(validated_loc) = validate_cast_url_dns(&loc).await else {
+            let Ok((validated_loc, addrs)) = validate_cast_url_dns(&loc).await else {
                 continue;
             };
-            if let Ok(resp) = self
-                .cast_http
-                .get(validated_loc)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-            {
+            let Ok(client) =
+                build_pinned_cast_client(&validated_loc, &addrs, Duration::from_secs(3))
+            else {
+                continue;
+            };
+            if let Ok(resp) = client.get(validated_loc).send().await {
                 if resp.status().is_success() {
-                    if let Ok(xml) = resp.text().await {
+                    if let Ok(xml) = read_bounded_text(resp, MAX_CAST_XML_BYTES).await {
                         if let Ok((target, dlna_services)) = parse_dlna_description(&xml, &loc) {
                             results.push(CastEndpointRecord {
                                 target,
@@ -1356,10 +1397,10 @@ impl CastManager {
 
         match req.protocol {
             CastProtocol::Chromecast => {
-                resolve_and_validate_cast_host(&host, port).await?;
+                let addrs = resolve_and_validate_cast_host(&host, port).await?;
                 let probe = tokio::time::timeout(
                     Duration::from_secs(2),
-                    TcpStream::connect((host.as_str(), port)),
+                    TcpStream::connect(addrs.as_slice()),
                 )
                 .await;
                 if !matches!(probe, Ok(Ok(_))) {
@@ -1368,15 +1409,10 @@ impl CastManager {
             }
             CastProtocol::AirPlay => {
                 let probe_url = format!("http://{host}:{port}/server-info");
-                let validated = validate_cast_url_dns(&probe_url).await?;
-                if self
-                    .cast_http
-                    .get(validated)
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .is_err()
-                {
+                let (validated, addrs) = validate_cast_url_dns(&probe_url).await?;
+                let client =
+                    build_pinned_cast_client(&validated, &addrs, Duration::from_secs(2))?;
+                if client.get(validated).send().await.is_err() {
                     debug!("Manual AirPlay {host}:{port} not currently reachable during probe");
                 }
             }
@@ -1411,16 +1447,15 @@ impl CastManager {
                 }
 
                 for url in candidate_urls {
-                    let validated_url = validate_cast_url_dns(url.as_str()).await?;
-                    if let Ok(resp) = self
-                        .cast_http
-                        .get(validated_url.clone())
-                        .timeout(Duration::from_secs(2))
-                        .send()
-                        .await
-                    {
+                    let (validated_url, addrs) = validate_cast_url_dns(url.as_str()).await?;
+                    let client = build_pinned_cast_client(
+                        &validated_url,
+                        &addrs,
+                        Duration::from_secs(2),
+                    )?;
+                    if let Ok(resp) = client.get(validated_url.clone()).send().await {
                         if resp.status().is_success() {
-                            if let Ok(xml) = resp.text().await {
+                            if let Ok(xml) = read_bounded_text(resp, MAX_CAST_XML_BYTES).await {
                                 match parse_dlna_description(&xml, validated_url.as_str()) {
                                     Ok((parsed_t, svcs)) => {
                                         if req.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -1666,11 +1701,11 @@ impl CastManager {
         position_ms: Option<u64>,
         volume: Option<u8>,
     ) -> Result<(Option<String>, Option<i64>), String> {
-        resolve_and_validate_cast_host(&record.target.host, record.target.port).await?;
+        let addrs = resolve_and_validate_cast_host(&record.target.host, record.target.port).await?;
         let addr_label = format!("{}:{}", record.target.host, record.target.port);
         let tcp = tokio::time::timeout(
             Duration::from_secs(4),
-            TcpStream::connect((record.target.host.as_str(), record.target.port)),
+            TcpStream::connect(addrs.as_slice()),
         )
         .await
         .map_err(|_| format!("Timed out connecting to Chromecast at {addr_label}"))?
@@ -2136,18 +2171,17 @@ impl CastManager {
             }
         };
 
-        let validated_url = validate_cast_url_dns(&endpoint).await?;
+        let (validated_url, addrs) = validate_cast_url_dns(&endpoint).await?;
         if !same_cast_origin(&validated_url, expected_host, expected_port) {
             return Err(format!(
                 "AirPlay endpoint '{validated_url}' does not match target origin {expected_host}:{expected_port}"
             ));
         }
 
-        let mut req = self
-            .cast_http
+        let client = build_pinned_cast_client(&validated_url, &addrs, Duration::from_secs(5))?;
+        let mut req = client
             .post(validated_url)
-            .header(header::USER_AGENT, "MediaControl/1.0")
-            .timeout(Duration::from_secs(5));
+            .header(header::USER_AGENT, "MediaControl/1.0");
         if let Some(ct) = content_type {
             req = req.header(header::CONTENT_TYPE, ct);
         }
@@ -2176,7 +2210,7 @@ impl CastManager {
         action: &str,
         body_xml: &str,
     ) -> Result<String, String> {
-        let validated_url = validate_cast_url_dns(control_url).await?;
+        let (validated_url, addrs) = validate_cast_url_dns(control_url).await?;
         if !same_cast_origin(&validated_url, expected_host, expected_port) {
             return Err(format!(
                 "DLNA SOAP controlURL '{validated_url}' does not match target origin {expected_host}:{expected_port}"
@@ -2185,13 +2219,12 @@ impl CastManager {
         let envelope = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>{body_xml}</s:Body></s:Envelope>"
         );
-        let resp = self
-            .cast_http
+        let client = build_pinned_cast_client(&validated_url, &addrs, Duration::from_secs(5))?;
+        let resp = client
             .post(validated_url)
             .header(header::CONTENT_TYPE, "text/xml; charset=\"utf-8\"")
             .header("SOAPACTION", format!("\"{service_urn}#{action}\""))
             .body(envelope)
-            .timeout(Duration::from_secs(5))
             .send()
             .await
             .map_err(|e| format!("DLNA SOAP request failed: {e}"))?;
@@ -2200,7 +2233,9 @@ impl CastManager {
         if !status.is_success() {
             return Err(format!("DLNA SOAP {action} returned HTTP {status}"));
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_bounded_text(resp, MAX_CAST_XML_BYTES)
+            .await
+            .unwrap_or_default();
         Ok(text)
     }
 
@@ -2363,7 +2398,8 @@ pub async fn scan_cast_targets(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<CastTargetsResponse>, (StatusCode, String)> {
-    state.auth.verify_navidrome_user(&headers).await?;
+    // M6: Gate LAN cast scanning behind mutating/admin access control.
+    state.auth.verify_mutating_access(&headers).await?;
     Ok(Json(state.cast.scan().await))
 }
 
@@ -2372,7 +2408,8 @@ pub async fn add_manual_cast_target(
     headers: HeaderMap,
     Json(req): Json<ManualCastTargetRequest>,
 ) -> Result<(StatusCode, Json<CastTarget>), (StatusCode, String)> {
-    state.auth.verify_navidrome_user(&headers).await?;
+    // M6: Gate manual cast target registration behind mutating/admin access control.
+    state.auth.verify_mutating_access(&headers).await?;
     let target = state
         .cast
         .register_manual(req)

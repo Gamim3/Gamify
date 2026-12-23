@@ -19,7 +19,7 @@ data class ResolvedQueue(
 )
 
 /**
- * Builds the Spotify / YouTube Music-grade Android Auto browse tree, handles pagination,
+ * Builds the Android Auto browse tree, handles pagination,
  * grouped Home & Search sections, context queue caching, and instant-play Mix/Shuffle actions.
  *
  * Core logic operates on pure Kotlin [AutoBrowseItem] models so it can be unit-tested on any JVM,
@@ -126,6 +126,20 @@ class AutoBrowseTree(
             return buildDownloadsItems(creds)
         }
 
+        if (parentId == LIB_DRIVE_RADIO) {
+            return if (creds != null || offlineStore?.hasOfflineTracks() == true) {
+                buildDriveRadioItems()
+            } else {
+                listOf(
+                    infoPlaceholder(
+                        id = "signin_prompt",
+                        title = "Sign in on Gamify",
+                        subtitle = "Open Gamify on your phone to connect your Navidrome library"
+                    )
+                )
+            }
+        }
+
         if (creds == null) {
             if (parentId == TAB_LIBRARY && offlineStore?.hasOfflineTracks() == true) {
                 return buildLibraryHubItems()
@@ -153,6 +167,7 @@ class AutoBrowseTree(
             parentId == LIB_NEWEST -> buildAlbumsItems(creds, "newest", 40)
             parentId == LIB_FREQUENT -> buildAlbumsItems(creds, "frequent", 40)
             parentId == LIB_DOWNLOADS -> buildDownloadsItems(creds)
+            parentId == LIB_DRIVE_RADIO -> buildDriveRadioItems()
             parentId.startsWith(PREFIX_ALBUM) -> buildAlbumTracksItems(creds, parentId.removePrefix(PREFIX_ALBUM))
             parentId.startsWith(PREFIX_PLAYLIST) -> buildPlaylistTracksItems(creds, parentId.removePrefix(PREFIX_PLAYLIST))
             parentId.startsWith(PREFIX_ARTIST) -> buildArtistDetailItems(creds, parentId.removePrefix(PREFIX_ARTIST))
@@ -167,6 +182,7 @@ class AutoBrowseTree(
     fun getItemModel(mediaId: String, creds: NavCreds?): AutoBrowseItem? {
         if (mediaId == ROOT_ID) return buildRootBrowseItem(false)
         if (mediaId == RECENT_ROOT_ID) return buildRootBrowseItem(true)
+        if (mediaId == LIB_DRIVE_RADIO) return buildDriveRadioCategoryItem()
         getTopLevelTabModels().firstOrNull { it.mediaId == mediaId }?.let { return it }
         browseItemCache[mediaId]?.let { return it }
 
@@ -261,6 +277,64 @@ class AutoBrowseTree(
                 if (randomSongs.isEmpty()) null
                 else ResolvedBrowseQueue(songsToBrowseItems(creds, randomSongs), startIndex = 0, enableShuffle = true)
             }
+            mediaId == ACTION_DRIVE_COMMUTE -> {
+                val (starred, _) = client.getStarred(creds)
+                val fill = client.getRandomSongs(creds, 25)
+                val combined = spaceDriveSongsByArtist(
+                    (starred.shuffled() + fill).distinctBy { it.id }.ifEmpty {
+                        offlineStore?.listOfflineSongs().orEmpty().shuffled()
+                    },
+                    limit = 25
+                )
+                if (combined.isEmpty()) null
+                else ResolvedBrowseQueue(songsToBrowseItems(creds, combined), startIndex = 0, enableShuffle = false)
+            }
+            mediaId == ACTION_DRIVE_HIGHWAY -> {
+                val pool = client.getRandomSongs(creds, 40).ifEmpty {
+                    offlineStore?.listOfflineSongs().orEmpty().shuffled()
+                }
+                val spaced = spaceDriveSongsByArtist(pool, limit = 35)
+                if (spaced.isEmpty()) null
+                else ResolvedBrowseQueue(songsToBrowseItems(creds, spaced), startIndex = 0, enableShuffle = false)
+            }
+            mediaId == ACTION_DRIVE_LATE_NIGHT -> {
+                val pool = client.getRandomSongs(creds, 45).ifEmpty {
+                    offlineStore?.listOfflineSongs().orEmpty().shuffled()
+                }
+                val calmFirst = pool.sortedByDescending { song ->
+                    val g = song.genre.lowercase()
+                    when {
+                        g.contains("ambient") || g.contains("chill") || g.contains("acoustic") ||
+                            g.contains("lo-fi") || g.contains("lofi") || g.contains("jazz") ||
+                            g.contains("classical") || g.contains("folk") || g.contains("piano") -> 2
+                        g.contains("metal") || g.contains("hardcore") || g.contains("punk") ||
+                            g.contains("dubstep") || g.contains("hardstyle") -> 0
+                        else -> 1
+                    }
+                }
+                val spaced = spaceDriveSongsByArtist(calmFirst, limit = 30)
+                if (spaced.isEmpty()) null
+                else ResolvedBrowseQueue(songsToBrowseItems(creds, spaced), startIndex = 0, enableShuffle = false)
+            }
+            mediaId == ACTION_DRIVE_ROAD_TRIP -> {
+                val (starred, _) = client.getStarred(creds)
+                val discovery = client.getRandomSongs(creds, 35)
+                val anchors = starred.shuffled()
+                val fresh = discovery.filter { s -> anchors.none { it.id == s.id } }
+                val interleaved = ArrayList<AutoSong>(40)
+                val maxLen = maxOf(anchors.size, fresh.size)
+                for (i in 0 until maxLen) {
+                    if (i < anchors.size) interleaved.add(anchors[i])
+                    if (i < fresh.size) interleaved.add(fresh[i])
+                    if (interleaved.size >= 50) break
+                }
+                val source = interleaved.ifEmpty {
+                    offlineStore?.listOfflineSongs().orEmpty().shuffled()
+                }
+                val spaced = spaceDriveSongsByArtist(source, limit = 40)
+                if (spaced.isEmpty()) null
+                else ResolvedBrowseQueue(songsToBrowseItems(creds, spaced), startIndex = 0, enableShuffle = false)
+            }
             mediaId.startsWith(ACTION_SHUFFLE_ALBUM) -> {
                 val albumId = mediaId.removePrefix(ACTION_SHUFFLE_ALBUM)
                 val songs = client.getAlbumSongs(creds, albumId).shuffled()
@@ -317,7 +391,7 @@ class AutoBrowseTree(
         // Always prefer locally downloaded offline audio file when available (zero signal & zero cellular data)
         val localUri = offlineStore?.getLocalFileUri(song.id)
         val streamUrl = localUri ?: creds?.let { client.buildStreamUrl(it, song.id) }
-        val coverUrl = creds?.let { client.buildCoverArtUrl(it, song.coverArt, size = 512) }
+        val coverUrl = creds?.let { GamifyArtworkContentProvider.buildUri(packageName, song.coverArt, size = 512) }
             ?: resourceUriString("ic_auto_download")
         val mediaId = "$PREFIX_TRACK${song.id}"
         val item = AutoBrowseItem(
@@ -471,6 +545,7 @@ class AutoBrowseTree(
                 groupTitle = "Quick Mixes"
             )
         )
+        out.add(buildDriveRadioCategoryItem(groupTitle = "Quick Mixes"))
 
         // 2. Recently Played
         val recent = client.getAlbumList(creds, "recent", size = 8)
@@ -551,6 +626,73 @@ class AutoBrowseTree(
         }
         if (albums.isNotEmpty()) {
             albums.forEach { out.add(albumToBrowseItem(creds, it, groupTitle = "Starred Albums")) }
+        }
+        return out
+    }
+
+    private fun buildDriveRadioCategoryItem(groupTitle: String? = null): AutoBrowseItem =
+        browsableCategoryItem(
+            id = LIB_DRIVE_RADIO,
+            title = "Drive Radio",
+            subtitle = "Trip-aware mixes for the road",
+            iconResName = "ic_auto_radio",
+            childBrowsableStyle = STYLE_LIST,
+            groupTitle = groupTitle
+        )
+
+    private fun buildDriveRadioItems(): List<AutoBrowseItem> = listOf(
+        playableActionItem(
+            id = ACTION_DRIVE_COMMUTE,
+            title = "Quick Commute",
+            subtitle = "15–30 min • High-familiarity hits",
+            iconResName = "ic_auto_radio",
+            groupTitle = "Drive Radio"
+        ),
+        playableActionItem(
+            id = ACTION_DRIVE_HIGHWAY,
+            title = "Highway Cruise",
+            subtitle = "45–90 min • Smooth energy arc & harmonic flow",
+            iconResName = "ic_auto_radio",
+            groupTitle = "Drive Radio"
+        ),
+        playableActionItem(
+            id = ACTION_DRIVE_LATE_NIGHT,
+            title = "Late-Night Drive",
+            subtitle = "Calm, even loudness for night driving",
+            iconResName = "ic_auto_radio",
+            groupTitle = "Drive Radio"
+        ),
+        playableActionItem(
+            id = ACTION_DRIVE_ROAD_TRIP,
+            title = "Road Trip Mix",
+            subtitle = "Balanced discovery & sing-along anchors",
+            iconResName = "ic_auto_radio",
+            groupTitle = "Drive Radio"
+        )
+    )
+
+    private fun spaceDriveSongsByArtist(songs: List<AutoSong>, limit: Int, spacing: Int = 3): List<AutoSong> {
+        if (songs.isEmpty()) return emptyList()
+        val remaining = songs.distinctBy { it.id }.toMutableList()
+        val out = ArrayList<AutoSong>(minOf(limit, remaining.size))
+        val recentArtists = ArrayList<String>()
+        while (out.size < limit && remaining.isNotEmpty()) {
+            var chosenIdx = -1
+            for (win in minOf(spacing, recentArtists.size) downTo 0) {
+                val blocked = if (win > 0) recentArtists.takeLast(win).toSet() else emptySet()
+                val idx = remaining.indexOfFirst { s ->
+                    val key = s.artist.trim().lowercase()
+                    win == 0 || key.isBlank() || key !in blocked
+                }
+                if (idx >= 0) {
+                    chosenIdx = idx
+                    break
+                }
+            }
+            val picked = remaining.removeAt(if (chosenIdx >= 0) chosenIdx else 0)
+            out.add(picked)
+            val key = picked.artist.trim().lowercase()
+            if (key.isNotBlank()) recentArtists.add(key)
         }
         return out
     }
@@ -696,7 +838,7 @@ class AutoBrowseTree(
         album: AutoAlbum,
         groupTitle: String? = null
     ): AutoBrowseItem {
-        val coverUrl = client.buildCoverArtUrl(creds, album.coverArt, size = 512)
+        val coverUrl = GamifyArtworkContentProvider.buildUri(packageName, album.coverArt, size = 512)
         val subtitle = if (album.year > 0) "${album.artist} • ${album.year}" else album.artist
         val mediaId = "$PREFIX_ALBUM${album.id}"
         val item = AutoBrowseItem(
@@ -722,7 +864,7 @@ class AutoBrowseTree(
         groupTitle: String? = null
     ): AutoBrowseItem {
         artistNameById[artist.id] = artist.name
-        val coverUrl = client.buildCoverArtUrl(creds, artist.coverArt, size = 512)
+        val coverUrl = GamifyArtworkContentProvider.buildUri(packageName, artist.coverArt, size = 512)
         val subtitle = if (artist.albumCount == 1) "1 album" else "${artist.albumCount} albums"
         val mediaId = "$PREFIX_ARTIST${artist.id}"
         val item = AutoBrowseItem(
@@ -746,7 +888,7 @@ class AutoBrowseTree(
         playlist: AutoPlaylist,
         groupTitle: String? = null
     ): AutoBrowseItem {
-        val coverUrl = client.buildCoverArtUrl(creds, playlist.coverArt, size = 512)
+        val coverUrl = GamifyArtworkContentProvider.buildUri(packageName, playlist.coverArt, size = 512)
         val subtitle = buildString {
             append(if (playlist.songCount == 1) "1 track" else "${playlist.songCount} tracks")
             if (playlist.durationSec >= 60) {
@@ -830,18 +972,24 @@ class AutoBrowseTree(
         title: String,
         subtitle: String,
         iconResName: String,
-        childBrowsableStyle: Int
-    ): AutoBrowseItem = AutoBrowseItem(
-        mediaId = id,
-        title = title,
-        subtitle = subtitle,
-        artworkUri = resourceUriString(iconResName),
-        isBrowsable = true,
-        isPlayable = false,
-        mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
-        browsableStyle = childBrowsableStyle,
-        playableStyle = STYLE_LIST
-    )
+        childBrowsableStyle: Int,
+        groupTitle: String? = null
+    ): AutoBrowseItem {
+        val item = AutoBrowseItem(
+            mediaId = id,
+            title = title,
+            subtitle = subtitle,
+            artworkUri = resourceUriString(iconResName),
+            isBrowsable = true,
+            isPlayable = false,
+            mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+            browsableStyle = childBrowsableStyle,
+            playableStyle = STYLE_LIST,
+            groupTitle = groupTitle
+        )
+        browseItemCache[id] = item
+        return item
+    }
 
     private fun infoPlaceholder(id: String, title: String, subtitle: String): AutoBrowseItem =
         AutoBrowseItem(
@@ -871,6 +1019,7 @@ class AutoBrowseTree(
         const val LIB_GENRES = "library_genres"
         const val LIB_NEWEST = "library_newest"
         const val LIB_FREQUENT = "library_frequent"
+        const val LIB_DRIVE_RADIO = "library_drive_radio"
 
         const val PREFIX_ALBUM = "album:"
         const val PREFIX_PLAYLIST = "playlist:"
@@ -886,6 +1035,10 @@ class AutoBrowseTree(
         const val ACTION_SHUFFLE_PLAYLIST = "action:shuffle_playlist:"
         const val ACTION_ARTIST_TOP = "action:artist_top:"
         const val ACTION_SHUFFLE_GENRE = "action:shuffle_genre:"
+        const val ACTION_DRIVE_COMMUTE = "action:drive_commute"
+        const val ACTION_DRIVE_HIGHWAY = "action:drive_highway"
+        const val ACTION_DRIVE_LATE_NIGHT = "action:drive_late_night"
+        const val ACTION_DRIVE_ROAD_TRIP = "action:drive_road_trip"
 
         const val EXTRA_COVER_ART_ID = "dev.emify.client.EXTRA_COVER_ART_ID"
         const val EXTRA_DURATION_SEC = "dev.emify.client.EXTRA_DURATION_SEC"

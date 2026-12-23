@@ -67,8 +67,7 @@ object DeepLinkContract {
     }
 
     /**
-     * Extracts the first HTTP(S) URL from Android `ACTION_SEND` shared text
-     * (e.g. YouTube, Bandcamp, SoundCloud share text) for Yubal ingest.
+     * Extracts the first HTTP(S) URL from Android `ACTION_SEND` shared text.
      */
     fun extractSharedHttpUrl(sharedText: String?): String? {
         val text = sharedText?.trim().orEmpty()

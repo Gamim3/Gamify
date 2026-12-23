@@ -259,9 +259,30 @@ function bumpEntry(
 
 export function recordPersistentSkip(
   track: Track,
-  meta?: { genres?: string[]; moods?: string[]; energyBand?: string | number; nowMs?: number }
+  meta?: {
+    genres?: string[];
+    moods?: string[];
+    energyBand?: string | number;
+    nowMs?: number;
+    artistWeight?: number;
+    trackWeight?: number;
+    vibeWeight?: number;
+  }
 ): void {
   const nowMs = meta?.nowMs ?? Date.now();
+  const artistWeight =
+    typeof meta?.artistWeight === "number" && Number.isFinite(meta.artistWeight)
+      ? Math.max(0, meta.artistWeight)
+      : 1;
+  const trackWeight =
+    typeof meta?.trackWeight === "number" && Number.isFinite(meta.trackWeight)
+      ? Math.max(0, meta.trackWeight)
+      : 1;
+  const vibeWeight =
+    typeof meta?.vibeWeight === "number" && Number.isFinite(meta.vibeWeight)
+      ? Math.max(0, meta.vibeWeight)
+      : 0.75;
+
   const cur = getSkipMemoryState();
   const next: SkipMemoryState = {
     artists: { ...cur.artists },
@@ -274,24 +295,30 @@ export function recordPersistentSkip(
   };
 
   const normArtist = normalizeKey(track.artist);
-  if (normArtist) {
-    bumpEntry(next.artists, normArtist, nowMs, track.artist);
+  if (normArtist && artistWeight > 0) {
+    bumpEntry(next.artists, normArtist, nowMs, track.artist, artistWeight);
   }
-  if (track.id) {
-    bumpEntry(next.tracks, track.id, nowMs, `${track.title} — ${track.artist}`);
+  if (track.id && trackWeight > 0) {
+    bumpEntry(next.tracks, track.id, nowMs, `${track.title} — ${track.artist}`, trackWeight);
   }
-  if (meta?.genres) {
+  if (meta?.genres && vibeWeight > 0) {
     for (const g of meta.genres) {
-      bumpEntry(next.genres, normalizeKey(g), nowMs, g, 0.75);
+      bumpEntry(next.genres, normalizeKey(g), nowMs, g, vibeWeight);
     }
   }
-  if (meta?.moods) {
+  if (meta?.moods && vibeWeight > 0) {
     for (const m of meta.moods) {
-      bumpEntry(next.moods, normalizeKey(m), nowMs, m, 0.75);
+      bumpEntry(next.moods, normalizeKey(m), nowMs, m, vibeWeight);
     }
   }
-  if (meta?.energyBand !== undefined) {
-    bumpEntry(next.energyBands, normalizeKey(meta.energyBand), nowMs, String(meta.energyBand), 0.75);
+  if (meta?.energyBand !== undefined && vibeWeight > 0) {
+    bumpEntry(
+      next.energyBands,
+      normalizeKey(meta.energyBand),
+      nowMs,
+      String(meta.energyBand),
+      vibeWeight
+    );
   }
 
   persistState(next);

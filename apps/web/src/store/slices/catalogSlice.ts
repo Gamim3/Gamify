@@ -1,4 +1,9 @@
 import { sendAutoFavorite } from "../../lib/androidAutoBridge";
+import {
+  applyGamifyTagsToAlbum,
+  applyGamifyTagsToAlbums,
+  applyGamifyTagsToTracks,
+} from "../../lib/gamifyTagStore";
 import { matchesLocalizedSearch } from "../../lib/localizationStore";
 import {
   DEMO_ALBUMS,
@@ -13,6 +18,10 @@ import {
   resolveLocalPlaylistTracks,
 } from "../../lib/localPlaylists";
 import { parseRoute, serializeRoute } from "../../lib/router";
+import {
+  artistsShareIdentity,
+  resolveCanonicalArtistKeys,
+} from "../../lib/smartQueueFlowEngine";
 import type { AlbumListType } from "../../lib/subsonic";
 import type {
   Album,
@@ -209,13 +218,13 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
 
   const loadAlbumDetailData = async (album: Album) => {
     const seq = ++albumDetailSeq;
-    set({ selectedAlbum: album, loadingDetail: true });
+    set({ selectedAlbum: applyGamifyTagsToAlbum(album), loadingDetail: true });
     const provider = getActiveMusicProvider();
     if (provider && !get().serverConfig.demoMode) {
       try {
         const albumTracks = await provider.getAlbumTracks(album.id);
         if (seq !== albumDetailSeq) return;
-        set({ selectedAlbumTracks: albumTracks, loadingDetail: false });
+        set({ selectedAlbumTracks: applyGamifyTagsToTracks(albumTracks), loadingDetail: false });
         return;
       } catch {
         if (seq !== albumDetailSeq) return;
@@ -226,7 +235,7 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
     const matching = get()
       .tracks.filter((t) => t.albumId === album.id || t.album === album.name)
       .sort((a, b) => (a.trackNumber ?? 0) - (b.trackNumber ?? 0));
-    set({ selectedAlbumTracks: matching, loadingDetail: false });
+    set({ selectedAlbumTracks: applyGamifyTagsToTracks(matching), loadingDetail: false });
   };
 
   const loadArtistDetailData = async (artistName: string, artistId?: string) => {
@@ -263,14 +272,27 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
         ]);
         if (seq !== artistDetailSeq) return;
 
-        const albums =
-          artistRes?.albums ??
-          get().albums.filter((a) => a.artist.toLowerCase() === artistName.toLowerCase());
+        const targetArtistKeys = resolveCanonicalArtistKeys(
+          artistRes?.artist.name || matchedSummary?.name || artistName,
+          artistRes?.artist.id || resolvedId
+        );
+        const primaryAlbums = artistRes?.albums ?? [];
+        const aliasAlbums = get().albums.filter(
+          (a) =>
+            a.artist.toLowerCase() === artistName.toLowerCase() ||
+            artistsShareIdentity(targetArtistKeys, resolveCanonicalArtistKeys(a.artist, a.artistId))
+        );
+        const seenAlbIds = new Set(primaryAlbums.map((a) => a.id));
+        const albums = [
+          ...primaryAlbums,
+          ...aliasAlbums.filter((a) => !seenAlbIds.has(a.id)),
+        ];
         const fallbackTracks = get()
           .tracks.filter(
             (t) =>
               (resolvedId && t.artistId === resolvedId) ||
-              t.artist.toLowerCase() === artistName.toLowerCase()
+              t.artist.toLowerCase() === artistName.toLowerCase() ||
+              artistsShareIdentity(targetArtistKeys, resolveCanonicalArtistKeys(t.artist, t.artistId))
           )
           .sort((a, b) => (b.plays ?? 0) - (a.plays ?? 0));
 
@@ -722,12 +744,12 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
             if (client) {
               const detail = await client.getAlbum(curAlbum.id);
               set({
-                selectedAlbum: detail.album,
-                selectedAlbumTracks: detail.tracks,
+                selectedAlbum: applyGamifyTagsToAlbum(detail.album),
+                selectedAlbumTracks: applyGamifyTagsToTracks(detail.tracks),
               });
             } else if (provider) {
               const tracks = await provider.getAlbumTracks(curAlbum.id);
-              set({ selectedAlbumTracks: tracks });
+              set({ selectedAlbumTracks: applyGamifyTagsToTracks(tracks) });
             }
           } catch {
             // keep existing detail
@@ -865,10 +887,11 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
 
         const localPrivate = get().localTracks;
         const prevTracksById = new Map(get().tracks.map((t) => [t.id, t]));
-        const nextAlbums =
+        const nextAlbums = applyGamifyTagsToAlbums(
           albumsRes.status === "fulfilled" && albumsRes.value.length > 0
             ? albumsRes.value
-            : get().albums;
+            : get().albums
+        );
         const nextArtists = artistsRes.status === "fulfilled" ? artistsRes.value : get().artists;
         const nextPlaylists = playlistsRes.status === "fulfilled" ? playlistsRes.value : get().playlists;
         const nextGenres = genresRes.status === "fulfilled" ? genresRes.value : get().genres;
@@ -894,7 +917,10 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
             return tr;
           });
           const seen = new Set(localPrivate.map((t) => t.id));
-          const mergedTracks = [...localPrivate, ...freshServer.filter((t) => !seen.has(t.id))];
+          const mergedTracks = applyGamifyTagsToTracks([
+            ...localPrivate,
+            ...freshServer.filter((t) => !seen.has(t.id)),
+          ]);
           patch.tracks = mergedTracks;
           patch.tracksHasMore = false;
         }
@@ -913,12 +939,12 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
             if (client) {
               const detail = await client.getAlbum(curAlbum.id);
               set({
-                selectedAlbum: detail.album,
-                selectedAlbumTracks: detail.tracks,
+                selectedAlbum: applyGamifyTagsToAlbum(detail.album),
+                selectedAlbumTracks: applyGamifyTagsToTracks(detail.tracks),
               });
             } else if (provider) {
               const tracks = await provider.getAlbumTracks(curAlbum.id);
-              set({ selectedAlbumTracks: tracks });
+              set({ selectedAlbumTracks: applyGamifyTagsToTracks(tracks) });
             }
           } catch {
             // ignore

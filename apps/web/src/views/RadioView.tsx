@@ -18,6 +18,7 @@ import {
 import type { InternetRadioStation } from "../lib/subsonic";
 import { getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
+import { toSafeExternalHttpUrl } from "../lib/safeUrl";
 import { notify } from "../store/useToastStore";
 import type { Track } from "../types/music";
 
@@ -525,17 +526,21 @@ export function RadioView() {
                     className="flex shrink-0 items-center gap-1 opacity-75 transition group-hover:opacity-100"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {station.homePageUrl && (
-                      <a
-                        href={station.homePageUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="Open station website"
-                        className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    )}
+                    {(() => {
+                      const safeHomePageUrl = toSafeExternalHttpUrl(station.homePageUrl);
+                      if (!safeHomePageUrl) return null;
+                      return (
+                        <a
+                          href={safeHomePageUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          title="Open station website"
+                          className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      );
+                    })()}
                     <button
                       type="button"
                       onClick={() => openEditForm(station)}

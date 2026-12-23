@@ -1,4 +1,4 @@
-import { companionAuthHeaders } from "../store/clientContext";
+import { companionAuthHeaders, getCachedCompanionSession } from "../store/clientContext";
 import type {
   CastDiagnostics,
   CastTarget,
@@ -35,6 +35,7 @@ export interface RealtimeConnectOptions {
   platform?: DevicePlatform;
   user?: string;
   password?: string;
+  sessionToken?: string;
   guestToken?: string;
   roomCode?: string | null;
   autoReconnect?: boolean;
@@ -442,38 +443,61 @@ export class RealtimeClient {
       if (this.ws !== ws || !this.connectOptions) return;
       this.setStatus("connected");
       const opts = this.connectOptions;
+      const resolvedSessionToken =
+        opts.sessionToken?.trim() ||
+        (opts.user?.trim() && opts.password
+          ? getCachedCompanionSession(
+              {
+                companionUrl: opts.companionUrl,
+                username: opts.user.trim(),
+                password: opts.password,
+                demoMode: false,
+              },
+              opts.companionUrl
+            )?.token
+          : undefined);
+      const hasSessionToken = Boolean(resolvedSessionToken);
       const hasUser = Boolean(opts.user?.trim() && opts.password);
       const hasGuest = Boolean(opts.guestToken?.trim() && opts.roomCode?.trim());
 
-      const authHello: RealtimeMessage = hasUser
+      const authHello: RealtimeMessage = hasSessionToken
         ? {
             type: "auth_hello",
             deviceId: opts.deviceId,
             deviceName: opts.deviceName?.trim() || "Gamify Web",
             platform: opts.platform ?? "Web",
-            user: opts.user?.trim(),
-            password: opts.password,
+            sessionToken: resolvedSessionToken,
             roomCode: opts.roomCode?.trim().toUpperCase() || undefined,
           }
-        : hasGuest
+        : hasUser
           ? {
               type: "auth_hello",
               deviceId: opts.deviceId,
               deviceName: opts.deviceName?.trim() || "Gamify Web",
               platform: opts.platform ?? "Web",
-              guestToken: opts.guestToken?.trim(),
-              roomCode: opts.roomCode?.trim().toUpperCase(),
-            }
-          : {
-              type: "auth_hello",
-              deviceId: opts.deviceId,
-              deviceName: opts.deviceName?.trim() || "Gamify Web",
-              platform: opts.platform ?? "Web",
-              user: opts.user?.trim() || undefined,
-              password: opts.password || undefined,
-              guestToken: opts.guestToken?.trim() || undefined,
+              user: opts.user?.trim(),
+              password: opts.password,
               roomCode: opts.roomCode?.trim().toUpperCase() || undefined,
-            };
+            }
+          : hasGuest
+            ? {
+                type: "auth_hello",
+                deviceId: opts.deviceId,
+                deviceName: opts.deviceName?.trim() || "Gamify Web",
+                platform: opts.platform ?? "Web",
+                guestToken: opts.guestToken?.trim(),
+                roomCode: opts.roomCode?.trim().toUpperCase(),
+              }
+            : {
+                type: "auth_hello",
+                deviceId: opts.deviceId,
+                deviceName: opts.deviceName?.trim() || "Gamify Web",
+                platform: opts.platform ?? "Web",
+                user: opts.user?.trim() || undefined,
+                password: opts.password || undefined,
+                guestToken: opts.guestToken?.trim() || undefined,
+                roomCode: opts.roomCode?.trim().toUpperCase() || undefined,
+              };
 
       this.send(authHello);
 

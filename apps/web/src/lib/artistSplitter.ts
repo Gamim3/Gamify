@@ -50,6 +50,10 @@ const COMPOUND_ARTIST_ALLOWLIST = new Set([
   "brooks & dunn",
   "chvrches",
   "o/s",
+  "hey, nothing",
+  "s.kiyotaka & omega tribe",
+  "25時、ナイトコードで。",
+  "25時、ナイトコードで",
 ]);
 
 export function isCompoundBandName(name: string): boolean {
@@ -67,13 +71,18 @@ export function splitArtistString(raw: string | undefined | null): string[] {
   if (isCompoundBandName(trimmed)) return [trimmed];
 
   // Protect allowlisted names temporarily if they appear inside a collab string
-  // e.g. "Tyler, The Creator feat. Kali Uchis"
+  // e.g. "Tyler, The Creator feat. Kali Uchis" or "25時、ナイトコードで。; 初音ミク"
   const placeholders = new Map<string, string>();
   let working = trimmed;
   let tokenIdx = 0;
   for (const band of COMPOUND_ARTIST_ALLOWLIST) {
     const escaped = band.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`\\b${escaped}\\b`, "ig");
+    const hasAsciiBoundaryStart = /^[a-z0-9]/i.test(band);
+    const hasAsciiBoundaryEnd = /[a-z0-9]$/i.test(band);
+    const re = new RegExp(
+      `${hasAsciiBoundaryStart ? "\\b" : ""}${escaped}${hasAsciiBoundaryEnd ? "\\b" : ""}`,
+      "ig"
+    );
     if (re.test(working)) {
       working = working.replace(re, (match) => {
         const key = `__BAND_${tokenIdx++}__`;
@@ -84,10 +93,10 @@ export function splitArtistString(raw: string | undefined | null): string[] {
   }
 
   // Split on standard multi-artist delimiters:
-  // `;`, `|`, `/`, `, ` (comma + space), ` feat. `, ` ft. `, ` featuring `, ` × `, ` vs. `
+  // `;`, `|`, `/`, `, `, `、`, ` & `, ` feat. `, ` ft. `, ` featuring `, ` with `, ` × `, ` vs. `
   const parts = working
     .split(
-      /\s*(?:;|\||\s\/\s|(?<![A-Z])\/(?![A-Z])|,\s+|\s+(?:feat\.?|ft\.?|featuring|with|×|vs\.?)\s+)\s*/i
+      /\s*(?:;|、|\||\s\/\s|(?<![A-Z])\/(?![A-Z])|,\s+|\s+(?:&|feat\.?|ft\.?|featuring|with|×|vs\.?)\s+)\s*/i
     )
     .map((p) => {
       let restored = p.trim();
@@ -173,42 +182,98 @@ export interface CombinedMultiArtistGroup {
 
 /**
  * Scans library tracks & artist summaries for combined multi-artist strings
- * like "NAOKI, Arc System Works", "Artist A / Artist B", or "A | B".
+ * like "NAOKI, Arc System Works", "Artist A / Artist B", "A & B", or "A | B"
+ * that have NOT yet been properly split into structured multi-artist tags in Navidrome.
  */
 export function detectCombinedMultiArtists(
   tracks: Track[],
   artists?: ArtistSummary[]
 ): CombinedMultiArtistGroup[] {
   const byRaw = new Map<string, CombinedMultiArtistGroup>();
+  const alreadySplitKeys = new Set<string>();
 
   for (const t of tracks) {
     const raw = (t.artist || "").trim();
-    if (!raw) continue;
-    const resolved = resolveTrackArtists(t).map((a) => a.name);
-    if (resolved.length <= 1) continue;
+    const rawAlbumArtist = (t.albumArtist || "").trim();
+    if (!raw && !rawAlbumArtist) continue;
 
-    const key = raw.toLowerCase();
+    // Check whether Navidrome ALREADY has structured multi-artist entries for this track.
+    // A track with >=2 clean individual `track.artists` entries AND non-combined `albumArtist`
+    // is ALREADY FIXED — do NOT flag it again (breaks the Multi-Artist Split infinite loop!).
+    const structuredArtists = Array.isArray(t.artists)
+      ? t.artists
+          .map((a) => (a?.name || "").trim())
+          .filter(Boolean)
+      : [];
+    const hasCleanStructuredSplit =
+      structuredArtists.length > 1 &&
+      structuredArtists.every((name) => splitArtistString(name).length <= 1);
+
+    const structuredAlbumArtists = Array.isArray(t.albumArtists)
+      ? t.albumArtists
+          .map((a) => (a?.name || "").trim())
+          .filter(Boolean)
+      : [];
+    const hasCleanStructuredAlbumArtist =
+      structuredAlbumArtists.length > 0 &&
+      structuredAlbumArtists.every((name) => splitArtistString(name).length <= 1);
+
+    const albumArtistIsCombined =
+      !hasCleanStructuredAlbumArtist &&
+      rawAlbumArtist.length > 0 &&
+      splitArtistString(rawAlbumArtist).length > 1;
+
+    if (hasCleanStructuredSplit && !albumArtistIsCombined) {
+      if (raw) alreadySplitKeys.add(raw.toLowerCase());
+      alreadySplitKeys.add(structuredArtists.join("; ").toLowerCase());
+      continue;
+    }
+
+    const splitFromArtist = !hasCleanStructuredSplit && raw ? splitArtistString(raw) : [];
+    const splitFromAlbumArtist = albumArtistIsCombined ? splitArtistString(rawAlbumArtist) : [];
+    const proposed =
+      splitFromArtist.length > 1
+        ? splitFromArtist
+        : splitFromAlbumArtist.length > 1
+          ? splitFromAlbumArtist
+          : [];
+    if (proposed.length <= 1) continue;
+
+    const displayRaw = splitFromArtist.length > 1 ? raw : rawAlbumArtist;
+    const key = displayRaw.toLowerCase();
     const existing = byRaw.get(key);
     if (existing) {
       existing.trackIds.push(t.id);
       if (existing.sampleTitles.length < 3) existing.sampleTitles.push(t.title);
     } else {
       byRaw.set(key, {
-        rawArtist: raw,
-        proposedArtists: resolved,
+        rawArtist: displayRaw,
+        proposedArtists: proposed,
         trackIds: [t.id],
         sampleTitles: [t.title],
       });
     }
   }
 
-  // Also include combined artist summaries even if their tracks aren't all loaded in memory
+  // Only include combined artist summaries from Navidrome's getArtists() when they are genuine
+  // performer/album-artist entries with albums and not already accounted for as cleanly split.
   if (Array.isArray(artists)) {
     for (const ar of artists) {
       const raw = (ar.name || "").trim();
       if (!raw) continue;
+      if (
+        Array.isArray(ar.roles) &&
+        ar.roles.length > 0 &&
+        !ar.roles.some((r) => {
+          const rl = r.toLowerCase();
+          return rl === "artist" || rl === "albumartist";
+        })
+      ) {
+        continue;
+      }
+      if (tracks.length > 0 && (ar.albumCount ?? 0) <= 0) continue;
       const key = raw.toLowerCase();
-      if (byRaw.has(key)) continue;
+      if (byRaw.has(key) || alreadySplitKeys.has(key)) continue;
       const split = splitArtistString(raw);
       if (split.length > 1) {
         byRaw.set(key, {

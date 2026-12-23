@@ -21,7 +21,10 @@ import {
   routeStreamToSendSpin,
   SENDSPIN_PLUGIN_ID,
 } from "../plugins/sendspinPlugin";
-import { registerYubalIngestPlugin, YUBAL_PLUGIN_ID } from "../plugins/yubalIngestPlugin";
+import {
+  PICARD_TAGGER_PLUGIN_ID,
+  registerPicardTaggerPlugin,
+} from "../plugins/picardTaggerPlugin";
 import { useEmifyStore } from "../store/useEmifyStore";
 
 const FAKE_SHA = "a".repeat(64);
@@ -54,12 +57,12 @@ describe("Wave 2 Frontend: Companion Plugin Hub & Opt-In SendSpin", () => {
   });
 
   describe("pluginRegistry Companion Plugin Hub client", () => {
-    it("syncs installed Companion plugins cleanly while keeping yubal-ingest built-in and sendspin defaultEnabled: false", async () => {
+    it("syncs installed Companion plugins cleanly while keeping picard-tagger built-in and sendspin defaultEnabled: false", async () => {
       const registry = new GamifyPluginRegistry();
-      registerYubalIngestPlugin(registry);
+      registerPicardTaggerPlugin(registry);
       registerSendSpinPlugin(registry);
 
-      expect(registry.isPluginEnabled(YUBAL_PLUGIN_ID)).toBe(false);
+      expect(registry.isPluginEnabled(PICARD_TAGGER_PLUGIN_ID)).toBe(true);
       expect(registry.isPluginEnabled(SENDSPIN_PLUGIN_ID)).toBe(false);
 
       const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -69,14 +72,14 @@ describe("Wave 2 Frontend: Companion Plugin Hub & Opt-In SendSpin", () => {
           JSON.stringify({
             plugins: [
               {
-                id: "yubal-ingest",
-                name: "Yubal Music Ingest",
+                id: "picard-tagger",
+                name: "Tag Studio (Picard)",
                 version: "2.7.0",
                 enabled: true,
                 installState: "builtin",
                 origin: "official",
                 sha256: FAKE_SHA,
-                capabilities: ["youtube-ingest"],
+                capabilities: ["musicbrainz-tagger"],
               },
               {
                 id: "sendspin",
@@ -99,12 +102,12 @@ describe("Wave 2 Frontend: Companion Plugin Hub & Opt-In SendSpin", () => {
         headers: { "X-Emify-User": "demo" },
       });
 
-      const yubal = registry.listPlugins().find((p) => p.id === YUBAL_PLUGIN_ID)!;
-      expect(yubal.builtin).toBe(true);
-      expect(yubal.source).toBe("builtin");
-      expect(yubal.installState).toBe("builtin");
-      expect(yubal.origin).toBe("official");
-      expect(yubal.sha256).toBe(FAKE_SHA);
+      const picard = registry.listPlugins().find((p) => p.id === PICARD_TAGGER_PLUGIN_ID)!;
+      expect(picard.builtin).toBe(true);
+      expect(picard.source).toBe("builtin");
+      expect(picard.installState).toBe("builtin");
+      expect(picard.origin).toBe("official");
+      expect(picard.sha256).toBe(FAKE_SHA);
 
       const sendspin = registry.listPlugins().find((p) => p.id === SENDSPIN_PLUGIN_ID)!;
       expect(sendspin.source).toBe("companion");
@@ -157,7 +160,7 @@ describe("Wave 2 Frontend: Companion Plugin Hub & Opt-In SendSpin", () => {
 
     it("installs a plugin, enforces acceptPermissions, and uninstalls safely", async () => {
       const registry = new GamifyPluginRegistry();
-      registerYubalIngestPlugin(registry);
+      registerPicardTaggerPlugin(registry);
 
       const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
@@ -186,7 +189,7 @@ describe("Wave 2 Frontend: Companion Plugin Hub & Opt-In SendSpin", () => {
         if (url.endsWith("/api/v1/plugins/custom-demo") && init?.method === "DELETE") {
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }
-        if (url.endsWith("/api/v1/plugins/yubal-ingest") && init?.method === "DELETE") {
+        if (url.endsWith("/api/v1/plugins/picard-tagger") && init?.method === "DELETE") {
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }
         return new Response("unexpected", { status: 500 });
@@ -234,14 +237,14 @@ describe("Wave 2 Frontend: Companion Plugin Hub & Opt-In SendSpin", () => {
       expect(uninstalled.ok).toBe(true);
       expect(registry.listPlugins().some((p) => p.id === "custom-demo")).toBe(false);
 
-      // Never unregisters builtin yubal-ingest
+      // Never unregisters builtin picard-tagger
       await uninstallCompanionPlugin(
         "https://companion.example.com",
         {},
-        YUBAL_PLUGIN_ID,
+        PICARD_TAGGER_PLUGIN_ID,
         { fetchImpl: mockFetch, registry }
       );
-      expect(registry.listPlugins().some((p) => p.id === YUBAL_PLUGIN_ID)).toBe(true);
+      expect(registry.listPlugins().some((p) => p.id === PICARD_TAGGER_PLUGIN_ID)).toBe(true);
     });
 
     it("verifies bundle SHA-256 with WebCrypto, rejects mismatches, and caches ETag 304", async () => {

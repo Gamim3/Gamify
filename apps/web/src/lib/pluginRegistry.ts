@@ -1,7 +1,11 @@
 import type { ReactNode } from "react";
 import type { LyricLine, Track } from "../types/music";
+import { sealPluginSecrets, unsealPluginSecrets } from "./credentialVault";
 
 export const ENABLED_PLUGINS_STORAGE_KEY = "gamify_enabled_plugins_v1";
+export const PLUGIN_SETTINGS_STORAGE_KEY = "gamify_plugin_settings_v1";
+export const PLUGIN_SECRETS_STORAGE_KEY = "gamify_plugin_secrets_v1";
+export const EXTERNAL_PLUGIN_TIMEOUT_MS = 15_000;
 
 /**
  * Typed event payloads emitted by Gamify's internal extension core.
@@ -54,6 +58,124 @@ export interface GamifyUiSlotDescriptor {
   render?: () => ReactNode;
 }
 
+export interface GamifyPluginExternalService {
+  baseUrl: string;
+  healthPath?: string;
+  authHeader?: string;
+}
+
+export type GamifyPluginSettingFieldType = "url" | "text" | "secret" | "toggle" | "select";
+
+export interface GamifyPluginSettingField {
+  key: string;
+  label: string;
+  type: GamifyPluginSettingFieldType;
+  placeholder?: string;
+  defaultValue?: string | boolean;
+  options?: string[];
+}
+
+export type GamifyPluginActionSlot =
+  | "track-menu"
+  | "album-menu"
+  | "artist-menu"
+  | "artist-missing-release"
+  | "sidebar-nav"
+  | "settings-panel"
+  | "discover-release-card";
+
+export interface GamifyPluginAction {
+  id: string;
+  label: string;
+  slot: GamifyPluginActionSlot;
+  method: "GET" | "POST";
+  path: string;
+  resolvePath?: string;
+  resolveQueryParam?: string;
+  payloadTemplate?: Record<string, string>;
+}
+
+export interface GamifyPluginUiOption {
+  key: string;
+  label: string;
+  type: "select" | "toggle";
+  options?: string[];
+  defaultValue?: string | boolean;
+  includeInSearch?: boolean;
+}
+
+export interface GamifyPluginUiFormField {
+  key: string;
+  label: string;
+  type: "text" | "url" | "select" | "toggle";
+  placeholder?: string;
+  options?: string[];
+  defaultValue?: string | boolean;
+  required?: boolean;
+}
+
+export interface GamifyPluginUiFormSection {
+  type: "form-action";
+  id: string;
+  title: string;
+  description?: string;
+  submitLabel: string;
+  path: string;
+  method?: "POST" | "GET" | "DELETE";
+  fields: GamifyPluginUiFormField[];
+}
+
+export interface GamifyPluginUiSearchSection {
+  type: "search-action";
+  id: string;
+  title: string;
+  placeholder?: string;
+  searchPath: string;
+  queryParam?: string;
+  resultsKey?: string;
+  actionLabel: string;
+  actionPath: string;
+  actionMethod?: "POST" | "GET" | "DELETE";
+  actionPayloadMap?: Record<string, string>;
+  options?: GamifyPluginUiOption[];
+}
+
+export interface GamifyPluginUiListSection {
+  type: "live-list";
+  id: string;
+  title: string;
+  path: string;
+  itemsKey?: string;
+  pollIntervalMs?: number;
+  emptyText?: string;
+  itemAction?: { label: string; pathTemplate: string; method: "POST" | "DELETE" };
+  headerAction?: { label: string; path: string; method: "POST" | "DELETE" };
+}
+
+export interface GamifyPluginUiJsonSection {
+  type: "json-panel";
+  id: string;
+  title: string;
+  path: string;
+  refreshLabel?: string;
+}
+
+export type GamifyPluginUiSection =
+  | GamifyPluginUiFormSection
+  | GamifyPluginUiSearchSection
+  | GamifyPluginUiListSection
+  | GamifyPluginUiJsonSection;
+
+export interface GamifyPluginUiView {
+  navLabel?: string;
+  navIcon?: string;
+  title?: string;
+  subtitle?: string;
+  sections: GamifyPluginUiSection[];
+}
+
+export type GamifyPluginSettingsValues = Record<string, string | boolean>;
+
 export interface GamifyPluginManifest {
   id: string;
   name: string;
@@ -74,6 +196,14 @@ export interface GamifyPluginManifest {
   sha256?: string;
   origin?: GamifyPluginOrigin;
   etag?: string;
+  /** GamifyAPI v2 declarative external service bridge (zero arbitrary JS execution). */
+  externalService?: GamifyPluginExternalService;
+  /** GamifyAPI v2 declarative settings schema rendered in SettingsModal. */
+  settingsSchema?: GamifyPluginSettingField[];
+  /** GamifyAPI v2 declarative HTTP actions bound to UI slots. */
+  actions?: GamifyPluginAction[];
+  /** GamifyAPI v2 declarative full-page plugin view rendered generically (zero JS execution). */
+  uiView?: GamifyPluginUiView;
   onActivate?: (api: GamifyPluginApi) => void;
   onDeactivate?: () => void;
 }
@@ -92,6 +222,10 @@ export interface CompanionPluginManifestResponse {
   sha256?: string;
   origin?: GamifyPluginOrigin;
   etag?: string;
+  externalService?: GamifyPluginExternalService;
+  settingsSchema?: GamifyPluginSettingField[];
+  actions?: GamifyPluginAction[];
+  uiView?: GamifyPluginUiView;
 }
 
 export interface CompanionPluginCatalogItem {
@@ -222,7 +356,14 @@ export function isSafePluginId(id: string): boolean {
 }
 
 export function resolveCompanionApiBase(companionBase?: string | null): string {
-  return (companionBase ?? "").trim().replace(/\/+$/, "");
+  const trimmed = (companionBase ?? "").trim();
+  if (trimmed === "same-origin") {
+    if (typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null") {
+      return window.location.origin.replace(/\/+$/, "");
+    }
+    return "";
+  }
+  return trimmed.replace(/\/+$/, "");
 }
 
 export function normalizeSha256Hex(value?: string | null): string | null {
@@ -263,10 +404,114 @@ function normalizeOrigin(value: unknown): GamifyPluginOrigin | undefined {
 }
 
 function normalizeSource(value: unknown): GamifyPluginSource | undefined {
-  if (value === "builtin" || value === "companion") {
+  if (value === "builtin" || value === "companion" || value === "local") {
     return value;
   }
   return undefined;
+}
+
+const VALID_SETTING_TYPES = new Set<GamifyPluginSettingFieldType>([
+  "url",
+  "text",
+  "secret",
+  "toggle",
+  "select",
+]);
+
+const VALID_ACTION_SLOTS = new Set<GamifyPluginActionSlot>([
+  "track-menu",
+  "album-menu",
+  "artist-menu",
+  "artist-missing-release",
+  "sidebar-nav",
+  "settings-panel",
+  "discover-release-card",
+]);
+
+function normalizeExternalService(value: unknown): GamifyPluginExternalService | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const baseUrl = typeof obj.baseUrl === "string" ? obj.baseUrl.trim() : "";
+  if (!baseUrl) return undefined;
+  const healthPath =
+    typeof obj.healthPath === "string" && obj.healthPath.trim().length > 0
+      ? obj.healthPath.trim()
+      : undefined;
+  const authHeader =
+    typeof obj.authHeader === "string" && obj.authHeader.trim().length > 0
+      ? obj.authHeader.trim()
+      : undefined;
+  return { baseUrl, healthPath, authHeader };
+}
+
+function normalizeSettingsSchema(value: unknown): GamifyPluginSettingField[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const fields: GamifyPluginSettingField[] = [];
+  const seenKeys = new Set<string>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    const key = typeof obj.key === "string" ? obj.key.trim() : "";
+    const label = typeof obj.label === "string" ? obj.label.trim() : "";
+    const type = typeof obj.type === "string" ? (obj.type.trim() as GamifyPluginSettingFieldType) : null;
+    if (!key || !label || !type || !VALID_SETTING_TYPES.has(type) || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const placeholder =
+      typeof obj.placeholder === "string" && obj.placeholder.length > 0
+        ? obj.placeholder
+        : undefined;
+    const defaultValue =
+      typeof obj.defaultValue === "string" || typeof obj.defaultValue === "boolean"
+        ? obj.defaultValue
+        : undefined;
+    const options =
+      type === "select" && Array.isArray(obj.options)
+        ? obj.options.filter((o): o is string => typeof o === "string" && o.trim().length > 0)
+        : undefined;
+    fields.push({ key, label, type, placeholder, defaultValue, options });
+  }
+  return fields.length > 0 ? fields : undefined;
+}
+
+function normalizePluginActions(value: unknown): GamifyPluginAction[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const actions: GamifyPluginAction[] = [];
+  const seenIds = new Set<string>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    const label = typeof obj.label === "string" ? obj.label.trim() : "";
+    const slot = typeof obj.slot === "string" ? (obj.slot.trim() as GamifyPluginActionSlot) : null;
+    const method = obj.method === "GET" || obj.method === "POST" ? obj.method : null;
+    const path = typeof obj.path === "string" ? normalizeRelativeActionPath(obj.path) : null;
+    const resolvePath =
+      typeof obj.resolvePath === "string" && obj.resolvePath.trim().length > 0
+        ? normalizeRelativeActionPath(obj.resolvePath) ?? undefined
+        : undefined;
+    const resolveQueryParam =
+      typeof obj.resolveQueryParam === "string" && obj.resolveQueryParam.trim().length > 0
+        ? obj.resolveQueryParam.trim().slice(0, 40)
+        : undefined;
+    if (!id || !label || !slot || !VALID_ACTION_SLOTS.has(slot) || !method || !path || seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+    let payloadTemplate: Record<string, string> | undefined;
+    if (obj.payloadTemplate && typeof obj.payloadTemplate === "object" && !Array.isArray(obj.payloadTemplate)) {
+      const tpl: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj.payloadTemplate as Record<string, unknown>)) {
+        if (typeof k === "string" && k.length > 0 && typeof v === "string") {
+          tpl[k] = v;
+        }
+      }
+      if (Object.keys(tpl).length > 0) {
+        payloadTemplate = tpl;
+      }
+    }
+    actions.push({ id, label, slot, method, path, resolvePath, resolveQueryParam, payloadTemplate });
+  }
+  return actions.length > 0 ? actions : undefined;
 }
 
 export async function computeSha256Hex(
@@ -313,7 +558,8 @@ export async function verifyBundleSha256(
   }
   const computed = await computeSha256Hex(rawInput);
   if (!computed) {
-    return { verified: true, computed: null, expected, skipped: true };
+    // Fail closed when expectedSha256 is required but Web Crypto SHA-256 is unavailable
+    return { verified: false, computed: null, expected, skipped: false };
   }
   return {
     verified: computed === expected,
@@ -333,7 +579,7 @@ function buildCompanionManifest(
 ): GamifyPluginManifest | null {
   const id = typeof item.id === "string" ? item.id.trim() : "";
   const name = typeof item.name === "string" ? item.name.trim() : "";
-  if (!id || !name) return null;
+  if (!id || !name || !isSafePluginId(id)) return null;
 
   const capabilities = normalizeStringList(item.capabilities);
   const endpoints = normalizeStringList(item.endpoints);
@@ -343,6 +589,10 @@ function buildCompanionManifest(
   const origin = normalizeOrigin(item.origin);
   const sha256 = normalizeSha256Hex(item.sha256) ?? (typeof item.sha256 === "string" && item.sha256.trim() ? item.sha256.trim() : undefined);
   const etag = typeof item.etag === "string" && item.etag.trim() ? item.etag.trim() : undefined;
+  const externalService = normalizeExternalService(item.externalService);
+  const settingsSchema = normalizeSettingsSchema(item.settingsSchema);
+  const actions = normalizePluginActions(item.actions);
+  const uiView = normalizeUiView(item.uiView);
 
   return {
     id,
@@ -364,6 +614,155 @@ function buildCompanionManifest(
     sha256,
     origin,
     etag,
+    externalService,
+    settingsSchema,
+    actions,
+    uiView,
+  };
+}
+
+export function normalizeUiView(raw: unknown): GamifyPluginUiView | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.sections)) return undefined;
+  const sections: GamifyPluginUiSection[] = [];
+  for (const entry of obj.sections.slice(0, 12)) {
+    if (!entry || typeof entry !== "object") continue;
+    const s = entry as Record<string, unknown>;
+    const id = typeof s.id === "string" && s.id.trim() ? s.id.trim().slice(0, 64) : `sec-${sections.length + 1}`;
+    const title = typeof s.title === "string" && s.title.trim() ? s.title.trim().slice(0, 120) : "";
+    if (!title) continue;
+
+    if (s.type === "form-action") {
+      const path = typeof s.path === "string" ? normalizeRelativeActionPath(s.path) : null;
+      const submitLabel = typeof s.submitLabel === "string" && s.submitLabel.trim() ? s.submitLabel.trim().slice(0, 60) : "Submit";
+      if (!path || !Array.isArray(s.fields)) continue;
+      const fields: GamifyPluginUiFormField[] = [];
+      for (const fRaw of s.fields.slice(0, 16)) {
+        if (!fRaw || typeof fRaw !== "object") continue;
+        const f = fRaw as Record<string, unknown>;
+        const key = typeof f.key === "string" ? f.key.trim() : "";
+        const label = typeof f.label === "string" ? f.label.trim() : "";
+        const type = f.type === "text" || f.type === "url" || f.type === "select" || f.type === "toggle" ? f.type : null;
+        if (!key || !label || !type) continue;
+        fields.push({
+          key: key.slice(0, 64),
+          label: label.slice(0, 100),
+          type,
+          placeholder: typeof f.placeholder === "string" ? f.placeholder.slice(0, 200) : undefined,
+          options: Array.isArray(f.options) ? f.options.filter((o): o is string => typeof o === "string").slice(0, 24) : undefined,
+          defaultValue: typeof f.defaultValue === "string" || typeof f.defaultValue === "boolean" ? f.defaultValue : undefined,
+          required: typeof f.required === "boolean" ? f.required : undefined,
+        });
+      }
+      if (fields.length === 0) continue;
+      const method = s.method === "GET" || s.method === "DELETE" ? s.method : "POST";
+      sections.push({
+        type: "form-action",
+        id,
+        title,
+        description: typeof s.description === "string" ? s.description.slice(0, 240) : undefined,
+        submitLabel,
+        path,
+        method,
+        fields,
+      });
+    } else if (s.type === "search-action") {
+      const searchPath = typeof s.searchPath === "string" ? normalizeRelativeActionPath(s.searchPath) : null;
+      const actionPath = typeof s.actionPath === "string" ? normalizeRelativeActionPath(s.actionPath) : null;
+      if (!searchPath || !actionPath) continue;
+      const options: GamifyPluginUiOption[] = [];
+      if (Array.isArray(s.options)) {
+        for (const oRaw of s.options.slice(0, 8)) {
+          if (!oRaw || typeof oRaw !== "object") continue;
+          const o = oRaw as Record<string, unknown>;
+          const key = typeof o.key === "string" ? o.key.trim() : "";
+          const label = typeof o.label === "string" ? o.label.trim() : "";
+          const type = o.type === "select" || o.type === "toggle" ? o.type : null;
+          if (!key || !label || !type) continue;
+          options.push({
+            key: key.slice(0, 64),
+            label: label.slice(0, 80),
+            type,
+            options: Array.isArray(o.options) ? o.options.filter((x): x is string => typeof x === "string").slice(0, 24) : undefined,
+            defaultValue: typeof o.defaultValue === "string" || typeof o.defaultValue === "boolean" ? o.defaultValue : undefined,
+            includeInSearch: typeof o.includeInSearch === "boolean" ? o.includeInSearch : undefined,
+          });
+        }
+      }
+      let actionPayloadMap: Record<string, string> | undefined;
+      if (s.actionPayloadMap && typeof s.actionPayloadMap === "object" && !Array.isArray(s.actionPayloadMap)) {
+        actionPayloadMap = {};
+        for (const [k, v] of Object.entries(s.actionPayloadMap as Record<string, unknown>).slice(0, 16)) {
+          if (typeof v === "string") actionPayloadMap[k.slice(0, 64)] = v.slice(0, 160);
+        }
+      }
+      sections.push({
+        type: "search-action",
+        id,
+        title,
+        placeholder: typeof s.placeholder === "string" ? s.placeholder.slice(0, 160) : undefined,
+        searchPath,
+        queryParam: typeof s.queryParam === "string" && s.queryParam.trim() ? s.queryParam.trim().slice(0, 40) : undefined,
+        resultsKey: typeof s.resultsKey === "string" && s.resultsKey.trim() ? s.resultsKey.trim().slice(0, 40) : undefined,
+        actionLabel: typeof s.actionLabel === "string" && s.actionLabel.trim() ? s.actionLabel.trim().slice(0, 40) : "Run",
+        actionPath,
+        actionMethod: s.actionMethod === "GET" || s.actionMethod === "DELETE" ? s.actionMethod : "POST",
+        actionPayloadMap,
+        options: options.length > 0 ? options : undefined,
+      });
+    } else if (s.type === "live-list") {
+      const path = typeof s.path === "string" ? normalizeRelativeActionPath(s.path) : null;
+      if (!path) continue;
+      let itemAction: GamifyPluginUiListSection["itemAction"];
+      if (s.itemAction && typeof s.itemAction === "object") {
+        const ia = s.itemAction as Record<string, unknown>;
+        const tpl = typeof ia.pathTemplate === "string" ? normalizeRelativeActionPath(ia.pathTemplate) : null;
+        const label = typeof ia.label === "string" && ia.label.trim() ? ia.label.trim().slice(0, 40) : "Delete";
+        if (tpl) {
+          itemAction = { label, pathTemplate: tpl, method: ia.method === "DELETE" ? "DELETE" : "POST" };
+        }
+      }
+      let headerAction: GamifyPluginUiListSection["headerAction"];
+      if (s.headerAction && typeof s.headerAction === "object") {
+        const ha = s.headerAction as Record<string, unknown>;
+        const hPath = typeof ha.path === "string" ? normalizeRelativeActionPath(ha.path) : null;
+        const label = typeof ha.label === "string" && ha.label.trim() ? ha.label.trim().slice(0, 40) : "Clear";
+        if (hPath) {
+          headerAction = { label, path: hPath, method: ha.method === "DELETE" ? "DELETE" : "POST" };
+        }
+      }
+      const rawPoll = typeof s.pollIntervalMs === "number" && Number.isFinite(s.pollIntervalMs) ? s.pollIntervalMs : undefined;
+      sections.push({
+        type: "live-list",
+        id,
+        title,
+        path,
+        itemsKey: typeof s.itemsKey === "string" && s.itemsKey.trim() ? s.itemsKey.trim().slice(0, 40) : undefined,
+        pollIntervalMs: rawPoll ? Math.min(60000, Math.max(2000, Math.round(rawPoll))) : undefined,
+        emptyText: typeof s.emptyText === "string" ? s.emptyText.slice(0, 160) : undefined,
+        itemAction,
+        headerAction,
+      });
+    } else if (s.type === "json-panel") {
+      const path = typeof s.path === "string" ? normalizeRelativeActionPath(s.path) : null;
+      if (!path) continue;
+      sections.push({
+        type: "json-panel",
+        id,
+        title,
+        path,
+        refreshLabel: typeof s.refreshLabel === "string" ? s.refreshLabel.slice(0, 40) : undefined,
+      });
+    }
+  }
+  if (sections.length === 0) return undefined;
+  return {
+    navLabel: typeof obj.navLabel === "string" && obj.navLabel.trim() ? obj.navLabel.trim().slice(0, 40) : undefined,
+    navIcon: typeof obj.navIcon === "string" && obj.navIcon.trim() ? obj.navIcon.trim().slice(0, 32) : undefined,
+    title: typeof obj.title === "string" && obj.title.trim() ? obj.title.trim().slice(0, 120) : undefined,
+    subtitle: typeof obj.subtitle === "string" && obj.subtitle.trim() ? obj.subtitle.trim().slice(0, 240) : undefined,
+    sections,
   };
 }
 
@@ -541,7 +940,7 @@ export class GamifyPluginRegistry {
       headers?: Record<string, string>;
     }
   ): Promise<GamifyPluginManifest[]> {
-    const baseUrl = companionUrl.trim().replace(/\/+$/, "");
+    const baseUrl = resolveCompanionApiBase(companionUrl);
     if (!baseUrl) return [];
 
     const fetchFn = options?.fetchImpl ?? (typeof fetch === "function" ? fetch : undefined);
@@ -574,7 +973,7 @@ export class GamifyPluginRegistry {
         if (!item || typeof item !== "object") continue;
         const id = typeof item.id === "string" ? item.id.trim() : "";
         const name = typeof item.name === "string" ? item.name.trim() : "";
-        if (!id || !name) continue;
+        if (!id || !name || !isSafePluginId(id)) continue;
 
         const capabilities = Array.isArray(item.capabilities)
           ? item.capabilities.filter((c): c is string => typeof c === "string")
@@ -589,6 +988,10 @@ export class GamifyPluginRegistry {
           (typeof item.sha256 === "string" && item.sha256.trim() ? item.sha256.trim() : undefined);
         const etag = typeof item.etag === "string" && item.etag.trim() ? item.etag.trim() : undefined;
         const permissions = normalizePermissions(item.permissions);
+        const externalService = normalizeExternalService(item.externalService);
+        const settingsSchema = normalizeSettingsSchema(item.settingsSchema);
+        const actions = normalizePluginActions(item.actions);
+        const uiView = normalizeUiView(item.uiView);
 
         const existing = this.plugins.get(id);
         if (existing) {
@@ -615,6 +1018,10 @@ export class GamifyPluginRegistry {
             sha256: sha256 ?? existing.sha256,
             origin: origin ?? existing.origin,
             etag: etag ?? existing.etag,
+            externalService: externalService ?? existing.externalService,
+            settingsSchema: settingsSchema ?? existing.settingsSchema,
+            actions: actions ?? existing.actions,
+            uiView: uiView ?? existing.uiView,
           };
           this.plugins.set(id, updated);
           discovered.push(updated);
@@ -657,6 +1064,10 @@ export class GamifyPluginRegistry {
         sha256: manifest.sha256 ?? existing.sha256,
         origin: manifest.origin ?? existing.origin,
         etag: manifest.etag ?? existing.etag,
+        externalService: manifest.externalService ?? existing.externalService,
+        settingsSchema: manifest.settingsSchema ?? existing.settingsSchema,
+        actions: manifest.actions ?? existing.actions,
+        uiView: manifest.uiView ?? existing.uiView,
       };
       this.plugins.set(manifest.id, updated);
       this.notifySubscribers();
@@ -725,6 +1136,31 @@ export class GamifyPluginRegistry {
         return this.enabledOverrides.get(d.pluginId) !== false;
       })
       .sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  }
+
+  getEnabledUiViewPlugins(): GamifyPluginManifest[] {
+    return Array.from(this.plugins.values())
+      .filter(
+        (p) =>
+          Boolean(p.uiView && p.uiView.sections.length > 0 && p.externalService?.baseUrl) &&
+          this.isPluginEnabled(p.id)
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getEnabledActionsForSlot(
+    slot: GamifyPluginActionSlot
+  ): Array<{ plugin: GamifyPluginManifest; action: GamifyPluginAction }> {
+    const out: Array<{ plugin: GamifyPluginManifest; action: GamifyPluginAction }> = [];
+    for (const plugin of this.plugins.values()) {
+      if (!plugin.externalService?.baseUrl || !this.isPluginEnabled(plugin.id)) continue;
+      for (const action of plugin.actions ?? []) {
+        if (action.slot === slot) {
+          out.push({ plugin, action });
+        }
+      }
+    }
+    return out;
   }
 }
 
@@ -1087,10 +1523,8 @@ export async function fetchCompanionPluginBundle(
 const LOCAL_PLUGINS_STORAGE_KEY = "gamify_local_plugins_v1";
 export const MAX_LOCAL_PLUGIN_FILE_BYTES = 128 * 1024;
 export const RESERVED_BUILTIN_PLUGIN_IDS = new Set<string>([
-  "yubal-ingest",
   "picard-tagger",
   "sendspin",
-  "dev-inspector",
   "gamify-flow",
 ]);
 export const ALLOWED_PLUGIN_PERMISSIONS = new Set<GamifyPluginPermission>([
@@ -1109,6 +1543,9 @@ export interface LocalPluginManifestInput {
   capabilities?: string[];
   routes?: string[];
   endpoints?: string[];
+  externalService?: GamifyPluginExternalService;
+  settingsSchema?: GamifyPluginSettingField[];
+  actions?: GamifyPluginAction[];
 }
 
 export function parseLocalPluginManifest(raw: unknown): {
@@ -1151,10 +1588,37 @@ export function parseLocalPluginManifest(raw: unknown): {
     : Array.isArray(obj.routes)
       ? obj.routes.filter((e): e is string => typeof e === "string")
       : [];
+  const externalService = normalizeExternalService(obj.externalService);
+  if (obj.externalService !== undefined && !externalService) {
+    return { ok: false, error: "Invalid 'externalService' block (requires a valid baseUrl)." };
+  }
+  if (externalService) {
+    const urlCheck = validateExternalPluginUrl(externalService.baseUrl);
+    if (!urlCheck.valid) {
+      return {
+        ok: false,
+        error: `Invalid externalService.baseUrl: ${urlCheck.reason ?? "blocked URL"}`,
+      };
+    }
+  }
+  const settingsSchema = normalizeSettingsSchema(obj.settingsSchema);
+  const actions = normalizePluginActions(obj.actions);
 
   return {
     ok: true,
-    input: { id, name, version, description, author, permissions, capabilities, endpoints },
+    input: {
+      id,
+      name,
+      version,
+      description,
+      author,
+      permissions,
+      capabilities,
+      endpoints,
+      externalService,
+      settingsSchema,
+      actions,
+    },
   };
 }
 
@@ -1191,6 +1655,9 @@ function toLocalRegistryManifest(input: LocalPluginManifestInput): GamifyPluginM
     source: "local",
     capabilities: input.capabilities ?? [],
     permissions: (input.permissions ?? []) as GamifyPluginPermission[],
+    externalService: input.externalService,
+    settingsSchema: input.settingsSchema,
+    actions: input.actions,
   };
 }
 
@@ -1266,6 +1733,9 @@ export async function installLocalManifestOnCompanion(
           capabilities: parsed.input.capabilities ?? [],
           endpoints: parsed.input.endpoints ?? [],
           uiSlots: [],
+          ...(parsed.input.externalService ? { externalService: parsed.input.externalService } : {}),
+          ...(parsed.input.settingsSchema ? { settingsSchema: parsed.input.settingsSchema } : {}),
+          ...(parsed.input.actions ? { actions: parsed.input.actions } : {}),
         },
         acceptPermissions: true,
       }),
@@ -1287,6 +1757,781 @@ export async function installLocalManifestOnCompanion(
       ok: false,
       error: err instanceof Error ? err.message : "Failed to upload plugin to server.",
     };
+  }
+}
+
+/* ============================================================================
+ * GamifyAPI v2: Extended External Plugin & Sidecar Bridge (Zero Arbitrary JS)
+ * ============================================================================ */
+
+export interface ValidateExternalPluginUrlResult {
+  valid: boolean;
+  normalizedUrl?: string;
+  reason?: string;
+}
+
+const BLOCKED_METADATA_HOSTS = new Set<string>([
+  "169.254.169.254",
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+  "instance-data",
+  "fd00:ec2::254",
+]);
+
+function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function isIpv4LinkLocalOrUnspecified(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  // 169.254.0.0/16 (link-local / cloud metadata) or 0.0.0.0/8 (unspecified)
+  return (a === 169 && b === 254) || a === 0;
+}
+
+function isIpv4LoopbackOrPrivateLan(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  return false;
+}
+
+function isLoopbackOrPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    return true;
+  }
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  const octets = parseIpv4Octets(host);
+  if (octets) {
+    return isIpv4LoopbackOrPrivateLan(octets);
+  }
+  // IPv6 ULA fc00::/7 (excluding AWS IMDS fd00:ec2::254 which is blocked earlier)
+  if (host.includes(":") && /^f[cd][0-9a-f]{2}:/i.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  if (host === "::" || host === "0:0:0:0:0:0:0:0") return true;
+
+  const octets = parseIpv4Octets(host);
+  if (octets && isIpv4LinkLocalOrUnspecified(octets)) {
+    return true;
+  }
+
+  // IPv6 link-local fe80::/10 (fe80..febf)
+  if (host.includes(":") && /^fe[89ab][0-9a-f]:/i.test(host)) {
+    return true;
+  }
+
+  // IPv4-mapped IPv6 addresses targeting 169.254.0.0/16 or 0.0.0.0/8 (dotted or hex form)
+  if (host.startsWith("::ffff:")) {
+    const mapped = host.slice("::ffff:".length);
+    const mappedOctets = parseIpv4Octets(mapped);
+    if (mappedOctets && isIpv4LinkLocalOrUnspecified(mappedOctets)) {
+      return true;
+    }
+    if (/^a9fe:/i.test(mapped) || /^0{1,4}:/i.test(mapped)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Strictly validates an external plugin service URL:
+ * - Allows `https://` for public, loopback, or LAN hosts
+ * - Allows `http://` ONLY for loopback or private LAN hosts (localhost, 127.0.0.0/8, ::1, RFC1918, .local)
+ * - ALWAYS blocks cloud metadata (`169.254.169.254`, `metadata.google.internal`, `fd00:ec2::254`),
+ *   link-local ranges (`169.254.0.0/16`, `fe80::/10`), `file://`, `javascript:`, `data:`,
+ *   and credentials embedded in the URL (`user:pass@host`).
+ */
+export function validateExternalPluginUrl(rawUrl: string): ValidateExternalPluginUrlResult {
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    return { valid: false, reason: "External service URL is required." };
+  }
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: "Invalid URL format." };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      valid: false,
+      reason: `Unsupported URL scheme '${parsed.protocol}'. Only http:// (LAN/loopback) and https:// are allowed.`,
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: "Embedded credentials in URL are not allowed." };
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname || isBlockedMetadataOrLinkLocalHost(hostname)) {
+    return {
+      valid: false,
+      reason: "Blocked host: cloud metadata, link-local, and unspecified addresses are forbidden.",
+    };
+  }
+
+  if (parsed.protocol === "http:" && !isLoopbackOrPrivateHost(hostname)) {
+    return {
+      valid: false,
+      reason: "Public external plugin services must use HTTPS. Plain HTTP is only allowed for localhost or private LAN hosts.",
+    };
+  }
+
+  const normalizedUrl = parsed.toString().replace(/\/+$/, "");
+  return { valid: true, normalizedUrl };
+}
+
+function readAllPluginSettingsRaw(): Record<string, GamifyPluginSettingsValues> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(PLUGIN_SETTINGS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, GamifyPluginSettingsValues> = {};
+    for (const [pluginId, settingsObj] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!pluginId || !settingsObj || typeof settingsObj !== "object" || Array.isArray(settingsObj)) {
+        continue;
+      }
+      const clean: GamifyPluginSettingsValues = {};
+      for (const [k, v] of Object.entries(settingsObj as Record<string, unknown>)) {
+        if (typeof k === "string" && k.length > 0 && (typeof v === "string" || typeof v === "boolean")) {
+          clean[k] = v;
+        }
+      }
+      out[pluginId] = clean;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeAllPluginSettingsRaw(all: Record<string, GamifyPluginSettingsValues>): boolean {
+  if (typeof localStorage === "undefined") return false;
+  try {
+    localStorage.setItem(PLUGIN_SETTINGS_STORAGE_KEY, JSON.stringify(all));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getDefaultPluginSettings(
+  schema?: GamifyPluginSettingField[]
+): GamifyPluginSettingsValues {
+  const defaults: GamifyPluginSettingsValues = {};
+  if (!Array.isArray(schema)) return defaults;
+  for (const field of schema) {
+    if (field.defaultValue !== undefined) {
+      defaults[field.key] = field.defaultValue;
+    } else if (field.type === "toggle") {
+      defaults[field.key] = false;
+    } else if (field.type === "select" && field.options && field.options.length > 0) {
+      defaults[field.key] = field.options[0];
+    } else {
+      defaults[field.key] = "";
+    }
+  }
+  return defaults;
+}
+
+// In-memory store for `type: "secret"` plugin settings.
+// Persisted only when encrypted via WebCrypto AES-256-GCM (`credentialVault.ts`);
+// never written in plaintext to `localStorage`.
+const pluginSecretSettingsMemory = new Map<string, Record<string, string>>();
+
+function getSecretFieldKeys(
+  pluginId: string,
+  schema?: GamifyPluginSettingField[]
+): Set<string> {
+  const effectiveSchema =
+    schema ?? gamifyPluginRegistry.listPlugins().find((p) => p.id === pluginId)?.settingsSchema;
+  const keys = new Set<string>();
+  if (Array.isArray(effectiveSchema)) {
+    for (const field of effectiveSchema) {
+      if (field.type === "secret" && typeof field.key === "string" && field.key) {
+        keys.add(field.key);
+      }
+    }
+  }
+  return keys;
+}
+
+function persistPluginSecretsAsync(): void {
+  if (typeof localStorage === "undefined") return;
+  const payload: Record<string, Record<string, string>> = {};
+  for (const [pid, fields] of pluginSecretSettingsMemory.entries()) {
+    if (Object.keys(fields).length > 0) {
+      payload[pid] = { ...fields };
+    }
+  }
+  if (Object.keys(payload).length === 0) {
+    try {
+      localStorage.removeItem(PLUGIN_SECRETS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  void sealPluginSecrets(payload)
+    .then((sealed) => {
+      if (!sealed) return;
+      try {
+        localStorage.setItem(PLUGIN_SECRETS_STORAGE_KEY, sealed);
+      } catch {
+        // ignore storage quota errors
+      }
+    })
+    .catch(() => {
+      // keep session-only in memory if encryption fails
+    });
+}
+
+export async function hydratePluginSecretSettings(): Promise<void> {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const raw = localStorage.getItem(PLUGIN_SECRETS_STORAGE_KEY);
+    if (!raw) return;
+    const unsealed = await unsealPluginSecrets(raw);
+    if (!unsealed) return;
+    for (const [pid, fields] of Object.entries(unsealed)) {
+      const existing = pluginSecretSettingsMemory.get(pid) ?? {};
+      pluginSecretSettingsMemory.set(pid, { ...fields, ...existing });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function clearPluginSecretSettings(): void {
+  pluginSecretSettingsMemory.clear();
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.removeItem(PLUGIN_SECRETS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function loadPluginSettings(
+  pluginId: string,
+  schema?: GamifyPluginSettingField[]
+): GamifyPluginSettingsValues {
+  const cleanId = pluginId.trim();
+  const defaults = getDefaultPluginSettings(schema);
+  if (!cleanId) return defaults;
+  const all = readAllPluginSettingsRaw();
+  const saved = { ...(all[cleanId] ?? {}) };
+  const secretKeys = getSecretFieldKeys(cleanId, schema);
+  const memSecrets = pluginSecretSettingsMemory.get(cleanId);
+  if (memSecrets) {
+    for (const [k, v] of Object.entries(memSecrets)) {
+      saved[k] = v;
+    }
+  } else if (secretKeys.size > 0) {
+    // Migrate any legacy plaintext secrets found in localStorage out to memory/vault
+    const migrated: Record<string, string> = {};
+    let hadLegacy = false;
+    for (const key of secretKeys) {
+      if (typeof saved[key] === "string" && saved[key] !== "") {
+        migrated[key] = saved[key] as string;
+        hadLegacy = true;
+      }
+    }
+    if (hadLegacy) {
+      pluginSecretSettingsMemory.set(cleanId, migrated);
+      if (all[cleanId]) {
+        for (const key of secretKeys) {
+          delete all[cleanId][key];
+        }
+        writeAllPluginSettingsRaw(all);
+      }
+      persistPluginSecretsAsync();
+    }
+  }
+  return { ...defaults, ...saved };
+}
+
+export function savePluginSettings(
+  pluginId: string,
+  values: GamifyPluginSettingsValues,
+  schema?: GamifyPluginSettingField[]
+): boolean {
+  const cleanId = pluginId.trim();
+  if (!cleanId) return false;
+  const secretKeys = getSecretFieldKeys(cleanId, schema);
+  const publicValues: GamifyPluginSettingsValues = {};
+  const secretValues: Record<string, string> = {};
+  for (const [k, v] of Object.entries(values)) {
+    if (typeof k !== "string" || k.length === 0) continue;
+    if (typeof v !== "string" && typeof v !== "boolean") continue;
+    if (secretKeys.has(k)) {
+      if (typeof v === "string" && v.length > 0) {
+        secretValues[k] = v;
+      }
+    } else {
+      publicValues[k] = v;
+    }
+  }
+  if (secretKeys.size > 0) {
+    if (Object.keys(secretValues).length > 0) {
+      pluginSecretSettingsMemory.set(cleanId, secretValues);
+    } else {
+      pluginSecretSettingsMemory.delete(cleanId);
+    }
+    persistPluginSecretsAsync();
+  }
+  const all = readAllPluginSettingsRaw();
+  all[cleanId] = publicValues;
+  return writeAllPluginSettingsRaw(all);
+}
+
+export function resetPluginSettings(
+  pluginId: string,
+  schema?: GamifyPluginSettingField[]
+): GamifyPluginSettingsValues {
+  const cleanId = pluginId.trim();
+  if (cleanId) {
+    const all = readAllPluginSettingsRaw();
+    delete all[cleanId];
+    writeAllPluginSettingsRaw(all);
+    if (pluginSecretSettingsMemory.delete(cleanId)) {
+      persistPluginSecretsAsync();
+    }
+  }
+  return getDefaultPluginSettings(schema);
+}
+
+export interface GamifyPluginActionContext {
+  track?: {
+    id?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    durationSecs?: number;
+  };
+  album?: {
+    id?: string;
+    name?: string;
+    artist?: string;
+  };
+  artist?: {
+    id?: string;
+    name?: string;
+  };
+}
+
+const TEMPLATE_TOKEN_RE = /\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}/g;
+
+function resolveAllowedTemplateToken(token: string, context: GamifyPluginActionContext): string {
+  switch (token) {
+    case "track.id":
+      return context.track?.id ?? "";
+    case "track.title":
+      return context.track?.title ?? "";
+    case "track.artist":
+      return context.track?.artist ?? "";
+    case "track.album":
+      return context.track?.album ?? "";
+    case "track.durationSecs":
+      return context.track?.durationSecs !== undefined ? String(context.track.durationSecs) : "";
+    case "album.id":
+      return context.album?.id ?? "";
+    case "album.name":
+      return context.album?.name ?? "";
+    case "album.artist":
+      return context.album?.artist ?? "";
+    case "artist.id":
+      return context.artist?.id ?? "";
+    case "artist.name":
+      return context.artist?.name ?? "";
+    default:
+      return "";
+  }
+}
+
+/**
+ * Safely interpolates declarative payload templates (`{{track.title}}`, `{{track.artist}}`,
+ * `{{album.name}}`, `{{artist.name}}`, etc.) using an explicit allowlist with zero JS eval.
+ */
+export function interpolatePluginPayload(
+  template: Record<string, string> | undefined,
+  context: GamifyPluginActionContext = {}
+): Record<string, string> {
+  if (!template || typeof template !== "object" || Array.isArray(template)) {
+    return {};
+  }
+  const result: Record<string, string> = {};
+  for (const [key, rawVal] of Object.entries(template)) {
+    if (typeof key !== "string" || key.length === 0 || typeof rawVal !== "string") continue;
+    result[key] = rawVal.replace(TEMPLATE_TOKEN_RE, (_match, token: string) =>
+      resolveAllowedTemplateToken(token, context)
+    );
+  }
+  return result;
+}
+
+const FORBIDDEN_EXTERNAL_HEADER_PREFIXES = ["x-emify-", "x-navidrome-", "x-subsonic-", "x-gamify-"];
+const FORBIDDEN_EXTERNAL_HEADER_NAMES = new Set<string>([
+  "cookie",
+  "set-cookie",
+  "host",
+  "origin",
+  "referer",
+]);
+
+function isSafeExternalHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower || !/^[a-z0-9-]+$/.test(lower)) return false;
+  if (FORBIDDEN_EXTERNAL_HEADER_NAMES.has(lower)) return false;
+  return !FORBIDDEN_EXTERNAL_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+export function normalizeRelativeActionPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
+  if (trimmed.includes("://") || trimmed.includes("..")) return null;
+  return trimmed;
+}
+
+function resolveEffectiveExternalBaseUrl(
+  manifest: GamifyPluginManifest,
+  settings: GamifyPluginSettingsValues
+): string {
+  const overrideCandidate =
+    (typeof settings.baseUrl === "string" && settings.baseUrl.trim()) ||
+    (typeof settings.serviceUrl === "string" && settings.serviceUrl.trim()) ||
+    (typeof settings.url === "string" && settings.url.trim()) ||
+    "";
+  if (overrideCandidate) return overrideCandidate;
+  return manifest.externalService?.baseUrl?.trim() ?? "";
+}
+
+function resolvePluginSpecificSecret(
+  manifest: GamifyPluginManifest,
+  settings: GamifyPluginSettingsValues,
+  explicitToken?: string
+): string | undefined {
+  if (typeof explicitToken === "string" && explicitToken.trim().length > 0) {
+    return explicitToken.trim();
+  }
+  const secretField = manifest.settingsSchema?.find((f) => f.type === "secret");
+  if (secretField) {
+    const val = settings[secretField.key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function createTimeoutSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`External plugin request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    },
+  };
+}
+
+export interface InvokeExternalPluginOptions {
+  companionBase?: string;
+  companionHeaders?: Record<string, string>;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  registry?: GamifyPluginRegistry;
+  timeoutMs?: number;
+  pluginAuthToken?: string;
+}
+
+export interface InvokeExternalPluginResult {
+  ok: boolean;
+  status?: number;
+  data?: unknown;
+  error?: string;
+  viaCompanion?: boolean;
+}
+
+/**
+ * Invokes a declarative GamifyAPI v2 external plugin action with:
+ * - Strict SSRF/scheme/metadata URL validation
+ * - 15s AbortController timeout & `redirect: "error"`
+ * - ZERO forwarding of Navidrome or Companion credentials to the external service
+ */
+export async function invokeExternalPluginAction(
+  pluginId: string,
+  actionId: string,
+  context: GamifyPluginActionContext = {},
+  companionOpts?: InvokeExternalPluginOptions
+): Promise<InvokeExternalPluginResult> {
+  const cleanPluginId = pluginId.trim();
+  const cleanActionId = actionId.trim();
+  if (!isSafePluginId(cleanPluginId)) {
+    return { ok: false, error: "Invalid plugin ID." };
+  }
+
+  const registry = companionOpts?.registry ?? gamifyPluginRegistry;
+  const manifest = registry.listPlugins().find((p) => p.id === cleanPluginId);
+  if (!manifest) {
+    return { ok: false, error: `Plugin '${cleanPluginId}' is not registered.` };
+  }
+  if (!registry.isPluginEnabled(cleanPluginId)) {
+    return { ok: false, error: `Plugin '${cleanPluginId}' is currently disabled.` };
+  }
+  if (!manifest.externalService) {
+    return { ok: false, error: `Plugin '${cleanPluginId}' does not declare an externalService.` };
+  }
+
+  const action = manifest.actions?.find((a) => a.id === cleanActionId);
+  if (!action) {
+    return { ok: false, error: `Action '${cleanActionId}' not found on plugin '${cleanPluginId}'.` };
+  }
+
+  const safePath = normalizeRelativeActionPath(action.path);
+  if (!safePath) {
+    return { ok: false, error: `Invalid action path '${action.path}'.` };
+  }
+
+  const settings = loadPluginSettings(cleanPluginId, manifest.settingsSchema);
+  const rawBaseUrl = resolveEffectiveExternalBaseUrl(manifest, settings);
+  const urlCheck = validateExternalPluginUrl(rawBaseUrl);
+  if (!urlCheck.valid || !urlCheck.normalizedUrl) {
+    return { ok: false, error: urlCheck.reason ?? "External service URL is blocked." };
+  }
+
+  const fetchFn = getFetchImpl(companionOpts?.fetchImpl);
+  if (!fetchFn) {
+    return { ok: false, error: "Fetch API is unavailable in this environment." };
+  }
+
+  const payload = interpolatePluginPayload(action.payloadTemplate, context);
+  const timeoutMs = companionOpts?.timeoutMs ?? EXTERNAL_PLUGIN_TIMEOUT_MS;
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs, companionOpts?.signal);
+
+  const authHeaderName = manifest.externalService.authHeader?.trim();
+  const pluginToken = resolvePluginSpecificSecret(
+    manifest,
+    settings,
+    companionOpts?.pluginAuthToken
+  );
+
+  try {
+    const companionBase = resolveCompanionApiBase(companionOpts?.companionBase);
+    if (companionBase) {
+      const proxyHeaders: Record<string, string> = {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        ...(companionOpts?.companionHeaders ?? {}),
+      };
+      const proxyBody: Record<string, unknown> = {
+        actionId: action.id,
+        method: action.method,
+        path: safePath,
+        payload,
+      };
+      if (authHeaderName && isSafeExternalHeaderName(authHeaderName) && pluginToken) {
+        proxyBody.pluginAuthHeader = authHeaderName;
+        proxyBody.pluginAuthValue = pluginToken;
+      }
+
+      const res = await fetchFn(
+        `${companionBase}/api/v1/plugins/${encodeURIComponent(cleanPluginId)}/invoke`,
+        {
+          method: "POST",
+          headers: proxyHeaders,
+          body: JSON.stringify(proxyBody),
+          redirect: "error",
+          signal,
+        }
+      );
+
+      const contentType = res.headers.get("content-type") ?? "";
+      const data = contentType.includes("application/json")
+        ? await res.json().catch(() => null)
+        : await res.text().catch(() => "");
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          data,
+          viaCompanion: true,
+          error:
+            typeof data === "string" && data.trim()
+              ? data.trim()
+              : `External plugin invoke failed (HTTP ${res.status})`,
+        };
+      }
+
+      return { ok: true, status: res.status, data, viaCompanion: true };
+    }
+
+    // Direct mode: ZERO Navidrome/Companion headers or ambient cookies are ever sent
+    const externalHeaders: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (action.method === "POST") {
+      externalHeaders["Content-Type"] = "application/json";
+    }
+    if (authHeaderName && isSafeExternalHeaderName(authHeaderName) && pluginToken) {
+      externalHeaders[authHeaderName] = pluginToken;
+    }
+
+    const targetUrl = `${urlCheck.normalizedUrl}${safePath}`;
+    const res = await fetchFn(targetUrl, {
+      method: action.method,
+      headers: externalHeaders,
+      body: action.method === "POST" ? JSON.stringify(payload) : undefined,
+      credentials: "omit",
+      redirect: "error",
+      signal,
+    });
+
+    const contentType = res.headers.get("content-type") ?? "";
+    const data = contentType.includes("application/json")
+      ? await res.json().catch(() => null)
+      : await res.text().catch(() => "");
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data,
+        viaCompanion: false,
+        error:
+          typeof data === "string" && data.trim()
+            ? data.trim()
+            : `External service responded with HTTP ${res.status}`,
+      };
+    }
+
+    return { ok: true, status: res.status, data, viaCompanion: false };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "External plugin action failed.",
+    };
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * Tests connectivity to a plugin's external service health endpoint (`healthPath || "/health"`)
+ * with strict URL validation, 15s timeout, `redirect: "error"`, and zero Navidrome/Companion creds.
+ */
+export async function testExternalPluginConnection(
+  manifest: GamifyPluginManifest,
+  settingsOverride?: GamifyPluginSettingsValues,
+  options?: { fetchImpl?: typeof fetch; signal?: AbortSignal; timeoutMs?: number }
+): Promise<{ ok: boolean; status?: number; latencyMs?: number; error?: string }> {
+  const settings = settingsOverride ?? loadPluginSettings(manifest.id, manifest.settingsSchema);
+  const rawBaseUrl = resolveEffectiveExternalBaseUrl(manifest, settings);
+  const urlCheck = validateExternalPluginUrl(rawBaseUrl);
+  if (!urlCheck.valid || !urlCheck.normalizedUrl) {
+    return { ok: false, error: urlCheck.reason ?? "Invalid external service URL." };
+  }
+
+  const rawHealthPath = manifest.externalService?.healthPath?.trim() || "/health";
+  const safeHealthPath = normalizeRelativeActionPath(rawHealthPath);
+  if (!safeHealthPath) {
+    return { ok: false, error: `Invalid healthPath '${rawHealthPath}'.` };
+  }
+
+  const fetchFn = getFetchImpl(options?.fetchImpl);
+  if (!fetchFn) {
+    return { ok: false, error: "Fetch API is unavailable in this environment." };
+  }
+
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const authHeaderName = manifest.externalService?.authHeader?.trim();
+  const pluginToken = resolvePluginSpecificSecret(manifest, settings);
+  if (authHeaderName && isSafeExternalHeaderName(authHeaderName) && pluginToken) {
+    headers[authHeaderName] = pluginToken;
+  }
+
+  const startedAt = Date.now();
+  const { signal, cleanup } = createTimeoutSignal(
+    options?.timeoutMs ?? EXTERNAL_PLUGIN_TIMEOUT_MS,
+    options?.signal
+  );
+
+  try {
+    const res = await fetchFn(`${urlCheck.normalizedUrl}${safeHealthPath}`, {
+      method: "GET",
+      headers,
+      credentials: "omit",
+      redirect: "error",
+      signal,
+    });
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        latencyMs,
+        error: `Health check failed (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, status: res.status, latencyMs };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Health check request failed.",
+    };
+  } finally {
+    cleanup();
   }
 }
 

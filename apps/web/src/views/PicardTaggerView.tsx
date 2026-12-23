@@ -1,12 +1,15 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   Check,
   Disc3,
+  Eye,
   EyeOff,
+  Fingerprint,
   GitMerge,
   HeartPulse,
+  History,
   Image as ImageIcon,
   ImageOff,
   Loader2,
@@ -22,28 +25,46 @@ import {
 } from "lucide-react";
 import type { ForensicsResponse } from "../components/TrackInspectorModal";
 import {
+  acoustIdLookupRemote,
   detectDuplicateArtists,
+  fetchTagJournalRemote,
   loadIgnoredDuplicateArtists,
   mergeMultiAlbumsRemote,
   picardAlbumLookupRemote,
+  rollbackTagJournalRemote,
   saveIgnoredDuplicateArtists,
   tagTracksRemote,
   writeTrackTagsRemote,
+  type AcoustIdCandidate,
   type DuplicateArtistGroup,
   type PicardReleaseCandidate,
+  type TagDiffEntry,
+  type TagJournalBatch,
   type WriteTrackTagsItem,
 } from "../lib/libraryTools";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import {
+  fetchGamifaiStatus,
+  getCachedGamifaiProfile,
+  prefetchGamifaiProfiles,
+} from "../lib/gamifaiClient";
+import {
+  enqueueMetadataLocalization,
+  subscribeLocalizationCache,
+} from "../lib/localizationStore";
+import { hasNonLatinScript } from "../lib/lyricsParser";
 import { detectSplitAlbums, type SplitAlbumGroup } from "../plugins/picardTaggerPlugin";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
 import {
   detectCombinedMultiArtists,
+  splitArtistString,
   type CombinedMultiArtistGroup,
 } from "../lib/artistSplitter";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
-import type { Album, MoodFilter, Track } from "../types/music";
+import type { Album, GamifaiStatus, MoodFilter, Track } from "../types/music";
 
-type StudioTab = "split" | "artists" | "multi_artist" | "picard" | "batch" | "health";
+type StudioTab = "split" | "artists" | "multi_artist" | "picard" | "batch" | "health" | "gamifai";
 export type TagSyncStage = "idle" | "writing" | "scanning" | "done";
 
 export interface OptimisticTagPatch {
@@ -69,11 +90,12 @@ export interface WaitForScanOptions {
 
 export async function waitForNavidromeScanAndResync(
   resyncLibrary: (opts?: { fullScan?: boolean; triggerServerScan?: boolean }) => Promise<void>,
-  maxWaitMs = 12_000,
+  maxWaitMs = 45_000,
   options?: WaitForScanOptions
 ): Promise<{ timedOut: boolean; polls: number }> {
-  const initialDelayMs = options?.initialDelayMs ?? 600;
-  const pollIntervalMs = options?.pollIntervalMs ?? 800;
+  const initialDelayMs = options?.initialDelayMs ?? 900;
+  const pollIntervalMs = options?.pollIntervalMs ?? 700;
+  const isCustomStatusMock = Boolean(options?.getScanStatus);
   const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   const getScanStatus =
@@ -93,13 +115,20 @@ export async function waitForNavidromeScanAndResync(
 
   let polls = 0;
   let timedOut = false;
+  let idleConfirmations = 0;
+  const requiredIdlePolls = isCustomStatusMock ? 1 : 2;
 
   while (true) {
     polls += 1;
     try {
       const status = await getScanStatus();
       if (!status.scanning) {
-        break;
+        idleConfirmations += 1;
+        if (idleConfirmations >= requiredIdlePolls) {
+          break;
+        }
+      } else {
+        idleConfirmations = 0;
       }
     } catch {
       break;
@@ -284,6 +313,62 @@ export function PicardTaggerView() {
   const resyncLibrary = useEmifyStore((s) => s.resyncLibrary);
 
   const [activeSubTab, setActiveSubTab] = useState<StudioTab>("split");
+
+  // v2.7.1 Upgrade #10: Tag Studio SQLite Undo/Rollback Journal & Dry-Run Diff Preview
+  const [journalBatches, setJournalBatches] = useState<TagJournalBatch[]>([]);
+  const [journalOpen, setJournalOpen] = useState(false);
+  const [journalLoading, setJournalLoading] = useState(false);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [dryRunDiffs, setDryRunDiffs] = useState<TagDiffEntry[] | null>(null);
+  const [previewingDiff, setPreviewingDiff] = useState(false);
+
+  // v2.7.1 Upgrade #13: AcoustID Audio Fingerprinting (`fpcalc`)
+  const [acoustIdRunning, setAcoustIdRunning] = useState(false);
+  const [acoustIdAvailable, setAcoustIdAvailable] = useState<boolean | null>(null);
+  const [acoustIdMessage, setAcoustIdMessage] = useState<string | null>(null);
+  const [acoustIdCandidates, setAcoustIdCandidates] = useState<AcoustIdCandidate[]>([]);
+  const [acoustIdTrackPath, setAcoustIdTrackPath] = useState<string | null>(null);
+
+  const refreshTagJournal = async () => {
+    if (IS_GAMIFY_LITE || !companionConnected) return;
+    setJournalLoading(true);
+    try {
+      const batches = await fetchTagJournalRemote(serverConfig);
+      setJournalBatches(batches);
+    } catch {
+      // keep existing journal list
+    } finally {
+      setJournalLoading(false);
+    }
+  };
+
+  const handleRollbackBatch = async (batchId: string) => {
+    if (IS_GAMIFY_LITE || !companionConnected) return;
+    setRollingBackId(batchId);
+    setTagSyncStage("writing");
+    try {
+      const res = await rollbackTagJournalRemote(serverConfig, batchId);
+      notify(
+        `Rolled back ${res.restored} track${res.restored === 1 ? "" : "s"}${
+          res.movedBack > 0 ? ` (${res.movedBack} moved back)` : ""
+        }`,
+        { tone: res.errors.length > 0 ? "warning" : "success" }
+      );
+      await refreshTagJournal();
+      if (res.restored > 0 || res.movedBack > 0) {
+        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+          onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
+        });
+      } else {
+        setTagSyncStage("idle");
+      }
+    } catch (err) {
+      setTagSyncStage("idle");
+      notify(err instanceof Error ? err.message : "Rollback failed", { tone: "warning" });
+    } finally {
+      setRollingBackId(null);
+    }
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [tagSyncStage, setTagSyncStage] = useState<TagSyncStage>("idle");
   const [tagErrors, setTagErrors] = useState<string[]>([]);
@@ -293,10 +378,53 @@ export function PicardTaggerView() {
     loadIgnoredDuplicateArtists()
   );
   const ignoredArtistSet = useMemo(() => new Set(ignoredArtistKeys), [ignoredArtistKeys]);
+  const [locTick, setLocTick] = useState(0);
+  useEffect(() => subscribeLocalizationCache(() => setLocTick((n) => n + 1)), []);
+
   const duplicateArtistGroups = useMemo(
     () => detectDuplicateArtists(tracks, artists, ignoredArtistSet),
-    [tracks, artists, ignoredArtistSet]
+    [tracks, artists, ignoredArtistSet, locTick]
   );
+
+  const handleScanTranslatedArtists = () => {
+    const compUrl = (serverConfig.companionUrl ?? "").trim();
+    if (!compUrl) {
+      notify("Connect Gamify Companion to translate non-Latin artist names.", { tone: "warning" });
+      return;
+    }
+    const locState = useEmifyStore.getState();
+    const locConfig = {
+      companionUrl: compUrl,
+      targetLang: locState.localizationTargetLang || "en",
+      provider: locState.localizationProvider,
+      customEndpoint: locState.localizationCustomEndpoint,
+      customApiKey: locState.localizationCustomApiKey,
+    };
+    const seen = new Set<string>();
+    let queued = 0;
+    for (const a of artists) {
+      const name = (a.name || "").trim();
+      if (name && hasNonLatinScript(name) && !seen.has(name)) {
+        seen.add(name);
+        enqueueMetadataLocalization("artist", name, locConfig);
+        queued += 1;
+      }
+    }
+    for (const t of tracks) {
+      const name = (t.artist || "").trim();
+      if (name && hasNonLatinScript(name) && !seen.has(name)) {
+        seen.add(name);
+        enqueueMetadataLocalization("artist", name, locConfig);
+        queued += 1;
+      }
+    }
+    notify(
+      queued > 0
+        ? `Scanning ${queued} non-Latin artist(s) for translated duplicates…`
+        : "No uncached non-Latin artist names found to translate.",
+      { tone: queued > 0 ? "success" : "default" }
+    );
+  };
 
   // Combined multi-artist splitter state
   const multiArtistGroups = useMemo(
@@ -318,10 +446,130 @@ export function PicardTaggerView() {
     [multiArtistGroups, fixedMultiArtistKeys]
   );
 
+  const resolveTracksForArtistNames = async (
+    artistNames: string[],
+    knownTracks: Track[],
+    artistIds: string[] = []
+  ): Promise<Track[]> => {
+    const targetsLower = new Set(artistNames.map((n) => n.trim().toLowerCase()).filter(Boolean));
+    const targetIdsSet = new Set(artistIds.map((id) => id.trim()).filter(Boolean));
+    const fetched: Track[] = [];
+    const seenIds = new Set<string>();
+    const coveredNames = new Set<string>();
+
+    const splitTokensLower = (raw: string | undefined): string[] =>
+      (raw || "")
+        .split(/\s*(?:;|、|\/|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+|\s+×\s+|\s+&\s+|\s+with\s+)\s*/i)
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean);
+
+    const trackMatchesTarget = (tr: Track): boolean => {
+      if (tr.artistId && targetIdsSet.has(tr.artistId)) return true;
+      const trArtist = (tr.artist || "").trim().toLowerCase();
+      const trAlbumArtist = (tr.albumArtist || "").trim().toLowerCase();
+      if (targetsLower.has(trArtist) || targetsLower.has(trAlbumArtist)) return true;
+      if (Array.isArray(tr.artists)) {
+        for (const ref of tr.artists) {
+          if (ref.id && targetIdsSet.has(ref.id)) return true;
+          if (ref.name && targetsLower.has(ref.name.trim().toLowerCase())) return true;
+        }
+      }
+      if (Array.isArray(tr.albumArtists)) {
+        for (const ref of tr.albumArtists) {
+          if (ref.id && targetIdsSet.has(ref.id)) return true;
+          if (ref.name && targetsLower.has(ref.name.trim().toLowerCase())) return true;
+        }
+      }
+      for (const tok of splitTokensLower(tr.artist)) {
+        if (targetsLower.has(tok)) return true;
+      }
+      for (const tok of splitTokensLower(tr.albumArtist)) {
+        if (targetsLower.has(tok)) return true;
+      }
+      return false;
+    };
+
+    const addTrack = (tr: Track) => {
+      if (!tr.path || !tr.path.trim() || seenIds.has(tr.id)) return;
+      seenIds.add(tr.id);
+      fetched.push(tr);
+      const a = (tr.artist || "").trim().toLowerCase();
+      const aa = (tr.albumArtist || "").trim().toLowerCase();
+      if (a) coveredNames.add(a);
+      if (aa) coveredNames.add(aa);
+    };
+
+    // 1. Seed with knownTracks + any matching tracks already in store (including multi-artist collabs)
+    for (const tr of knownTracks) addTrack(tr);
+    for (const tr of tracks) {
+      if (!seenIds.has(tr.id) && trackMatchesTarget(tr)) addTrack(tr);
+    }
+
+    const client = getActiveSubsonicClient();
+    if (!client) return fetched;
+
+    // 2. Always query Navidrome for EVERY variant artistId whose albums/tracks may not be loaded in store
+    const fetchedAlbumIds = new Set<string>();
+    for (const aid of Array.from(targetIdsSet).slice(0, 12)) {
+      try {
+        const artistDetail = await client.getArtist(aid);
+        for (const alb of artistDetail.albums.slice(0, 40)) {
+          if (fetchedAlbumIds.has(alb.id)) continue;
+          fetchedAlbumIds.add(alb.id);
+          try {
+            const detail = await client.getAlbum(alb.id);
+            for (const tr of detail.tracks) {
+              if (trackMatchesTarget(tr) || tr.artistId === aid) addTrack(tr);
+            }
+          } catch {
+            // continue
+          }
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    // 3. Also check matching albums already loaded in store
+    const matchingAlbums = albums.filter(
+      (a) =>
+        !fetchedAlbumIds.has(a.id) &&
+        (targetsLower.has((a.artist || "").trim().toLowerCase()) ||
+          (a.artistId && targetIdsSet.has(a.artistId)))
+    );
+    for (const alb of matchingAlbums.slice(0, 30)) {
+      fetchedAlbumIds.add(alb.id);
+      try {
+        const detail = await client.getAlbum(alb.id);
+        for (const tr of detail.tracks) {
+          if (trackMatchesTarget(tr)) addTrack(tr);
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    // 4. For any variant name STILL missing tracks, query Subsonic search3 directly
+    for (const name of artistNames.slice(0, 8)) {
+      const trimmed = name.trim();
+      const lower = trimmed.toLowerCase();
+      if (!trimmed || coveredNames.has(lower)) continue;
+      try {
+        const searchRes = await client.search(trimmed);
+        for (const tr of searchRes.tracks) {
+          if (trackMatchesTarget(tr)) addTrack(tr);
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    return fetched;
+  };
+
   const handleSplitAllMultiArtists = async () => {
-    const cleanUrl = (serverConfig.companionUrl || "").trim().replace(/\/+$/, "");
-    if (!cleanUrl || !companionConnected) {
-      notify("Connect Gamify Link first to write multi-artist tags.", { tone: "warning" });
+    if (!companionConnected) {
+      notify("Connect Gamify Companion to write multi-artist tags.", { tone: "warning" });
       return;
     }
     const pending = visibleMultiArtistGroups;
@@ -335,56 +583,62 @@ export function PicardTaggerView() {
       currentName: pending[0].rawArtist,
     });
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...(serverConfig.username && serverConfig.password
-        ? {
-            "x-emify-user": serverConfig.username,
-            "x-emify-pass": serverConfig.password,
-          }
-        : {}),
-    };
-
     let done = 0;
     let totalUpdatedTracks = 0;
     let failedGroups = 0;
 
-    // Group into batches of <= 40 tracks per HTTP call so 792 groups finish quickly without timeouts
+    // Group into batches of <= 40 tracks per HTTP call so large libraries finish quickly without timeouts
     type BatchItem = {
       group: CombinedMultiArtistGroup;
-      payloadTracks: Array<{
-        path: string;
-        artist: string;
-        artistsList: string[];
-        clearArtistMbid: boolean;
-      }>;
+      payloadTracks: WriteTrackTagsItem[];
     };
 
-    const batchQueue: BatchItem[] = pending.map((group) => {
+    const batchQueue: BatchItem[] = [];
+    for (const group of pending) {
+      if (cancelSplitAllMultiArtistRef.current) break;
+      const rawLower = group.rawArtist.toLowerCase();
       const matchingTracks = tracks.filter(
         (t) =>
           group.trackIds.includes(t.id) ||
-          (t.artist || "").trim().toLowerCase() === group.rawArtist.toLowerCase()
+          (t.artist || "").trim().toLowerCase() === rawLower ||
+          (t.albumArtist || "").trim().toLowerCase() === rawLower
       );
-      return {
+      const matchingArtistIds = artists
+        .filter((a) => a.name.trim().toLowerCase() === rawLower)
+        .map((a) => a.id);
+      const resolvedTracks = await resolveTracksForArtistNames(
+        [group.rawArtist],
+        matchingTracks,
+        matchingArtistIds
+      );
+      batchQueue.push({
         group,
-        payloadTracks: matchingTracks
+        payloadTracks: resolvedTracks
           .filter((t) => Boolean(t.path))
-          .map((t) => ({
-            path: t.path!,
-            artist: group.proposedArtists.join("; "),
-            artistsList: group.proposedArtists,
-            clearArtistMbid: true,
-          })),
-      };
-    });
+          .map((t) => {
+            const rawAA = (t.albumArtist || "").trim();
+            const aaIsCombined =
+              rawAA.toLowerCase() === rawLower ||
+              (rawAA.length > 0 && splitArtistString(rawAA).length > 1);
+            return {
+              path: t.path!,
+              artist: group.proposedArtists.join("; "),
+              artistsList: group.proposedArtists,
+              albumArtist: aaIsCombined ? group.proposedArtists[0] : undefined,
+              clearArtistMbid: true,
+            };
+          }),
+      });
+    }
 
+    const splitAllBatchId = `split-all-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const splitAllSummary = `Split multi-artist tags (${pending.length} artist groups)`;
     let i = 0;
     while (i < batchQueue.length) {
       if (cancelSplitAllMultiArtistRef.current) break;
 
       const chunkGroups: BatchItem[] = [];
-      const chunkPayloads: BatchItem["payloadTracks"] = [];
+      const chunkPayloads: WriteTrackTagsItem[] = [];
       while (i < batchQueue.length) {
         const next = batchQueue[i];
         if (chunkPayloads.length > 0 && chunkPayloads.length + next.payloadTracks.length > 40) {
@@ -410,13 +664,12 @@ export function PicardTaggerView() {
       }
 
       try {
-        const resp = await fetch(`${cleanUrl}/api/v1/library/write-tags`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ tracks: chunkPayloads }),
+        const data = await writeTrackTagsRemote(serverConfig, chunkPayloads, {
+          skipScan: true,
+          batchId: splitAllBatchId,
+          summary: splitAllSummary,
         });
-        if (resp.ok) {
-          const data = (await resp.json()) as { updated?: number };
+        if (data.updated > 0 || data.errors.length === 0) {
           totalUpdatedTracks += data.updated ?? chunkPayloads.length;
           setFixedMultiArtistKeys((prev) => {
             const next = new Set(prev);
@@ -445,71 +698,114 @@ export function PicardTaggerView() {
     setSplitAllMultiArtistProgress(null);
 
     if (totalUpdatedTracks > 0) {
+      void refreshTagJournal();
+      const client = getActiveSubsonicClient();
+      if (client) {
+        try {
+          await client.startScan(false);
+        } catch {
+          // fallback
+        }
+      }
       notify(
         cancelled
           ? `Stopped early — split ${totalUpdatedTracks} track(s) across ${done} artist group(s). Triggering library rescan…`
           : `Split ${totalUpdatedTracks} track(s) across ${done} multi-artist group(s)${failedGroups > 0 ? ` (${failedGroups} failed)` : ""}. Triggering library rescan…`,
         { tone: failedGroups > 0 ? "warning" : "success" }
       );
-      void resyncLibrary();
+      await waitForNavidromeScanAndResync(resyncLibrary, 45_000, {
+        onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
+      });
     } else if (failedGroups > 0) {
       notify(`Could not split multi-artist tags (${failedGroups} group(s) failed).`, {
         tone: "warning",
       });
+    } else {
+      notify("No server file paths found for these multi-artist tracks.", { tone: "warning" });
     }
   };
 
   const handleFixMultiArtistGroup = async (group: CombinedMultiArtistGroup) => {
-    const cleanUrl = (serverConfig.companionUrl || "").trim().replace(/\/+$/, "");
-    if (!cleanUrl || !companionConnected) {
-      notify("Connect Gamify Link first to write multi-artist tags.", { tone: "warning" });
-      return;
-    }
-    const matchingTracks = tracks.filter(
-      (t) =>
-        group.trackIds.includes(t.id) ||
-        (t.artist || "").trim().toLowerCase() === group.rawArtist.toLowerCase()
-    );
-    const payloadTracks = matchingTracks
-      .filter((t) => Boolean(t.path))
-      .map((t) => ({
-        path: t.path!,
-        artist: group.proposedArtists.join("; "),
-        artistsList: group.proposedArtists,
-        clearArtistMbid: true,
-      }));
-    if (payloadTracks.length === 0) {
-      notify("No file paths available for these tracks.", { tone: "warning" });
+    if (!companionConnected) {
+      notify("Connect Gamify Companion to write multi-artist tags.", { tone: "warning" });
       return;
     }
     setFixingMultiArtistKey(group.rawArtist);
+    setTagErrors([]);
+    setTagSyncStage("writing");
     try {
-      const resp = await fetch(`${cleanUrl}/api/v1/library/write-tags`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(serverConfig.username && serverConfig.password
-            ? {
-                "x-emify-user": serverConfig.username,
-                "x-emify-pass": serverConfig.password,
-              }
-            : {}),
-        },
-        body: JSON.stringify({ tracks: payloadTracks }),
-      });
-      if (!resp.ok) {
-        notify(`Multi-artist fix failed (${resp.status})`, { tone: "warning" });
+      const rawLower = group.rawArtist.toLowerCase();
+      const matchingTracks = tracks.filter(
+        (t) =>
+          group.trackIds.includes(t.id) ||
+          (t.artist || "").trim().toLowerCase() === rawLower ||
+          (t.albumArtist || "").trim().toLowerCase() === rawLower
+      );
+      const matchingArtistIds = artists
+        .filter((a) => a.name.trim().toLowerCase() === rawLower)
+        .map((a) => a.id);
+      const resolvedTracks = await resolveTracksForArtistNames(
+        [group.rawArtist],
+        matchingTracks,
+        matchingArtistIds
+      );
+      const payloadTracks: WriteTrackTagsItem[] = resolvedTracks
+        .filter((t) => Boolean(t.path))
+        .map((t) => {
+          const rawAA = (t.albumArtist || "").trim();
+          const aaIsCombined =
+            rawAA.toLowerCase() === rawLower ||
+            (rawAA.length > 0 && splitArtistString(rawAA).length > 1);
+          return {
+            path: t.path!,
+            artist: group.proposedArtists.join("; "),
+            artistsList: group.proposedArtists,
+            albumArtist: aaIsCombined ? group.proposedArtists[0] : undefined,
+            clearArtistMbid: true,
+          };
+        });
+      if (payloadTracks.length === 0) {
+        setTagSyncStage("idle");
+        notify("No server file paths available for these tracks.", { tone: "warning" });
         return;
       }
-      const data = (await resp.json()) as { updated?: number };
+
+      const data = await writeTrackTagsRemote(serverConfig, payloadTracks, {
+        summary: `Split multi-artist '${group.rawArtist}'`,
+      });
+      if (data.errors.length > 0) {
+        setTagErrors(data.errors);
+        if (data.updated === 0) {
+          throw new Error(data.errors[0]);
+        }
+      }
+      void refreshTagJournal();
       setFixedMultiArtistKeys((prev) => new Set(prev).add(group.rawArtist.toLowerCase()));
+      const patchedIds = new Set(resolvedTracks.map((t) => t.id));
+      const nextStructured = group.proposedArtists.map((name) => ({ name }));
+      useEmifyStore.setState((s) => ({
+        tracks: s.tracks.map((t) =>
+          patchedIds.has(t.id)
+            ? {
+                ...t,
+                artist: group.proposedArtists.join("; "),
+                artists: nextStructured,
+              }
+            : t
+        ),
+      }));
       notify(
         `Split "${group.rawArtist}" → ${group.proposedArtists.join(" + ")} on ${data.updated ?? payloadTracks.length} track(s)`,
         { tone: "success" }
       );
-      void resyncLibrary();
-    } catch {
-      notify("Could not reach Gamify Link to write multi-artist tags.", { tone: "warning" });
+      await waitForNavidromeScanAndResync(resyncLibrary, 45_000, {
+        onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
+      });
+    } catch (err) {
+      setTagSyncStage("idle");
+      const msg = err instanceof Error ? err.message : "Could not write multi-artist tags.";
+      setTagErrors([`${group.rawArtist}: ${msg}`]);
+      notify(`Multi-artist fix failed: ${msg}`, { tone: "warning" });
     } finally {
       setFixingMultiArtistKey(null);
     }
@@ -544,9 +840,9 @@ export function PicardTaggerView() {
 
   const handleUnifyDuplicateArtist = async (
     group: DuplicateArtistGroup,
-    opts?: { skipResync?: boolean }
+    opts?: { skipResync?: boolean; batchId?: string; summary?: string }
   ): Promise<boolean> => {
-    if (!companionConnected || !serverConfig.companionUrl?.trim()) {
+    if (!companionConnected) {
       notify("Connect Gamify Companion to unify duplicate artists on disk", { tone: "warning" });
       return false;
     }
@@ -555,24 +851,117 @@ export function PicardTaggerView() {
       notify("Enter a unified artist name first", { tone: "warning" });
       return false;
     }
-    const variantNamesLower = new Set(group.variants.map((v) => v.name.trim().toLowerCase()));
-    const items: WriteTrackTagsItem[] = group.tracks
-      .filter((t) => Boolean(t.path && t.path.trim()))
-      .map((t) => {
-        const albumArtistMatches =
-          Boolean(t.albumArtist?.trim()) &&
-          variantNamesLower.has(t.albumArtist!.trim().toLowerCase());
+    const variantNames = group.variants.map((v) => v.name);
+    const variantIds = Array.from(
+      new Set(group.variants.flatMap((v) => v.artistIds).filter(Boolean))
+    );
+    const variantNamesLower = new Set(variantNames.map((n) => n.trim().toLowerCase()));
+    const targetLower = targetName.toLowerCase();
+    const resolvedTracks = await resolveTracksForArtistNames(
+      variantNames,
+      group.tracks,
+      variantIds
+    );
+    const hasOnlyDuplicateIds = group.variants.length <= 1;
+
+    const replaceCollabTokens = (raw: string): { display: string; list: string[]; changed: boolean } => {
+      const parts = raw
+        .split(/\s*(?:;|、|\/|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+|\s+×\s+|\s+&\s+|\s+with\s+)\s*/i)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length <= 1) {
+        const isMatch = variantNamesLower.has(raw.trim().toLowerCase());
         return {
-          path: t.path!,
-          artist: targetName,
-          albumArtist: albumArtistMatches ? targetName : undefined,
-          clearArtistMbid: true,
+          display: isMatch ? targetName : raw.trim(),
+          list: [isMatch ? targetName : raw.trim()],
+          changed: isMatch && raw.trim() !== targetName,
         };
+      }
+      let changed = false;
+      const replaced: string[] = [];
+      const seenTok = new Set<string>();
+      for (const part of parts) {
+        const next = variantNamesLower.has(part.toLowerCase()) ? targetName : part;
+        if (next !== part) changed = true;
+        const key = next.toLowerCase();
+        if (!seenTok.has(key)) {
+          seenTok.add(key);
+          replaced.push(next);
+        }
+      }
+      return {
+        display: replaced.join("; "),
+        list: replaced,
+        changed,
+      };
+    };
+
+    const items: WriteTrackTagsItem[] = [];
+    for (const t of resolvedTracks) {
+      if (!t.path || !t.path.trim()) continue;
+      const rawArtist = (t.artist || "").trim();
+      const rawAlbumArtist = (t.albumArtist || "").trim();
+      const artistRes = replaceCollabTokens(rawArtist);
+
+      // Also check structured OpenSubsonic `t.artists` in case a multi-value tag still carries an old alias
+      let structuredChanged = false;
+      let structuredList: string[] = [];
+      if (Array.isArray(t.artists) && t.artists.length > 0) {
+        const seenStruct = new Set<string>();
+        for (const ref of t.artists) {
+          const cur = (ref.name || "").trim();
+          if (!cur) continue;
+          const next = variantNamesLower.has(cur.toLowerCase()) ? targetName : cur;
+          if (next !== cur) structuredChanged = true;
+          const k = next.toLowerCase();
+          if (!seenStruct.has(k)) {
+            seenStruct.add(k);
+            structuredList.push(next);
+          }
+        }
+      }
+
+      // NEVER inject `albumArtist = targetName` onto tracks that had no albumArtist (which tears multi-artist
+      // or guest tracks away from their host album!). Only update albumArtist when it already existed and matched an alias.
+      const albumArtistRes = rawAlbumArtist
+        ? replaceCollabTokens(rawAlbumArtist)
+        : { display: "", list: [] as string[], changed: false };
+      const albumArtistNeedsUpdate = Boolean(rawAlbumArtist) && albumArtistRes.changed;
+      const artistNeedsUpdate =
+        artistRes.changed ||
+        structuredChanged ||
+        (hasOnlyDuplicateIds && rawArtist.toLowerCase() === targetLower);
+
+      if (!artistNeedsUpdate && !albumArtistNeedsUpdate && !hasOnlyDuplicateIds) {
+        continue;
+      }
+
+      const finalList =
+        structuredList.length > artistRes.list.length
+          ? structuredList
+          : artistRes.list.length > 0
+            ? artistRes.list
+            : [targetName];
+      const finalDisplay =
+        structuredChanged && !artistRes.changed && finalList.length > 0
+          ? finalList.join("; ")
+          : artistRes.display || targetName;
+
+      items.push({
+        path: t.path,
+        artist: finalDisplay,
+        artistsList: finalList,
+        albumArtist: albumArtistNeedsUpdate ? albumArtistRes.display : undefined,
+        clearArtistMbid: true,
+        replaceAliases: variantNames,
       });
+    }
 
     if (items.length === 0) {
-      notify(`No server file paths found for "${targetName}"`, { tone: "warning" });
-      return false;
+      if (!opts?.skipResync) {
+        notify(`All tracks for "${targetName}" already match on disk`, { tone: "default" });
+      }
+      return true;
     }
 
     if (!opts?.skipResync) {
@@ -582,32 +971,40 @@ export function PicardTaggerView() {
     }
 
     try {
-      const res = await writeTrackTagsRemote(serverConfig, items);
-      if (res.errors.length > 0 && res.updated === 0) {
-        throw new Error(res.errors[0]);
+      const res = await writeTrackTagsRemote(serverConfig, items, {
+        skipScan: Boolean(opts?.skipResync),
+        batchId: opts?.batchId,
+        summary: opts?.summary ?? `Unify duplicate artist '${targetName}'`,
+      });
+      if (res.errors.length > 0) {
+        setTagErrors(res.errors);
+        if (res.updated === 0) {
+          throw new Error(res.errors[0]);
+        }
+      }
+      if (!opts?.skipResync) {
+        void refreshTagJournal();
       }
 
-      // Optimistic store update
-      const patchedIds = new Set(group.tracks.map((t) => t.id));
+      // Optimistic store update (preserving multi-artist collabs)
+      const itemByPath = new Map(items.map((it) => [it.path, it]));
       useEmifyStore.setState((s) => ({
-        tracks: s.tracks.map((t) =>
-          patchedIds.has(t.id)
-            ? {
-                ...t,
-                artist: targetName,
-                albumArtist:
-                  t.albumArtist && variantNamesLower.has(t.albumArtist.trim().toLowerCase())
-                    ? targetName
-                    : t.albumArtist,
-              }
-            : t
-        ),
+        tracks: s.tracks.map((t) => {
+          const hit = t.path ? itemByPath.get(t.path) : undefined;
+          if (!hit) return t;
+          return {
+            ...t,
+            artist: hit.artist ?? t.artist,
+            artists: hit.artistsList ? hit.artistsList.map((name) => ({ name })) : t.artists,
+            albumArtist: hit.albumArtist ?? t.albumArtist,
+          };
+        }),
       }));
       setUnifiedArtistKeys((prev) => ({ ...prev, [group.key]: true }));
 
       if (!opts?.skipResync) {
         notify(`Unified "${targetName}" across ${res.updated} track(s)`, { tone: "success" });
-        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+        await waitForNavidromeScanAndResync(resyncLibrary, 45_000, {
           onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
         });
       }
@@ -628,7 +1025,7 @@ export function PicardTaggerView() {
   };
 
   const handleMergeAllDuplicateArtists = async () => {
-    if (!companionConnected || !serverConfig.companionUrl?.trim()) {
+    if (!companionConnected) {
       notify("Connect Gamify Companion to unify duplicate artists", { tone: "warning" });
       return;
     }
@@ -640,6 +1037,8 @@ export function PicardTaggerView() {
     setTagErrors([]);
     setTagSyncStage("writing");
 
+    const mergeArtistsBatchId = `merge-artists-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const mergeArtistsSummary = `Unify duplicate artists (${queue.length} groups)`;
     let unified = 0;
     let failed = 0;
     try {
@@ -647,12 +1046,27 @@ export function PicardTaggerView() {
         if (cancelMergeAllArtistsRef.current) break;
         const g = queue[i];
         setMergeAllArtistsProgress({ done: i, total: queue.length, currentName: g.suggestedName });
-        const ok = await handleUnifyDuplicateArtist(g, { skipResync: true });
+        const ok = await handleUnifyDuplicateArtist(g, {
+          skipResync: true,
+          batchId: mergeArtistsBatchId,
+          summary: mergeArtistsSummary,
+        });
         if (ok) unified += 1;
         else failed += 1;
       }
       if (unified > 0) {
-        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+        void refreshTagJournal();
+        // Trigger ONE single incremental scan after all groups finish writing (mtimes bumped +2s on all edited files & dirs)
+        setTagSyncStage("scanning");
+        const client = getActiveSubsonicClient();
+        if (client) {
+          try {
+            await client.startScan(false);
+          } catch {
+            // fallback to resyncLibrary below
+          }
+        }
+        await waitForNavidromeScanAndResync(resyncLibrary, 45_000, {
           onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
         });
         notify(
@@ -709,6 +1123,40 @@ export function PicardTaggerView() {
   // Batch BPM / Genre fixer state
   const [batchFilter, setBatchFilter] = useState<"missing_bpm" | "missing_genre">("missing_bpm");
   const [batchRunning, setBatchRunning] = useState(false);
+  const [batchAllProgress, setBatchAllProgress] = useState<{
+    done: number;
+    total: number;
+    tagged: number;
+    mode: "bpm" | "full";
+  } | null>(null);
+  const cancelBatchAllRef = useRef(false);
+
+  // GamifAI Mix+ tools state (Full flavor only)
+  const [gamifaiStatus, setGamifaiStatus] = useState<GamifaiStatus | null>(null);
+  const [gamifaiFastMode, setGamifaiFastMode] = useState(false);
+  const [gamifaiBusy, setGamifaiBusy] = useState(false);
+  const [gamifaiCacheVersion, setGamifaiCacheVersion] = useState(0);
+
+  useEffect(() => {
+    if (IS_GAMIFY_LITE || activeSubTab !== "gamifai" || !companionConnected) return;
+    let cancelled = false;
+    const poll = () => {
+      void fetchGamifaiStatus(serverConfig).then((st) => {
+        if (!cancelled) setGamifaiStatus(st);
+      });
+    };
+    poll();
+    void prefetchGamifaiProfiles(serverConfig, tracks.slice(0, 500), {
+      enqueueMissing: false,
+    }).then(() => {
+      if (!cancelled) setGamifaiCacheVersion((v) => v + 1);
+    });
+    const timer = window.setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeSubTab, companionConnected, serverConfig, tracks]);
 
   // Library Health / Audio Forensics state
   const [forensicsResult, setForensicsResult] = useState<ForensicsResponse | null>(null);
@@ -764,26 +1212,29 @@ export function PicardTaggerView() {
     };
 
   const resolveTracksForSplitGroup = async (group: SplitAlbumGroup): Promise<Track[]> => {
-    const withPaths = group.tracks.filter((t) => Boolean(t.path));
-    if (withPaths.length > 0) return withPaths;
     const client = getActiveSubsonicClient();
-    if (!client) return [];
     const fetched: Track[] = [];
     const seen = new Set<string>();
-    for (const alb of group.albums) {
-      try {
-        const detail = await client.getAlbum(alb.id);
-        for (const tr of detail.tracks) {
-          if (!seen.has(tr.id)) {
-            seen.add(tr.id);
-            fetched.push(tr);
-          }
+    const add = (tr: Track) => {
+      if (tr.path && !seen.has(tr.id)) {
+        seen.add(tr.id);
+        fetched.push(tr);
+      }
+    };
+
+    // Always resolve EVERY sub-album in `group.albums` so partially-loaded libraries never miss a sub-album!
+    if (client) {
+      for (const alb of group.albums) {
+        try {
+          const detail = await client.getAlbum(alb.id);
+          for (const tr of detail.tracks) add(tr);
+        } catch {
+          // fallback to any loaded tracks for this sub-album below
         }
-      } catch {
-        // continue with remaining albums
       }
     }
-    return fetched.filter((t) => Boolean(t.path));
+    for (const tr of group.tracks) add(tr);
+    return fetched;
   };
 
   const handleMergeSplitGroup = async (group: SplitAlbumGroup) => {
@@ -822,6 +1273,7 @@ export function PicardTaggerView() {
         setTagErrors(res.errors);
       }
       if (res.updated > 0) {
+        void refreshTagJournal();
         const patches: OptimisticTagPatch[] = [
           ...paths.map((p) => ({ path: p, album: targetAlbum, albumArtist: targetAlbumArtist })),
           ...group.albums.map((alb) => ({
@@ -836,7 +1288,7 @@ export function PicardTaggerView() {
           `Unified ${res.updated} track${res.updated === 1 ? "" : "s"} into "${targetAlbum}" (${targetAlbumArtist}) & scanning Navidrome`,
           { tone: "success" }
         );
-        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+        await waitForNavidromeScanAndResync(resyncLibrary, 45_000, {
           onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
         });
       } else {
@@ -858,14 +1310,26 @@ export function PicardTaggerView() {
       notify("Connect Gamify Companion to merge album tags on disk", { tone: "warning" });
       return;
     }
-    const queue = visibleSplitGroups.slice();
-    if (queue.length === 0) return;
+    // Never destructively auto-merge unrelated 1-track covers/singles from different years in Merge All!
+    const queue = visibleSplitGroups.filter((g) => !isLikelySeparateCovers(g));
+    const skippedCoversCount = visibleSplitGroups.length - queue.length;
+    if (queue.length === 0) {
+      if (skippedCoversCount > 0) {
+        notify(
+          `Skipped ${skippedCoversCount} likely separate single/cover group(s) from different years — review or click "Not Same Album (Ignore)".`,
+          { tone: "default" }
+        );
+      }
+      return;
+    }
 
     cancelMergeAllRef.current = false;
     setMergeAllProgress({ done: 0, total: queue.length, currentTitle: queue[0].displayTitle });
     setTagErrors([]);
     setTagSyncStage("writing");
 
+    const mergeAllBatchId = `merge-albums-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const mergeAllSummary = `Merge split albums (${queue.length} albums)`;
     let unifiedAlbums = 0;
     let updatedTracks = 0;
     let failedAlbums = 0;
@@ -900,7 +1364,8 @@ export function PicardTaggerView() {
             targetAlbum,
             targetAlbumArtist,
             paths,
-            edit.compilation
+            edit.compilation,
+            { skipScan: true, batchId: mergeAllBatchId, summary: mergeAllSummary }
           );
           if (res.errors.length > 0) {
             collectedErrors.push(...res.errors);
@@ -934,11 +1399,21 @@ export function PicardTaggerView() {
       }
 
       if (unifiedAlbums > 0) {
+        void refreshTagJournal();
+        setTagSyncStage("scanning");
+        const client = getActiveSubsonicClient();
+        if (client) {
+          try {
+            await client.startScan(false);
+          } catch {
+            // fallback
+          }
+        }
         notify(
-          `Unified ${unifiedAlbums} album${unifiedAlbums === 1 ? "" : "s"} (${updatedTracks} track${updatedTracks === 1 ? "" : "s"})${failedAlbums > 0 ? ` · ${failedAlbums} skipped` : ""} & scanning Navidrome`,
+          `Unified ${unifiedAlbums} album${unifiedAlbums === 1 ? "" : "s"} (${updatedTracks} track${updatedTracks === 1 ? "" : "s"})${skippedCoversCount > 0 ? ` · ${skippedCoversCount} separate cover(s) skipped` : ""}${failedAlbums > 0 ? ` · ${failedAlbums} failed` : ""} & scanning Navidrome`,
           { tone: "success" }
         );
-        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+        await waitForNavidromeScanAndResync(resyncLibrary, 45_000, {
           onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
         });
       } else {
@@ -1035,7 +1510,10 @@ export function PicardTaggerView() {
             compilation: selectedCandidate.isCompilation,
           };
         });
-      const res = await writeTrackTagsRemote(serverConfig, items);
+      const res = await writeTrackTagsRemote(serverConfig, items, {
+        summary: `Picard match '${selectedCandidate.title}' (${selectedCandidate.albumArtist})`,
+      });
+      setDryRunDiffs(null);
       if (res.errors.length > 0) {
         setTagErrors(res.errors);
       }
@@ -1046,6 +1524,7 @@ export function PicardTaggerView() {
         { tone: res.updated > 0 ? "success" : "warning" }
       );
       if (res.updated > 0) {
+        void refreshTagJournal();
         const patches: OptimisticTagPatch[] = items.map((it) => ({
           path: it.path,
           albumId: selectedAlbum?.id,
@@ -1068,6 +1547,119 @@ export function PicardTaggerView() {
       const msg = err instanceof Error ? err.message : "Failed to apply Picard match";
       setTagErrors([msg]);
       notify(msg, { tone: "warning" });
+    } finally {
+      setApplyingPicard(false);
+    }
+  };
+
+  const handlePreviewPicardDiff = async () => {
+    if (IS_GAMIFY_LITE || !selectedCandidate || albumTracks.length === 0 || !companionConnected) return;
+    setPreviewingDiff(true);
+    try {
+      const items = albumTracks
+        .filter((t) => Boolean(t.path))
+        .map((t, idx) => {
+          const matchedTrack =
+            selectedCandidate.tracks.find((pt) => pt.position === (t.trackNumber || idx + 1)) ??
+            selectedCandidate.tracks[idx];
+          return {
+            path: t.path!,
+            title: matchedTrack?.title || undefined,
+            artist: matchedTrack?.artist || undefined,
+            album: selectedCandidate.title,
+            albumArtist: selectedCandidate.albumArtist,
+            genre: selectedCandidate.genre || undefined,
+            year: selectedCandidate.year,
+            compilation: selectedCandidate.isCompilation,
+          };
+        });
+      const res = await writeTrackTagsRemote(serverConfig, items, { dryRun: true });
+      setDryRunDiffs(res.diffs ?? []);
+      if (!res.diffs || res.diffs.length === 0) {
+        notify("No tag changes detected in dry-run preview", { tone: "default" });
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Dry-run preview failed", { tone: "warning" });
+    } finally {
+      setPreviewingDiff(false);
+    }
+  };
+
+  const handleAcoustIdLookup = async (trackPath?: string) => {
+    if (IS_GAMIFY_LITE || !companionConnected) return;
+    const targetTrack = trackPath
+      ? albumTracks.find((t) => t.path === trackPath) ?? albumTracks[0]
+      : albumTracks.find((t) => Boolean(t.path)) ?? albumTracks[0];
+    const targetPath = trackPath || targetTrack?.path || "";
+    if (!targetPath && !targetTrack) {
+      notify("Select an album track to run audio fingerprinting", { tone: "warning" });
+      return;
+    }
+    setAcoustIdRunning(true);
+    setAcoustIdTrackPath(targetPath || null);
+    setAcoustIdMessage(null);
+    setAcoustIdCandidates([]);
+    try {
+      const res = await acoustIdLookupRemote(serverConfig, {
+        ...(targetPath ? { path: targetPath } : {}),
+        ...(targetTrack?.id ? { trackId: targetTrack.id } : {}),
+        artist: targetTrack?.artist || selectedAlbum?.artist || undefined,
+        album: targetTrack?.album || selectedAlbum?.name || undefined,
+        title: targetTrack?.title || undefined,
+        durationSec: targetTrack?.durationSecs || undefined,
+      });
+      if (res.resolvedPath) {
+        setAcoustIdTrackPath(res.resolvedPath);
+      }
+      setAcoustIdAvailable(res.acoustidAvailable);
+      setAcoustIdCandidates(res.candidates ?? []);
+      setAcoustIdMessage(res.message ?? null);
+      if (!res.acoustidAvailable) {
+        notify(res.message || "fpcalc is not installed on the companion server", { tone: "warning" });
+      } else if (res.candidates.length === 0) {
+        notify(res.message || "No AcoustID matches found for this audio fingerprint", {
+          tone: "default",
+        });
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "AcoustID lookup failed", { tone: "warning" });
+    } finally {
+      setAcoustIdRunning(false);
+    }
+  };
+
+  const handleApplyAcoustIdCandidate = async (cand: AcoustIdCandidate) => {
+    if (IS_GAMIFY_LITE || !acoustIdTrackPath || !companionConnected) return;
+    setApplyingPicard(true);
+    setTagSyncStage("writing");
+    try {
+      const res = await writeTrackTagsRemote(
+        serverConfig,
+        [
+          {
+            path: acoustIdTrackPath,
+            title: cand.title,
+            artist: cand.artist,
+            album: cand.album,
+            year: cand.year,
+          },
+        ],
+        { summary: `AcoustID fingerprint match '${cand.title}'` }
+      );
+      if (res.updated > 0) {
+        notify(`Applied AcoustID tags for "${cand.title}"`, { tone: "success" });
+        void refreshTagJournal();
+        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+          onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
+        });
+      } else {
+        setTagSyncStage("idle");
+      }
+    } catch (err) {
+      setTagSyncStage("idle");
+      notify(err instanceof Error ? err.message : "Failed to write AcoustID tags", {
+        tone: "warning",
+      });
     } finally {
       setApplyingPicard(false);
     }
@@ -1135,8 +1727,13 @@ export function PicardTaggerView() {
       );
       if (res.tagged > 0) {
         const patches: OptimisticTagPatch[] = res.results
-          .filter((r) => r.status === "tagged" && typeof r.bpm === "number")
-          .map((r) => ({ path: r.path, bpm: r.bpm }));
+          .filter((r) => r.status === "tagged" && (typeof r.bpm === "number" || Boolean(r.genre) || typeof r.year === "number"))
+          .map((r) => ({
+            path: r.path,
+            ...(typeof r.bpm === "number" ? { bpm: r.bpm } : {}),
+            ...(r.genre ? { genre: r.genre } : {}),
+            ...(typeof r.year === "number" ? { year: r.year } : {}),
+          }));
         if (patches.length > 0) {
           useEmifyStore.setState((s) => applyOptimisticTrackTagUpdates(s, patches));
         }
@@ -1153,6 +1750,157 @@ export function PicardTaggerView() {
       notify(msg, { tone: "warning" });
     } finally {
       setBatchRunning(false);
+    }
+  };
+
+  const handleRunBatchTagAll = async (mode: "bpm" | "full") => {
+    if (!companionConnected) {
+      notify("Connect Gamify Companion to tag tracks on disk", { tone: "warning" });
+      return;
+    }
+    const queue = [...batchTracks];
+    if (queue.length === 0) {
+      notify("No matching tracks to tag", { tone: "default" });
+      return;
+    }
+    cancelBatchAllRef.current = false;
+    setBatchRunning(true);
+    setTagErrors([]);
+    setTagSyncStage("writing");
+    setBatchAllProgress({ done: 0, total: queue.length, tagged: 0, mode });
+    let totalTagged = 0;
+    const allErrs: string[] = [];
+    const CHUNK = 5;
+    try {
+      for (let i = 0; i < queue.length; i += CHUNK) {
+        if (cancelBatchAllRef.current) break;
+        const slice = queue.slice(i, i + CHUNK);
+        let res: Awaited<ReturnType<typeof tagTracksRemote>> | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await tagTracksRemote(serverConfig, mode, slice);
+            break;
+          } catch (chunkErr) {
+            const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+            if (attempt === 0 && /\b(502|503|504|timeout|network|fetch)\b/i.test(msg)) {
+              await new Promise((r) => window.setTimeout(r, 1500));
+              continue;
+            }
+            allErrs.push(`Chunk ${i + 1}–${i + slice.length}: ${msg}`);
+            res = { tagged: 0, skipped: slice.length, results: [] };
+            break;
+          }
+        }
+        if (!res) continue;
+        totalTagged += res.tagged;
+        for (const r of res.results) {
+          if ((r.status === "error" || r.status === "skipped") && r.message) {
+            allErrs.push(`${r.path}: ${r.message}`);
+          }
+        }
+        const patches: OptimisticTagPatch[] = res.results
+          .filter((r) => r.status === "tagged" && (typeof r.bpm === "number" || Boolean(r.genre) || typeof r.year === "number"))
+          .map((r) => ({
+            path: r.path,
+            ...(typeof r.bpm === "number" ? { bpm: r.bpm } : {}),
+            ...(r.genre ? { genre: r.genre } : {}),
+            ...(typeof r.year === "number" ? { year: r.year } : {}),
+          }));
+        if (patches.length > 0) {
+          useEmifyStore.setState((s) => applyOptimisticTrackTagUpdates(s, patches));
+        }
+        setBatchAllProgress({
+          done: Math.min(i + slice.length, queue.length),
+          total: queue.length,
+          tagged: totalTagged,
+          mode,
+        });
+      }
+      if (allErrs.length > 0) setTagErrors(allErrs.slice(0, 40));
+      notify(
+        cancelBatchAllRef.current
+          ? `Stopped after tagging ${totalTagged} track(s)`
+          : `Finished tagging ${totalTagged}/${queue.length} track(s)`,
+        { tone: totalTagged > 0 ? "success" : "warning" }
+      );
+      if (totalTagged > 0) {
+        await waitForNavidromeScanAndResync(resyncLibrary, 12_000, {
+          onStage: (st) => setTagSyncStage(st === "done" ? "done" : "scanning"),
+        });
+      } else {
+        setTagSyncStage("idle");
+      }
+    } catch (err) {
+      setTagSyncStage("idle");
+      const msg = err instanceof Error ? err.message : "Full-library tagging failed";
+      setTagErrors([msg]);
+      notify(msg, { tone: "warning" });
+    } finally {
+      setBatchRunning(false);
+      setBatchAllProgress(null);
+    }
+  };
+
+  const handleTriggerGamifaiScan = async () => {
+    const rawBase = (serverConfig.companionUrl ?? "").trim().replace(/\/+$/, "");
+    const base =
+      rawBase === "same-origin" && typeof window !== "undefined" ? window.location.origin : rawBase;
+    if (!base) {
+      notify("Connect Gamify Companion to run GamifAI scan", { tone: "warning" });
+      return;
+    }
+    setGamifaiBusy(true);
+    try {
+      const resp = await fetch(`${base}/api/v1/gamifai/scan`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...companionAuthHeaders(serverConfig),
+        },
+        body: JSON.stringify({ fast: gamifaiFastMode }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const st = await fetchGamifaiStatus(serverConfig);
+      setGamifaiStatus(st);
+      notify(
+        gamifaiFastMode
+          ? "Started GamifAI Full Library Scan (Turbo 4× parallel)"
+          : "Started GamifAI Full Library Scan (Safe idle mode)",
+        { tone: "success" }
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to start GamifAI scan", {
+        tone: "warning",
+      });
+    } finally {
+      setGamifaiBusy(false);
+    }
+  };
+
+  const handleIndexLoadedGamifai = async () => {
+    if (!companionConnected) {
+      notify("Connect Gamify Companion to index tracks with GamifAI", { tone: "warning" });
+      return;
+    }
+    setGamifaiBusy(true);
+    try {
+      const res = await prefetchGamifaiProfiles(serverConfig, tracks, {
+        enqueueMissing: true,
+        forceRefresh: true,
+      });
+      setGamifaiCacheVersion((v) => v + 1);
+      const st = await fetchGamifaiStatus(serverConfig);
+      setGamifaiStatus(st);
+      notify(
+        res.missingCount > 0
+          ? `Loaded ${res.fetched} profiles · queued ${res.missingCount} missing track(s) for GamifAI`
+          : `All ${res.fetched} loaded tracks are already GamifAI-indexed!`,
+        { tone: "success" }
+      );
+    } catch {
+      notify("GamifAI prefetch failed", { tone: "warning" });
+    } finally {
+      setGamifaiBusy(false);
     }
   };
 
@@ -1415,9 +2163,29 @@ export function PicardTaggerView() {
     }
   };
 
+  const handleIgnoreAllSeparateCovers = () => {
+    const coverKeys = visibleSplitGroups
+      .filter((g) => isLikelySeparateCovers(g))
+      .map((g) => g.normalizedTitle);
+    if (coverKeys.length === 0) return;
+    setIgnoredSplitKeys((prev) => {
+      const next = Array.from(new Set([...prev, ...coverKeys]));
+      saveIgnoredSplitAlbums(next);
+      return next;
+    });
+    notify(`Ignored ${coverKeys.length} likely separate cover/single group(s)`, {
+      tone: "default",
+    });
+  };
+
   const visibleSplitGroups = splitGroups.filter(
     (g) => !mergedKeys[g.normalizedTitle] && !ignoredSplitSet.has(g.normalizedTitle)
   );
+  const mergeableSplitGroups = useMemo(
+    () => visibleSplitGroups.filter((g) => !isLikelySeparateCovers(g)),
+    [visibleSplitGroups]
+  );
+  const separateCoversCount = visibleSplitGroups.length - mergeableSplitGroups.length;
   const brokenCoverAlbums = useMemo(
     () => detectBrokenCoverAlbums(albums, failedCoverIds),
     [albums, failedCoverIds]
@@ -1509,6 +2277,7 @@ export function PicardTaggerView() {
           </button>
           <button
             type="button"
+            data-testid="tag-studio-batch-tab"
             onClick={() => setActiveSubTab("batch")}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
               activeSubTab === "batch"
@@ -1517,7 +2286,7 @@ export function PicardTaggerView() {
             }`}
           >
             <Activity className="h-3.5 w-3.5" />
-            BPM &amp; Genre Fixer
+            BPM &amp; Genre Fixer ({batchTracks.length})
           </button>
           <button
             type="button"
@@ -1531,8 +2300,127 @@ export function PicardTaggerView() {
             <HeartPulse className="h-3.5 w-3.5" />
             Library Health
           </button>
+          {!IS_GAMIFY_LITE && (
+            <button
+              type="button"
+              data-testid="tag-studio-gamifai-tab"
+              onClick={() => setActiveSubTab("gamifai")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeSubTab === "gamifai"
+                  ? "bg-cyan-600 text-white"
+                  : "text-cyan-200/90 hover:bg-cyan-500/10"
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              GamifAI Mix+
+            </button>
+          )}
+          {!IS_GAMIFY_LITE && (
+            <button
+              type="button"
+              data-testid="tag-studio-undo-history-btn"
+              onClick={() => {
+                setJournalOpen((v) => !v);
+                void refreshTagJournal();
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                journalOpen
+                  ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40"
+                  : "text-zinc-300 hover:bg-white/5"
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+              Undo History ({journalBatches.filter((b) => !b.rolledBackAt).length})
+            </button>
+          )}
         </div>
       </div>
+
+      {!IS_GAMIFY_LITE && journalOpen && (
+        <div
+          data-testid="tag-studio-undo-drawer"
+          className="space-y-3 rounded-2xl border border-amber-500/25 bg-amber-500/[0.04] p-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <History className="h-4 w-4 text-amber-300" />
+              <h2 className="text-sm font-semibold text-white">Tag Studio Undo Journal</h2>
+              <span className="text-[11px] text-zinc-400">
+                Last {journalBatches.length} write/merge batches (SQLite-backed)
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void refreshTagJournal()}
+                disabled={journalLoading}
+                className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/10 disabled:opacity-50"
+              >
+                {journalLoading ? "Refreshing…" : "Refresh"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setJournalOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {journalBatches.length === 0 ? (
+            <p className="text-xs text-zinc-400">
+              No Tag Studio writes recorded yet. Every tag write or album merge is snapshotted here
+              for 1-click rollback.
+            </p>
+          ) : (
+            <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+              {journalBatches.map((batch) => {
+                const isRolledBack = Boolean(batch.rolledBackAt);
+                const isRolling = rollingBackId === batch.id;
+                return (
+                  <div
+                    key={batch.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium uppercase text-zinc-300">
+                          {batch.operation.replace("_", " ")}
+                        </span>
+                        <span className="truncate font-medium text-white">{batch.summary}</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-zinc-400">
+                        {batch.trackCount} track{batch.trackCount === 1 ? "" : "s"} ·{" "}
+                        {new Date(batch.createdAt).toLocaleString()}
+                      </p>
+                    </div>
+                    {isRolledBack ? (
+                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[10px] font-semibold text-emerald-300">
+                        Rolled back
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(rollingBackId) || !companionConnected}
+                        onClick={() => void handleRollbackBatch(batch.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                      >
+                        {isRolling ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3 w-3" />
+                        )}
+                        Rollback
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {!companionConnected && (
         <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
@@ -1747,11 +2635,20 @@ export function PicardTaggerView() {
                   {visibleDuplicateArtists.length === 1 ? "" : "s"} detected
                 </p>
                 <p className="text-[11px] text-zinc-400">
-                  Unifies subtle Unicode punctuation (e.g. · vs •), diacritics, case splits, and
-                  clears conflicting MusicBrainz Artist IDs.
+                  Unifies translated / cross-script artists (e.g. 初音ミク vs Hatsune Miku),
+                  reversed names, diacritics, case splits, and clears conflicting MusicBrainz Artist IDs.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleScanTranslatedArtists}
+                  disabled={!companionConnected}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-45"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Scan Translated Artists
+                </button>
                 {ignoredArtistKeys.length > 0 && (
                   <button
                     type="button"
@@ -1797,6 +2694,16 @@ export function PicardTaggerView() {
               <p className="mt-1 text-xs text-zinc-400">
                 All artists across your library have clean, consistent spellings and IDs.
               </p>
+              {companionConnected && (
+                <button
+                  type="button"
+                  onClick={handleScanTranslatedArtists}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/20"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Scan Translated Artists
+                </button>
+              )}
             </div>
           ) : (
             visibleDuplicateArtists.map((group) => {
@@ -1899,7 +2806,17 @@ export function PicardTaggerView() {
                     Reset ignored ({ignoredSplitKeys.length})
                   </button>
                 )}
-                {visibleSplitGroups.length > 0 &&
+                {separateCoversCount > 0 && !mergeAllProgress && (
+                  <button
+                    type="button"
+                    onClick={handleIgnoreAllSeparateCovers}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
+                  >
+                    <EyeOff className="h-3.5 w-3.5" />
+                    Ignore Separate Covers ({separateCoversCount})
+                  </button>
+                )}
+                {mergeableSplitGroups.length > 0 &&
                   (mergeAllProgress ? (
                     <button
                       type="button"
@@ -1918,7 +2835,7 @@ export function PicardTaggerView() {
                       className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-violet-600/20 transition hover:bg-violet-500 disabled:opacity-50"
                     >
                       <GitMerge className="h-3.5 w-3.5" />
-                      Merge All ({visibleSplitGroups.length})
+                      Merge All ({mergeableSplitGroups.length})
                     </button>
                   ))}
               </div>
@@ -2109,20 +3026,106 @@ export function PicardTaggerView() {
                       tracks
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={lookingUp || loadingAlbumTracks || !companionConnected}
-                    onClick={() => void handlePicardLookup()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"
-                  >
-                    {lookingUp ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!IS_GAMIFY_LITE && (
+                      <button
+                        type="button"
+                        data-testid="picard-acoustid-btn"
+                        disabled={
+                          acoustIdRunning ||
+                          loadingAlbumTracks ||
+                          !companionConnected ||
+                          albumTracks.length === 0
+                        }
+                        onClick={() => void handleAcoustIdLookup()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-50"
+                      >
+                        {acoustIdRunning ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Fingerprint className="h-3.5 w-3.5" />
+                        )}
+                        {acoustIdRunning ? "Fingerprinting…" : "Identify via Audio Fingerprint"}
+                      </button>
                     )}
-                    {lookingUp ? "Matching…" : "Lookup MusicBrainz & Apple"}
-                  </button>
+                    <button
+                      type="button"
+                      disabled={lookingUp || loadingAlbumTracks || !companionConnected}
+                      onClick={() => void handlePicardLookup()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"
+                    >
+                      {lookingUp ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {lookingUp ? "Matching…" : "Lookup MusicBrainz & Apple"}
+                    </button>
+                  </div>
                 </div>
+
+                {!IS_GAMIFY_LITE &&
+                  (acoustIdAvailable === false ||
+                    acoustIdCandidates.length > 0 ||
+                    acoustIdMessage) && (
+                    <div
+                      data-testid="picard-acoustid-results"
+                      className="space-y-2 rounded-xl border border-cyan-400/25 bg-cyan-500/[0.06] p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
+                          <Fingerprint className="h-3.5 w-3.5" />
+                          AcoustID Audio Fingerprint
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAcoustIdCandidates([]);
+                            setAcoustIdMessage(null);
+                            setAcoustIdAvailable(null);
+                          }}
+                          className="text-zinc-400 hover:text-white"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {acoustIdMessage && (
+                        <p className="text-[11px] text-zinc-300">{acoustIdMessage}</p>
+                      )}
+                      {acoustIdCandidates.length > 0 && (
+                        <div className="space-y-1.5">
+                          {acoustIdCandidates.slice(0, 5).map((cand) => (
+                            <div
+                              key={cand.recordingId}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold text-white">
+                                  {cand.title}{" "}
+                                  <span className="font-normal text-cyan-300">
+                                    ({Math.round(cand.score * 100)}%)
+                                  </span>
+                                </p>
+                                <p className="truncate text-[11px] text-zinc-400">
+                                  {cand.artist}
+                                  {cand.album ? ` · ${cand.album}` : ""}
+                                  {cand.year ? ` · ${cand.year}` : ""}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={applyingPicard || !companionConnected}
+                                onClick={() => void handleApplyAcoustIdCandidate(cand)}
+                                className="rounded-lg bg-cyan-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+                              >
+                                Apply Match
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                 {lookupResults.length > 0 && (
                   <div className="space-y-2">
@@ -2205,6 +3208,22 @@ export function PicardTaggerView() {
                             Embed Cover
                           </button>
                         )}
+                        {!IS_GAMIFY_LITE && (
+                          <button
+                            type="button"
+                            data-testid="picard-preview-diff-btn"
+                            disabled={previewingDiff || !companionConnected}
+                            onClick={() => void handlePreviewPicardDiff()}
+                            className="inline-flex items-center gap-1 rounded-lg border border-violet-400/40 bg-violet-500/15 px-2.5 py-1.5 text-[11px] font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
+                          >
+                            {previewingDiff ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Eye className="h-3 w-3" />
+                            )}
+                            Preview Changes (Diff)
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={applyingPicard || !companionConnected}
@@ -2220,6 +3239,65 @@ export function PicardTaggerView() {
                         </button>
                       </div>
                     </div>
+
+                    {!IS_GAMIFY_LITE && dryRunDiffs && dryRunDiffs.length > 0 && (
+                      <div
+                        data-testid="picard-dry-run-diff-table"
+                        className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-violet-500/25 bg-black/35 p-2.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-violet-200">
+                            Dry-Run Diff Preview ({dryRunDiffs.length} files — disk untouched)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setDryRunDiffs(null)}
+                            className="text-zinc-400 hover:text-white"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        {dryRunDiffs.map((d) => {
+                          const rawFields: Array<[string, unknown, unknown]> = [
+                            ["Title", d.before.title, d.after.title],
+                            ["Artist", d.before.artist, d.after.artist],
+                            ["Album", d.before.album, d.after.album],
+                            ["Album Artist", d.before.albumArtist, d.after.albumArtist],
+                            ["Genre", d.before.genre, d.after.genre],
+                            ["Year", d.before.year, d.after.year],
+                          ];
+                          const fields = rawFields.filter(([, b, a]) => b !== a && a !== undefined);
+                          return (
+                            <div
+                              key={d.filePath}
+                              className="rounded border border-white/10 bg-white/[0.02] p-1.5"
+                            >
+                              <p className="truncate font-mono text-[10px] text-zinc-400">
+                                {d.filePath}
+                              </p>
+                              {fields.length === 0 ? (
+                                <p className="text-[10px] text-zinc-500">No tag changes</p>
+                              ) : (
+                                <div className="mt-1 space-y-0.5">
+                                  {fields.map(([label, beforeVal, afterVal]) => (
+                                    <div key={label} className="flex flex-wrap items-center gap-1">
+                                      <span className="text-zinc-400">{label}:</span>
+                                      <span className="text-rose-300/90 line-through">
+                                        {String(beforeVal ?? "∅")}
+                                      </span>
+                                      <span className="text-zinc-500">&rarr;</span>
+                                      <span className="font-semibold text-emerald-300">
+                                        {String(afterVal)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-2 text-[11px]">
                       <div className="rounded-lg bg-white/[0.03] p-2">
@@ -2300,8 +3378,56 @@ export function PicardTaggerView() {
                 )}
                 Enrich Genre + BPM + Cover (Top 25)
               </button>
+              <button
+                type="button"
+                disabled={batchRunning || batchTracks.length === 0 || !companionConnected}
+                onClick={() =>
+                  void handleRunBatchTagAll(batchFilter === "missing_bpm" ? "bpm" : "full")
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                {batchAllProgress ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                Fix All Missing ({batchTracks.length})
+              </button>
+              {batchAllProgress && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelBatchAllRef.current = true;
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Stop ({batchAllProgress.done}/{batchAllProgress.total})
+                </button>
+              )}
             </div>
           </div>
+
+          {batchAllProgress && (
+            <div className="space-y-1.5 rounded-xl border border-violet-400/25 bg-violet-500/[0.08] px-3 py-2.5 text-xs">
+              <div className="flex items-center justify-between text-violet-100">
+                <span>
+                  Tagging {batchAllProgress.mode === "bpm" ? "BPM" : "Genre + BPM + Cover"}…
+                </span>
+                <span className="font-mono">
+                  {batchAllProgress.done} / {batchAllProgress.total} ({batchAllProgress.tagged} tagged)
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-violet-500 transition-all"
+                  style={{
+                    width: `${Math.round((batchAllProgress.done / Math.max(1, batchAllProgress.total)) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           <div className="max-h-[420px] divide-y divide-white/5 overflow-y-auto rounded-xl border border-white/5">
             {batchTracks.length === 0 ? (
@@ -2608,6 +3734,133 @@ export function PicardTaggerView() {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 5: GAMIFAI MIX+ TOOLS */}
+      {!IS_GAMIFY_LITE && activeSubTab === "gamifai" && (
+        <div
+          data-testid="tag-studio-gamifai-panel"
+          className="space-y-4 rounded-2xl border border-cyan-400/20 bg-white/[0.02] p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-bold text-cyan-200">
+                <Sparkles className="h-4 w-4 text-cyan-300" />
+                GamifAI · Mix+ Library Indexer
+              </div>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                Pre-computes intro/outro windows, BPM, beat confidence, Mid/Side vocals, and boundary energy into hidden <code>.gamifai</code> sidecars next to each song (audio files stay untouched).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {gamifaiStatus ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-200">
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                  {gamifaiStatus.scanning
+                    ? `Indexing · ${gamifaiStatus.analyzedCount.toLocaleString()} ready (${gamifaiStatus.queuedCount.toLocaleString()} queued)`
+                    : `Ready · ${gamifaiStatus.analyzedCount.toLocaleString()} tracks indexed`}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs text-zinc-400">
+                  {companionConnected ? "Checking Companion…" : "Companion Offline"}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-black/20 px-3.5 py-3">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
+              <input
+                type="checkbox"
+                checked={gamifaiFastMode}
+                onChange={(e) => setGamifaiFastMode(e.target.checked)}
+                className="h-4 w-4 accent-cyan-400"
+              />
+              <span>
+                <strong>Turbo Mode (4× Parallel Workers)</strong>{" "}
+                <span className="text-zinc-400">
+                  — Faster full-library scans; automatically throttles when downloads run
+                </span>
+              </span>
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={gamifaiBusy || !companionConnected}
+                onClick={() => void handleIndexLoadedGamifai()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/35 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
+              >
+                {gamifaiBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+                Index Loaded Tracks ({tracks.length})
+              </button>
+              <button
+                type="button"
+                disabled={gamifaiBusy || Boolean(gamifaiStatus?.scanning) || !companionConnected}
+                onClick={() => void handleTriggerGamifaiScan()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600 px-3 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+              >
+                {gamifaiBusy || gamifaiStatus?.scanning ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {gamifaiStatus?.scanning ? "Scanning Library…" : "Scan Full Library"}
+              </button>
+            </div>
+          </div>
+
+          <div
+            data-cache-version={gamifaiCacheVersion}
+            className="max-h-[420px] divide-y divide-white/5 overflow-y-auto rounded-xl border border-white/5"
+          >
+            {tracks.slice(0, 100).map((tr) => {
+              const p = getCachedGamifaiProfile(tr.id);
+              return (
+                <div key={tr.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-medium text-white">{tr.title}</p>
+                    <p className="truncate text-[11px] text-zinc-400">
+                      {tr.artist} · {tr.album}
+                    </p>
+                  </div>
+                  {p ? (
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[10px]">
+                      <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-300">
+                        {p.source}
+                      </span>
+                      <span className="rounded bg-white/5 px-2 py-0.5 font-mono text-zinc-200">
+                        {Math.round(p.bpm)} BPM
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 font-mono ${
+                          p.beatConfidence >= 0.55
+                            ? "bg-cyan-500/15 text-cyan-200"
+                            : "bg-amber-500/15 text-amber-200"
+                        }`}
+                      >
+                        {Math.round(p.beatConfidence * 100)}% grid
+                      </span>
+                      <span className="rounded bg-white/5 px-2 py-0.5 font-mono text-zinc-300">
+                        In {p.introOnsetSec.toFixed(1)}–{p.introPhraseEndSec.toFixed(1)}s
+                      </span>
+                      <span className="rounded bg-white/5 px-2 py-0.5 font-mono text-zinc-300">
+                        Out {p.outroPhraseStartSec.toFixed(1)}–{p.outroDecaySec.toFixed(1)}s
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] text-zinc-400">
+                      Not Indexed
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

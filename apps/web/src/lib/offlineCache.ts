@@ -1,4 +1,5 @@
 import type { LyricLine, Track } from "../types/music";
+import { IS_GAMIFY_LITE } from "./appFlavor";
 import { getNativeBridge } from "./nativeBridge";
 
 let persistenceRequested = false;
@@ -40,6 +41,8 @@ interface StoredTrackRecord {
   serverId?: string;
   /** `"manual"` = pinned explicit download (exempt from cache quota & LRU eviction); `"precache"` = auto-cached. */
   origin?: "manual" | "precache";
+  /** Codec used when cached offline (e.g. `"opus"` when cached via `opus_160`). */
+  cachedCodec?: string;
 }
 
 let activeOfflineServerId: string | null = null;
@@ -83,6 +86,7 @@ export interface SaveOfflineOptions {
   savedAt?: number;
   downloadGeneration?: number;
   origin?: "manual" | "precache";
+  cachedCodec?: string;
   shouldAbort?: () => boolean;
   onPersisting?: () => void;
 }
@@ -515,10 +519,11 @@ export async function saveOfflineTrack(
 
     const savedAt = nextSavedAt(options.savedAt);
     const downloadGeneration = options.downloadGeneration ?? allocateOfflineDownloadGeneration();
-    const storedTrack: Track = {
+    const storedTrack: Track & { cachedCodec?: string } = {
       ...track,
       source: "downloaded",
       offlineOrigin: origin,
+      ...(options.cachedCodec ? { cachedCodec: options.cachedCodec } : {}),
       streamUrl: undefined, // regenerated from Blob on load
     };
 
@@ -555,6 +560,7 @@ export async function saveOfflineTrack(
         downloadGeneration,
         serverId: currentServerId ?? undefined,
         origin,
+        ...(options.cachedCodec ? { cachedCodec: options.cachedCodec } : {}),
       },
       options.shouldAbort,
       options.onPersisting
@@ -758,8 +764,9 @@ export async function listOfflineTracks(): Promise<{ tracks: Track[]; totalBytes
           ...r.track,
           source: "downloaded" as const,
           offlineOrigin: r.origin,
+          ...(r.cachedCodec ? { cachedCodec: r.cachedCodec } : {}),
           streamUrl,
-        });
+        } as Track & { cachedCodec?: string });
       }
       return { tracks, totalBytes };
     } catch {
@@ -1006,4 +1013,242 @@ export async function clearCachedLyrics(): Promise<void> {
   } catch {
     // ignore
   }
+}
+
+// ============================================================================
+// v2.7.1 (#18): Smart Auto-Offline Rules & Mobile "Cache as Opus 160 kbps"
+// ============================================================================
+
+export type OfflineCacheFormat = "original" | "opus_160";
+
+export interface AutoOfflineConfig {
+  autoSyncStarred: boolean;
+  autoSyncSmartPlaylistIds: string[];
+  wifiOnly: boolean;
+  cacheFormat: OfflineCacheFormat;
+  maxAutoOfflineGb: number;
+}
+
+export const AUTO_OFFLINE_CONFIG_KEY = "gamify_auto_offline_config_v1";
+
+export const DEFAULT_AUTO_OFFLINE_CONFIG: AutoOfflineConfig = {
+  autoSyncStarred: false,
+  autoSyncSmartPlaylistIds: [],
+  wifiOnly: true,
+  cacheFormat: "original",
+  maxAutoOfflineGb: 4,
+};
+
+function sanitizeAutoOfflineConfig(raw: Partial<AutoOfflineConfig> | null | undefined): AutoOfflineConfig {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_AUTO_OFFLINE_CONFIG };
+  const ids = Array.isArray(raw.autoSyncSmartPlaylistIds)
+    ? Array.from(
+        new Set(
+          raw.autoSyncSmartPlaylistIds
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            .map((id) => id.trim())
+        )
+      )
+    : [];
+  const maxGb =
+    typeof raw.maxAutoOfflineGb === "number" && Number.isFinite(raw.maxAutoOfflineGb)
+      ? Math.max(0.25, Math.min(256, raw.maxAutoOfflineGb))
+      : DEFAULT_AUTO_OFFLINE_CONFIG.maxAutoOfflineGb;
+  const cacheFormat: OfflineCacheFormat =
+    !IS_GAMIFY_LITE && raw.cacheFormat === "opus_160" ? "opus_160" : "original";
+  return {
+    autoSyncStarred: !IS_GAMIFY_LITE && Boolean(raw.autoSyncStarred),
+    autoSyncSmartPlaylistIds: IS_GAMIFY_LITE ? [] : ids,
+    wifiOnly: raw.wifiOnly !== undefined ? Boolean(raw.wifiOnly) : true,
+    cacheFormat,
+    maxAutoOfflineGb: maxGb,
+  };
+}
+
+export function loadAutoOfflineConfig(): AutoOfflineConfig {
+  if (IS_GAMIFY_LITE || typeof localStorage === "undefined") {
+    return { ...DEFAULT_AUTO_OFFLINE_CONFIG };
+  }
+  try {
+    const raw = localStorage.getItem(AUTO_OFFLINE_CONFIG_KEY);
+    if (!raw) return { ...DEFAULT_AUTO_OFFLINE_CONFIG };
+    return sanitizeAutoOfflineConfig(JSON.parse(raw) as Partial<AutoOfflineConfig>);
+  } catch {
+    return { ...DEFAULT_AUTO_OFFLINE_CONFIG };
+  }
+}
+
+const autoOfflineListeners = new Set<() => void>();
+
+export function subscribeAutoOfflineConfig(listener: () => void): () => void {
+  autoOfflineListeners.add(listener);
+  return () => {
+    autoOfflineListeners.delete(listener);
+  };
+}
+
+export function saveAutoOfflineConfig(patch: Partial<AutoOfflineConfig>): AutoOfflineConfig {
+  const merged = sanitizeAutoOfflineConfig({ ...loadAutoOfflineConfig(), ...patch });
+  if (!IS_GAMIFY_LITE && typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(AUTO_OFFLINE_CONFIG_KEY, JSON.stringify(merged));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  for (const fn of autoOfflineListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+  return merged;
+}
+
+export function isOnWifiOrUnmeteredNetwork(): boolean {
+  if (typeof navigator === "undefined") return true;
+  const conn = (
+    navigator as Navigator & {
+      connection?: { type?: string; saveData?: boolean };
+    }
+  ).connection;
+  if (!conn) return true;
+  if (conn.saveData) return false;
+  if (conn.type === "cellular") return false;
+  return true;
+}
+
+export function estimateOfflineTrackBytes(
+  track: Pick<Track, "durationSecs" | "sizeBytes" | "bitrateKbps">,
+  cacheFormat: OfflineCacheFormat
+): number {
+  const durationSecs = Number.isFinite(track.durationSecs) && track.durationSecs > 0 ? track.durationSecs : 210;
+  if (cacheFormat === "opus_160") {
+    // 160 kbps = 20 KB/s (+ ~4% Ogg/Opus container overhead)
+    return Math.round(durationSecs * 20_800);
+  }
+  if (typeof track.sizeBytes === "number" && Number.isFinite(track.sizeBytes) && track.sizeBytes > 0) {
+    return track.sizeBytes;
+  }
+  const kbps =
+    typeof track.bitrateKbps === "number" && Number.isFinite(track.bitrateKbps) && track.bitrateKbps > 0
+      ? track.bitrateKbps
+      : 900; // default FLAC-class estimate
+  return Math.round((durationSecs * kbps * 1000) / 8);
+}
+
+export interface AutoOfflineEvaluationInput {
+  config: AutoOfflineConfig;
+  allTracks: Track[];
+  smartPlaylistTracksById?: Record<string, Track[]>;
+  cachedTrackIds: ReadonlySet<string>;
+  currentOfflineBytes: number;
+  isWifi?: boolean;
+}
+
+export interface AutoOfflineEvaluationResult {
+  allowed: boolean;
+  reason?: "lite_disabled" | "no_rules_enabled" | "cellular_blocked" | "quota_full";
+  candidates: Track[];
+  cacheFormat: OfflineCacheFormat;
+  cachedCodec?: "opus";
+  remainingBudgetBytes: number;
+}
+
+/**
+ * Evaluates Smart Auto-Offline rules (Starred tracks + selected Smart Playlists)
+ * respecting Wi-Fi-only policy, existing offline cache, and `maxAutoOfflineGb` budget.
+ */
+export function evaluateAutoOfflineCandidates(
+  input: AutoOfflineEvaluationInput
+): AutoOfflineEvaluationResult {
+  if (IS_GAMIFY_LITE) {
+    return {
+      allowed: false,
+      reason: "lite_disabled",
+      candidates: [],
+      cacheFormat: "original",
+      remainingBudgetBytes: 0,
+    };
+  }
+
+  const cfg = sanitizeAutoOfflineConfig(input.config);
+  const hasRules = cfg.autoSyncStarred || cfg.autoSyncSmartPlaylistIds.length > 0;
+  if (!hasRules) {
+    return {
+      allowed: false,
+      reason: "no_rules_enabled",
+      candidates: [],
+      cacheFormat: cfg.cacheFormat,
+      cachedCodec: cfg.cacheFormat === "opus_160" ? "opus" : undefined,
+      remainingBudgetBytes: 0,
+    };
+  }
+
+  const onWifi = input.isWifi ?? isOnWifiOrUnmeteredNetwork();
+  if (cfg.wifiOnly && !onWifi) {
+    return {
+      allowed: false,
+      reason: "cellular_blocked",
+      candidates: [],
+      cacheFormat: cfg.cacheFormat,
+      cachedCodec: cfg.cacheFormat === "opus_160" ? "opus" : undefined,
+      remainingBudgetBytes: 0,
+    };
+  }
+
+  const maxBytes = Math.round(cfg.maxAutoOfflineGb * 1024 * 1024 * 1024);
+  let remaining = Math.max(0, maxBytes - Math.max(0, input.currentOfflineBytes));
+  if (remaining <= 0) {
+    return {
+      allowed: false,
+      reason: "quota_full",
+      candidates: [],
+      cacheFormat: cfg.cacheFormat,
+      cachedCodec: cfg.cacheFormat === "opus_160" ? "opus" : undefined,
+      remainingBudgetBytes: 0,
+    };
+  }
+
+  const seen = new Set<string>();
+  const pool: Track[] = [];
+  const pushTrack = (t: Track) => {
+    if (!t?.id || t.source === "local_private" || input.cachedTrackIds.has(t.id) || seen.has(t.id)) {
+      return;
+    }
+    seen.add(t.id);
+    pool.push(t);
+  };
+
+  if (cfg.autoSyncStarred) {
+    for (const t of input.allTracks) {
+      if (t.starred) pushTrack(t);
+    }
+  }
+
+  if (cfg.autoSyncSmartPlaylistIds.length > 0 && input.smartPlaylistTracksById) {
+    for (const plId of cfg.autoSyncSmartPlaylistIds) {
+      const list = input.smartPlaylistTracksById[plId];
+      if (!Array.isArray(list)) continue;
+      for (const t of list) pushTrack(t);
+    }
+  }
+
+  const candidates: Track[] = [];
+  for (const t of pool) {
+    const est = estimateOfflineTrackBytes(t, cfg.cacheFormat);
+    if (est <= remaining) {
+      candidates.push(t);
+      remaining -= est;
+    }
+  }
+
+  return {
+    allowed: true,
+    candidates,
+    cacheFormat: cfg.cacheFormat,
+    cachedCodec: cfg.cacheFormat === "opus_160" ? "opus" : undefined,
+    remainingBudgetBytes: remaining,
+  };
 }

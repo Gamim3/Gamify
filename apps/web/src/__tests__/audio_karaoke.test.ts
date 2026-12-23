@@ -390,8 +390,9 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       await engine.loadAndPlay(trackA, true);
       engine.preloadNext(trackB);
 
-      const expectedA = Math.pow(10, -6 / 20);
-      const expectedB = Math.pow(10, -3 / 20);
+      // Unified -16.0 LUFS target (+2 dB over -18.0 LUFS ReplayGain 2.0 tag reference)
+      const expectedA = Math.pow(10, (-6 + 2) / 20);
+      const expectedB = Math.pow(10, (-3 + 2) / 20);
       const deckAGain = mock.gains[0];
       const deckBGain = mock.gains[1];
       expect(deckAGain.gain.value).toBeCloseTo(expectedA, 4);

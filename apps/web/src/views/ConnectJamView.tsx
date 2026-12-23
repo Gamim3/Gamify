@@ -38,7 +38,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { JamidromePanel } from "../components/JamidromePanel";
+import { MobileP2pLinkPanel } from "../components/MobileP2pLinkPanel";
 import { QrCodeSvg } from "../components/QrCodeSvg";
 import {
   formatCastDiagnostics,
@@ -46,6 +46,9 @@ import {
   validateManualCastTarget,
 } from "../lib/castManager";
 import { generateTunableRadio } from "../lib/radioEngine";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { companionAuthHeaders } from "../store/clientContext";
+import { computeBeatPulseScale, computeVoteSkipThreshold } from "../components/JamGuestView";
 import { resolveJamMediaUrl } from "../lib/realtimeClient";
 import { getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
@@ -195,6 +198,8 @@ export function ConnectJamView() {
   const [jamSearchQuery, setJamSearchQuery] = useState("");
   const [jamSearchResults, setJamSearchResults] = useState<JamTrackRef[]>([]);
   const [searchingJam, setSearchingJam] = useState(false);
+  const [voteSkipEnabled, setVoteSkipEnabled] = useState(true);
+  const [togglingVoteSkip, setTogglingVoteSkip] = useState(false);
 
   // AudioMuse-AI fingerprint quick-add picks
   const [musePicks, setMusePicks] = useState<Track[]>([]);
@@ -227,8 +232,61 @@ export function ConnectJamView() {
     }
   }, [sessionStatus, companionUrl, wsStatus, connectRealtime]);
 
-  // Track search inside active Jam session
+  // Sync host vote-skip toggle state when entering a Jam room
   const activeJamRoomCode = jamSession?.roomCode ?? null;
+  useEffect(() => {
+    if (IS_GAMIFY_LITE || !activeJamRoomCode || !companionUrl) return;
+    let cancelled = false;
+    const headers: Record<string, string> = {
+      ...companionAuthHeaders(serverConfig),
+    };
+    if (jamHostToken) headers["X-Jam-Host-Token"] = jamHostToken;
+    else if (jamParticipantToken) headers["X-Jam-Token"] = jamParticipantToken;
+    void fetch(`${companionUrl}/api/v1/jam/${encodeURIComponent(activeJamRoomCode)}/vote-skip`, {
+      headers,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { voteSkipEnabled?: boolean } | null) => {
+        if (!cancelled && typeof d?.voteSkipEnabled === "boolean") {
+          setVoteSkipEnabled(d.voteSkipEnabled);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeJamRoomCode, companionUrl, jamHostToken, jamParticipantToken, serverConfig]);
+
+  const handleToggleVoteSkipConfig = async () => {
+    if (IS_GAMIFY_LITE || !activeJamRoomCode || !companionUrl || !isJamHost) return;
+    const next = !voteSkipEnabled;
+    setTogglingVoteSkip(true);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...companionAuthHeaders(serverConfig),
+      };
+      if (jamHostToken) headers["X-Jam-Host-Token"] = jamHostToken;
+      const res = await fetch(
+        `${companionUrl}/api/v1/jam/${encodeURIComponent(activeJamRoomCode)}/vote-skip`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ enabled: next }),
+        }
+      );
+      if (res.ok) {
+        setVoteSkipEnabled(next);
+        notify(next ? "50% Vote-to-Skip enabled" : "Vote-to-Skip disabled");
+      }
+    } catch {
+      notify("Could not update Vote-to-Skip setting", { tone: "warning" });
+    } finally {
+      setTogglingVoteSkip(false);
+    }
+  };
+
+  // Track search inside active Jam session
   useEffect(() => {
     if (!activeJamRoomCode) {
       setJamSearchResults([]);
@@ -282,11 +340,7 @@ export function ConnectJamView() {
     setMuseLoading(true);
     setMuseSeedLabel(`${museSeedTrack.title} — ${museSeedTrack.artist}`);
 
-    const authHeaders: Record<string, string> = {};
-    if (serverConfig.username && serverConfig.password) {
-      authHeaders["X-Emify-User"] = serverConfig.username;
-      authHeaders["X-Emify-Pass"] = serverConfig.password;
-    }
+    const authHeaders = companionAuthHeaders(serverConfig);
 
     const inJamIds = new Set<string>([
       museSeedTrack.id,
@@ -935,6 +989,21 @@ export function ConnectJamView() {
                       >
                         Guests can play/skip
                       </button>
+                      {!IS_GAMIFY_LITE && (
+                        <button
+                          type="button"
+                          data-testid="jam-host-vote-skip-toggle"
+                          disabled={togglingVoteSkip}
+                          onClick={() => void handleToggleVoteSkipConfig()}
+                          className={`inline-flex h-7 items-center rounded-full border px-2.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                            voteSkipEnabled
+                              ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                              : "border-white/10 bg-white/[0.04] text-zinc-400"
+                          }`}
+                        >
+                          50% Vote-to-Skip: {voteSkipEnabled ? "On" : "Off"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -989,9 +1058,11 @@ export function ConnectJamView() {
                         </button>
                       </div>
                     )}
-                    {canVoteInJam && (() => {
+                    {canVoteInJam && (IS_GAMIFY_LITE || voteSkipEnabled) && (() => {
                       const skipVoters = jamSession.skipVoterIds ?? [];
-                      const needed = Math.floor(jamSession.participants.length / 2) + 1;
+                      const needed = IS_GAMIFY_LITE
+                        ? Math.floor(jamSession.participants.length / 2) + 1
+                        : computeVoteSkipThreshold(jamSession.participants.length);
                       const pid = jamParticipantId || localDeviceId;
                       const votedSkip = skipVoters.includes(pid);
                       return (
@@ -1085,17 +1156,23 @@ export function ConnectJamView() {
                         {emoji}
                       </button>
                     ))}
-                    {jamReactions.slice(-4).map((rx) => (
-                      <span
-                        key={rx.id}
-                        className="animate-view-enter inline-flex items-center gap-1 rounded-full bg-violet-500/20 px-2 py-0.5 text-[11px] text-violet-100 ring-1 ring-violet-400/30"
-                      >
-                        <span>{rx.emoji}</span>
-                        <span className="max-w-[80px] truncate text-[10px] text-violet-200">
-                          {rx.displayName || "Listener"}
+                    {jamReactions.slice(-4).map((rx) => {
+                      const pulse = IS_GAMIFY_LITE
+                        ? 1
+                        : computeBeatPulseScale(jamSession.positionMs + (Date.now() - jamSession.anchorServerTsMs));
+                      return (
+                        <span
+                          key={rx.id}
+                          style={IS_GAMIFY_LITE ? undefined : { transform: `scale(${pulse})` }}
+                          className="animate-view-enter inline-flex items-center gap-1 rounded-full bg-violet-500/20 px-2 py-0.5 text-[11px] text-violet-100 ring-1 ring-violet-400/30 transition-transform duration-150"
+                        >
+                          <span>{rx.emoji}</span>
+                          <span className="max-w-[80px] truncate text-[10px] text-violet-200">
+                            {rx.displayName || "Listener"}
+                          </span>
                         </span>
-                      </span>
-                    ))}
+                      );
+                    })}
                   </div>
                   <button
                     type="button"
@@ -2199,8 +2276,9 @@ export function ConnectJamView() {
         )}
       </section>
 
-      {/* Optional External Jamidrome Room (only rendered when enabled in Settings) */}
-      <JamidromePanel />
+      {/* Serverless WebRTC Direct P2P Link (works without Companion server) */}
+      <MobileP2pLinkPanel />
+
     </div>
   );
 }

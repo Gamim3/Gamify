@@ -74,11 +74,72 @@ pub fn native_audio_list_devices() -> Vec<AudioOutputDevice> {
     }
 }
 
+fn validate_load_track_uri(raw_uri: &str) -> Result<(), String> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid track URI: empty or contains NUL byte".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("Invalid track URL: contains control characters".into());
+        }
+        return Ok(());
+    }
+
+    let candidate_path = if lower.starts_with("file://") {
+        let stripped = &trimmed[7..];
+        #[cfg(windows)]
+        let stripped = stripped.strip_prefix('/').unwrap_or(stripped);
+        stripped
+    } else if let Some(scheme_idx) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_idx];
+        return Err(format!("Unsupported track URI scheme: {scheme}"));
+    } else {
+        trimmed
+    };
+
+    #[cfg(unix)]
+    {
+        if candidate_path.starts_with("/dev/")
+            || candidate_path == "/dev"
+            || candidate_path.starts_with("/proc/")
+            || candidate_path.starts_with("/sys/")
+        {
+            return Err("Refusing to load non-regular device or virtual filesystem path".into());
+        }
+    }
+
+    let canonical = std::fs::canonicalize(candidate_path)
+        .map_err(|_| "Local track file does not exist or cannot be resolved".to_string())?;
+
+    #[cfg(unix)]
+    {
+        let canonical_str = canonical.to_string_lossy();
+        if canonical_str.starts_with("/dev/")
+            || canonical_str == "/dev"
+            || canonical_str.starts_with("/proc/")
+            || canonical_str.starts_with("/sys/")
+        {
+            return Err("Refusing to load non-regular device or virtual filesystem path".into());
+        }
+    }
+
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|_| "Unable to inspect local track file metadata".to_string())?;
+    if !meta.is_file() {
+        return Err("Local track path must be a regular file".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn native_audio_load_and_play(
     state: tauri::State<'_, NativeAudioState>,
     request: LoadTrackRequest,
 ) -> Result<(), String> {
+    validate_load_track_uri(&request.uri)?;
     #[cfg(desktop)]
     {
         state.engine.load_and_play(request);
@@ -96,6 +157,7 @@ pub fn native_audio_preload_next(
     state: tauri::State<'_, NativeAudioState>,
     request: LoadTrackRequest,
 ) -> Result<(), String> {
+    validate_load_track_uri(&request.uri)?;
     #[cfg(desktop)]
     {
         state.engine.preload_next(request);
@@ -321,4 +383,42 @@ pub fn native_audio_set_output_device(
         let _ = (state, device_id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_load_track_uri;
+
+    #[test]
+    fn allows_http_and_https_uris() {
+        assert!(validate_load_track_uri("https://music.example.com/stream/123").is_ok());
+        assert!(validate_load_track_uri("http://127.0.0.1:4533/rest/stream?id=1").is_ok());
+    }
+
+    #[test]
+    fn rejects_unsupported_schemes_and_empty() {
+        assert!(validate_load_track_uri("").is_err());
+        assert!(validate_load_track_uri("ftp://example.com/track.mp3").is_err());
+        assert!(validate_load_track_uri("https://example.com/a\nb").is_err());
+    }
+
+    #[test]
+    fn allows_regular_file_and_rejects_devices_and_dirs() {
+        let dir = std::env::temp_dir().join(format!("emify_native_audio_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sample.flac");
+        std::fs::write(&file, b"fake audio").unwrap();
+
+        assert!(validate_load_track_uri(&file.to_string_lossy()).is_ok());
+        assert!(validate_load_track_uri(&format!("file://{}", file.to_string_lossy())).is_ok());
+        assert!(validate_load_track_uri(&dir.to_string_lossy()).is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_load_track_uri("/dev/null").is_err());
+            assert!(validate_load_track_uri("file:///dev/zero").is_err());
+        }
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

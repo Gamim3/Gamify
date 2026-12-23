@@ -5,6 +5,13 @@ import { ContextMenu } from "../components/ContextMenu";
 import { TrackInspectorModal } from "../components/TrackInspectorModal";
 import * as libraryTools from "../lib/libraryTools";
 import {
+  applyGamifyTagsToAlbum,
+  applyGamifyTagsToTrack,
+  clearGamifyTagStoreCacheForTests,
+  GAMIFY_TAG_STORE_KEY,
+  saveGamifyTagOverrides,
+} from "../lib/gamifyTagStore";
+import {
   createLocalPlaylist,
   getLocalPlaylistsAccountKey,
   loadLocalPlaylists,
@@ -514,9 +521,9 @@ describe("Picard Tag Studio plugin & split album detection", () => {
         })
       );
 
-      // Customize Player Bar and top-level Complete Album (Yubal) are removed
+      // Customize Player Bar and downloader actions are removed
       expect(screen.queryByText(/Customize Player Bar/i)).toBeNull();
-      expect(screen.queryByText(/Complete Album \(Yubal\)/i)).toBeNull();
+      expect(screen.queryByText(/Complete Album/i)).toBeNull();
 
       // Add to Playlist lists local-first playlists, NOT raw Navidrome playlists
       fireEvent.click(screen.getByRole("menuitem", { name: /Add to Playlist/i }));
@@ -543,7 +550,7 @@ describe("Picard Tag Studio plugin & split album detection", () => {
 
       unmount();
 
-      // TrackInspectorModal houses Complete Album (Yubal) + Repair Cover Art
+      // TrackInspectorModal houses Repair Cover Art (no downloader buttons)
       render(
         createElement(TrackInspectorModal, {
           track: targetTrack,
@@ -552,7 +559,7 @@ describe("Picard Tag Studio plugin & split album detection", () => {
         })
       );
 
-      expect(screen.getByRole("button", { name: /Complete Album \(Yubal\)/i })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /Complete Album/i })).toBeNull();
       const repairBtn = screen.getByRole("button", { name: /Repair Cover Art/i });
       fireEvent.click(repairBtn);
 
@@ -576,5 +583,168 @@ describe("Picard Tag Studio plugin & split album detection", () => {
         currentTrack: prevState.currentTrack,
       });
     }
+  });
+
+  it("prunes 0-track ghost variants, suppresses 1-variant cards, keeps SawanoHiroyuki[nZk] separate, and counts multi-artist credits", () => {
+    const pal: [string, string, string] = ["#111111", "#222222", "#333333"];
+    const tracks: Track[] = [
+      // Hatsune Miku solo tracks across 2 server IDs -> still only 1 spelling ("Hatsune Miku"), so NO 1-variant card!
+      {
+        id: "m1",
+        title: "World is Mine",
+        artist: "Hatsune Miku",
+        artistId: "id-miku-mbid",
+        album: "Supercell",
+        durationSecs: 250,
+        path: "miku/1.opus",
+        source: "navidrome",
+        palette: pal,
+      },
+      {
+        id: "m2",
+        title: "Melt",
+        artist: "Hatsune Miku",
+        artistId: "id-miku-nombid",
+        album: "Supercell",
+        durationSecs: 250,
+        path: "miku/2.opus",
+        source: "navidrome",
+        palette: pal,
+      },
+      // Masaru Yokoyama with only English tracks on disk + orphaned 0-track 横山克 in getArtists() -> NO (0) ghost card!
+      {
+        id: "y1",
+        title: "Iron-Blooded Orphans",
+        artist: "Masaru Yokoyama",
+        artistId: "id-yoko-en",
+        album: "IBO OST",
+        durationSecs: 200,
+        path: "yoko/1.flac",
+        source: "navidrome",
+        palette: pal,
+      },
+      // SawanoHiroyuki[nZk] must NOT merge with Hiroyuki Sawano / 澤野弘之
+      {
+        id: "s1",
+        title: "Avid",
+        artist: "SawanoHiroyuki[nZk]",
+        artistId: "id-nzk",
+        album: "Avid",
+        durationSecs: 240,
+        path: "nzk/1.flac",
+        source: "navidrome",
+        palette: pal,
+      },
+      // Genuine cross-script split inside structured multi-artist collab: "32ki; 重音テト" vs solo "Kasane Teto"
+      {
+        id: "teto-1",
+        title: "Mesmerizer",
+        artist: "32ki; 重音テト",
+        artists: [
+          { id: "id-32ki", name: "32ki" },
+          { id: "id-teto-jp", name: "重音テト" },
+        ],
+        album: "Mesmerizer",
+        durationSecs: 200,
+        path: "32ki/mesmerizer.opus",
+        source: "navidrome",
+        palette: pal,
+      },
+      {
+        id: "teto-2",
+        title: "Override",
+        artist: "Kasane Teto",
+        artistId: "id-teto-en",
+        album: "Override",
+        durationSecs: 190,
+        path: "teto/override.opus",
+        source: "navidrome",
+        palette: pal,
+      },
+    ];
+
+    const artists = [
+      { id: "id-miku-mbid", name: "Hatsune Miku", albumCount: 10 },
+      { id: "id-yoko-en", name: "Masaru Yokoyama", albumCount: 4 },
+      { id: "id-yoko-jp", name: "横山克", albumCount: 0 },
+      { id: "id-nzk", name: "SawanoHiroyuki[nZk]", albumCount: 5 },
+      { id: "id-sawano-comp", name: "Hiroyuki Sawano", albumCount: 0, roles: ["composer"] },
+      { id: "id-sawano-jp", name: "澤野弘之", albumCount: 0 },
+      { id: "id-teto-en", name: "Kasane Teto", albumCount: 1 },
+      { id: "id-teto-jp", name: "重音テト", albumCount: 1 },
+    ];
+
+    const dups = libraryTools.detectDuplicateArtists(tracks, artists);
+    expect(dups.map((g) => g.suggestedName)).toEqual(["Kasane Teto"]);
+    expect(dups[0].variants.map((v) => ({ name: v.name, count: v.trackCount }))).toEqual([
+      { name: "Kasane Teto", count: 1 },
+      { name: "重音テト", count: 1 },
+    ]);
+    expect(dups[0].tracks.map((t) => t.id).sort()).toEqual(["teto-1", "teto-2"]);
+  });
+
+  it("never lets syncedToBackend identity overrides in gamifyTagStore mask real Navidrome disk tags, and suggests Various Artists on 1v1 ties", () => {
+    const pal: [string, string, string] = ["#111111", "#222222", "#333333"];
+    localStorage.removeItem(GAMIFY_TAG_STORE_KEY);
+    clearGamifyTagStoreCacheForTests();
+
+    saveGamifyTagOverrides({
+      trackIds: ["yoko-raw"],
+      albumIds: ["alb-split"],
+      tags: {
+        artist: "Masaru Yokoyama",
+        album: "Fake Unified",
+        albumArtist: "Masaru Yokoyama",
+        bpm: 128,
+        syncedToBackend: true,
+      },
+    });
+    // Reload from localStorage to verify sanitizeLoadedOverrides also strips synced identity fields
+    clearGamifyTagStoreCacheForTests();
+
+    const serverTrack: Track = {
+      id: "yoko-raw",
+      title: "CD1 Track",
+      artist: "横山克",
+      album: "IBO OST",
+      albumId: "alb-split",
+      albumArtist: "横山克",
+      durationSecs: 180,
+      source: "navidrome",
+      palette: pal,
+    };
+    const appliedTrack = applyGamifyTagsToTrack(serverTrack);
+    expect(appliedTrack.artist).toBe("横山克");
+    expect(appliedTrack.albumArtist).toBe("横山克");
+    expect(appliedTrack.album).toBe("IBO OST");
+    expect(appliedTrack.bpm).toBe(128);
+
+    const appliedAlb = applyGamifyTagsToAlbum({
+      id: "alb-split",
+      name: "Critical Damage",
+      artist: "32ki",
+      songCount: 10,
+      palette: pal,
+    });
+    expect(appliedAlb.name).toBe("Critical Damage");
+    expect(appliedAlb.artist).toBe("32ki");
+
+    // 1-vs-1 tie between two unrelated artists ("gONE" by Utsu-P vs "Gone" by JR JR) suggests Various Artists, NOT JR JR
+    const split = detectSplitAlbums(
+      [
+        { id: "g1", name: "gONE", artist: "Utsu-P", year: 2026, songCount: 1, palette: pal },
+        { id: "g2", name: "Gone", artist: "JR JR", year: 2015, songCount: 1, palette: pal },
+      ],
+      [
+        { id: "gt1", title: "gONE", artist: "Utsu-P", album: "gONE", albumId: "g1", year: 2026, durationSecs: 200, source: "navidrome", palette: pal },
+        { id: "gt2", title: "Gone", artist: "JR JR", album: "Gone", albumId: "g2", year: 2015, durationSecs: 210, source: "navidrome", palette: pal },
+      ]
+    );
+    expect(split).toHaveLength(1);
+    expect(split[0].suggestedAlbumArtist).toBe("Various Artists");
+    expect(isLikelySeparateCovers(split[0])).toBe(true);
+
+    localStorage.removeItem(GAMIFY_TAG_STORE_KEY);
+    clearGamifyTagStoreCacheForTests();
   });
 });

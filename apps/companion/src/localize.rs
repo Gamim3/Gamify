@@ -283,6 +283,27 @@ fn pick_best_musicbrainz_alias(aliases: &[MbAlias], target_lang: &str) -> Option
     best.map(|(_, name)| name)
 }
 
+const MAX_LOCALIZE_JSON_BYTES: usize = 1024 * 1024;
+
+async fn read_bounded_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<serde_json::Value> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 async fn lookup_musicbrainz_alias(
     http: &reqwest::Client,
     kind: &str,
@@ -299,8 +320,13 @@ async fn lookup_musicbrainz_alias(
         _ => return None,
     };
 
-    if let Some(id) = mbid.filter(|s| s.len() >= 32) {
-        let url = format!("https://musicbrainz.org/ws/2/{endpoint}/{id}?inc=aliases&fmt=json");
+    if let Some(valid_uuid) = mbid
+        .map(str::trim)
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+    {
+        let url = format!(
+            "https://musicbrainz.org/ws/2/{endpoint}/{valid_uuid}?inc=aliases&fmt=json"
+        );
         if let Ok(resp) = http
             .get(&url)
             .header("User-Agent", MB_USER_AGENT)
@@ -308,7 +334,7 @@ async fn lookup_musicbrainz_alias(
             .send()
             .await
         {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
+            if let Some(val) = read_bounded_json(resp, MAX_LOCALIZE_JSON_BYTES).await {
                 if let Some(arr) = val.get("aliases").and_then(|v| v.as_array()) {
                     let aliases: Vec<MbAlias> = arr
                         .iter()
@@ -336,7 +362,7 @@ async fn lookup_musicbrainz_alias(
         .send()
         .await
         .ok()?;
-    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let val = read_bounded_json(resp, MAX_LOCALIZE_JSON_BYTES).await?;
     let list_key = if endpoint == "artist" {
         "artists"
     } else {
@@ -412,7 +438,7 @@ async fn translate_libretranslate(
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let val = read_bounded_json(resp, MAX_LOCALIZE_JSON_BYTES).await?;
     let translated = val
         .get("translatedText")
         .and_then(|v| v.as_str())
@@ -487,7 +513,7 @@ async fn translate_deepl(
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let val = read_bounded_json(resp, MAX_LOCALIZE_JSON_BYTES).await?;
     let first = val.get("translations")?.as_array()?.first()?;
     let translated = first
         .get("text")
@@ -508,6 +534,7 @@ async fn translate_deepl(
 
 async fn translate_with_waterfall(
     http: &reqwest::Client,
+    plugins_dir: &std::path::Path,
     text: &str,
     target_lang: &str,
     provider: Option<&str>,
@@ -551,6 +578,42 @@ async fn translate_with_waterfall(
                         .await
                 {
                     return Some(res);
+                }
+            }
+            // Tier 3: Delegate to installed Gamify API v2 `translate-proxy` sidecar plugin if present
+            if let Ok(val) = crate::plugins::invoke_installed_plugin_json(
+                plugins_dir,
+                "translate-proxy",
+                "POST",
+                "/v1/translate",
+                Some(serde_json::json!({
+                    "text": text,
+                    "targetLang": target_lang,
+                })),
+            )
+            .await
+            {
+                let translated = val
+                    .get("translated")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let romanized = val
+                    .get("romanized")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let detected_lang = val
+                    .get("detectedLang")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_lowercase());
+                if translated.is_some() || romanized.is_some() {
+                    return Some(TranslationResult {
+                        translated,
+                        romanized,
+                        detected_lang,
+                        provider: "translate-proxy".to_string(),
+                    });
                 }
             }
         }
@@ -614,6 +677,7 @@ async fn resolve_single_metadata_item(
     } else {
         translate_with_waterfall(
             &state.http,
+            &state.plugins_dir,
             raw,
             target_lang,
             provider,
@@ -839,6 +903,7 @@ pub async fn localize_lyrics(
 
         if let Some(res) = translate_with_waterfall(
             &state.http,
+            &state.plugins_dir,
             &joined,
             &target_lang,
             req.provider.as_deref(),
@@ -906,6 +971,7 @@ pub async fn localize_lyrics(
         let mut join_set = tokio::task::JoinSet::new();
         for (line_text, indices) in unique_non_latin {
             let http = state.http.clone();
+            let plugins_dir = state.plugins_dir.clone();
             let lang = target_lang.clone();
             let provider = req.provider.clone();
             let endpoint = req.custom_endpoint.clone();
@@ -915,6 +981,7 @@ pub async fn localize_lyrics(
                 let _permit = permit_sem.acquire_owned().await.ok();
                 let res = translate_with_waterfall(
                     &http,
+                    &plugins_dir,
                     &line_text,
                     &lang,
                     provider.as_deref(),

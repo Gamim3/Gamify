@@ -7,7 +7,23 @@ import {
   fetchLyricsFromLrcLib,
   parseLrcLines,
 } from "./lrclibClient";
+import { normalizeSingerAgent } from "./lyricsParser";
 import { gamifyPluginRegistry } from "./pluginRegistry";
+import {
+  fetchLyricsPlusViaSidecar,
+  hasPluginExternalService,
+} from "./pluginSidecarClient";
+import type { ServerConfig } from "../types/music";
+
+let lyricsPlusSidecarContextGetter:
+  | (() => { serverConfig: ServerConfig; gciToolsetEnabled: boolean } | null)
+  | null = null;
+
+export function setLyricsPlusSidecarContext(
+  getter: (() => { serverConfig: ServerConfig; gciToolsetEnabled: boolean } | null) | null
+): void {
+  lyricsPlusSidecarContextGetter = getter;
+}
 
 export const LYRICS_OFFSETS_STORAGE_KEY = "gamify_lyric_offsets_v1";
 const LEGACY_LYRICS_OFFSETS_STORAGE_KEY = "emify_lyrics_offsets_v1";
@@ -204,31 +220,43 @@ export function parseLyricsPlusResponse(
         : 0;
     const endSec = durationMs > 0 ? timeSec + durationMs / 1000 : undefined;
 
-    const rawSyllabus = Array.isArray(entry.syllabus)
+    const validSyllabus = Array.isArray(entry.syllabus)
       ? entry.syllabus.filter(
           (s) =>
             typeof s?.time === "number" &&
             Number.isFinite(s.time) &&
             typeof s?.text === "string" &&
-            s.text.length > 0 &&
-            !s.isBackground
+            s.text.length > 0
         )
       : [];
 
-    let words: LyricWord[] | undefined;
-    if (rawSyllabus.length > 0) {
-      const joinedRaw = rawSyllabus.map((s) => s.text ?? "").join("");
-      const hasEmbeddedSpacing =
-        rawSyllabus.some((s) => /\s$/.test(s.text ?? "") || /^\s/.test(s.text ?? "")) ||
-        joinedRaw.trim() === (entry.text ?? "").trim();
+    const leadSyllabus = validSyllabus.filter((s) => !s.isBackground);
+    const bgSyllabus = validSyllabus.filter((s) => Boolean(s.isBackground));
+    const singer = normalizeSingerAgent(entry.element?.singer);
 
-      words = rawSyllabus.map((s, idx) => {
+    const buildWordsFromSyllabus = (
+      sylList: LyricsPlusSyllable[],
+      isBgList: boolean
+    ): LyricWord[] | undefined => {
+      if (sylList.length === 0) return undefined;
+      const joinedRaw = sylList.map((s) => s.text ?? "").join("");
+      const hasEmbeddedSpacing =
+        sylList.some(
+          (s) =>
+            /\s$/.test(s.text ?? "") ||
+            /^\s/.test(s.text ?? "") ||
+            /-$/.test(s.text ?? "")
+        ) ||
+        joinedRaw.trim() === (entry.text ?? "").trim() ||
+        (Boolean(entry.text) && (entry.text ?? "").includes(joinedRaw.trim()));
+
+      return sylList.map((s, idx) => {
         const wStart = Math.max(0, (s.time ?? startMs) / 1000);
         const wDur =
           typeof s.duration === "number" && Number.isFinite(s.duration) && s.duration > 0
             ? s.duration / 1000
             : 0;
-        const nextSyl = rawSyllabus[idx + 1];
+        const nextSyl = sylList[idx + 1];
         const wEnd =
           wDur > 0
             ? wStart + wDur
@@ -238,20 +266,43 @@ export function parseLyricsPlusResponse(
 
         const baseText = s.text ?? "";
         const text =
-          hasEmbeddedSpacing || idx === rawSyllabus.length - 1 ? baseText : `${baseText} `;
+          hasEmbeddedSpacing || idx === sylList.length - 1 ? baseText : `${baseText} `;
 
         return {
           timeSec: wStart,
+          startTimeSec: wStart,
           endSec: wEnd,
           text,
+          ...(isBgList ? { isBackground: true } : {}),
+          ...(singer ? { singer } : {}),
         };
       });
-    }
+    };
 
-    const lineText = (
-      entry.text ??
-      (words ? words.map((w) => w.text).join("") : "")
-    ).trim();
+    const words = buildWordsFromSyllabus(leadSyllabus, false);
+    const backgroundWords = buildWordsFromSyllabus(bgSyllabus, true);
+
+    const stripOuterParens = (s: string): string => {
+      const m = /^(?:\(([^()]+)\)|（([^（）]+)）)$/.exec(s.trim());
+      return m ? (m[1] ?? m[2] ?? s).trim() : s.trim();
+    };
+
+    const rawBgText = backgroundWords
+      ? backgroundWords.map((w) => w.text).join("").replace(/\s+/g, " ").trim()
+      : "";
+    const backgroundText = rawBgText ? stripOuterParens(rawBgText) : undefined;
+    const isWholeLineBackground = leadSyllabus.length === 0 && bgSyllabus.length > 0;
+
+    // When a line contains BOTH lead and backing syllables, KPoe's `entry.text` typically
+    // appends `(backing vocal)` to the lead text. Prefer `leadWords` text so the backing
+    // phrase isn't duplicated in both `text` and `backgroundText`.
+    const lineText = isWholeLineBackground
+      ? (backgroundText || (entry.text ?? "").trim())
+      : (
+          (words && words.length > 0 && backgroundText
+            ? words.map((w) => w.text).join("")
+            : entry.text ?? (words ? words.map((w) => w.text).join("") : ""))
+        ).trim();
     if (!lineText) continue;
 
     const nativeRom = (
@@ -266,7 +317,15 @@ export function parseLyricsPlusResponse(
       timeSec,
       endSec,
       text: lineText,
-      words: words && words.length > 0 ? words : undefined,
+      ...(singer ? { singer } : {}),
+      ...(isWholeLineBackground ? { isBackground: true } : {}),
+      ...(isWholeLineBackground
+        ? { words: backgroundWords && backgroundWords.length > 0 ? backgroundWords : undefined }
+        : {
+            words: words && words.length > 0 ? words : undefined,
+            ...(backgroundText ? { backgroundText } : {}),
+            ...(backgroundWords && backgroundWords.length > 0 ? { backgroundWords } : {}),
+          }),
       romanization: nativeRom && nativeRom !== lineText ? nativeRom : undefined,
       translation: nativeTrans && nativeTrans !== lineText ? nativeTrans : undefined,
     });
@@ -368,6 +427,34 @@ export async function fetchLyricsFromLyricsPlus(
     });
   }
 
+  const useSidecarMirrors =
+    gamifyPluginRegistry.isPluginEnabled("lyricsplus-mirrors") &&
+    hasPluginExternalService("lyricsplus-mirrors") &&
+    lyricsPlusSidecarContextGetter !== null;
+
+  if (useSidecarMirrors) {
+    const ctx = lyricsPlusSidecarContextGetter?.();
+    if (ctx) {
+      for (const q of queries) {
+        if (signal?.aborted) return [];
+        const raw = (await fetchLyricsPlusViaSidecar(ctx.serverConfig, ctx.gciToolsetEnabled, {
+          title: q.title,
+          artist: q.artist,
+          album: q.album,
+          duration: duration > 0 ? duration : undefined,
+        })) as LyricsPlusResponse | null;
+        if (raw) {
+          const lines = parseLyricsPlusResponse(raw, expectedDurationSecs);
+          if (lines.length > 0) {
+            lyricsPlusMemCache.set(cacheKey, lines);
+            void saveCachedLyrics(cacheKey, lines, "lyricsplus");
+            return lines;
+          }
+        }
+      }
+    }
+  }
+
   const configuredBases = resolveConfiguredLyricsPlusBases();
   if (configuredBases.length === 0) {
     return [];
@@ -378,6 +465,7 @@ export async function fetchLyricsFromLyricsPlus(
     const params = new URLSearchParams({
       title: q.title,
       artist: q.artist,
+      source: "apple,lyricsplus,musixmatch-word,musixmatch",
     });
     if (q.album) params.set("album", q.album);
     if (duration > 0) params.set("duration", String(duration));

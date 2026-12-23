@@ -582,7 +582,8 @@ describe("3. Subsonic Parity, Playlist CRUD, Scrobble Threshold & View Hardening
       DEMO_TRACKS[0].id,
     ]);
 
-    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "More playlist actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Delete Playlist/i }));
     fireEvent.click(screen.getByRole("button", { name: /Confirm Delete/i }));
     await waitFor(() => {
       expect(useEmifyStore.getState().playlists.some((p) => p.id === pl!.id)).toBe(false);
@@ -655,10 +656,10 @@ describe("3. Subsonic Parity, Playlist CRUD, Scrobble Threshold & View Hardening
     };
     useEmifyStore.setState({ ingestJobs: [failedJob] });
     render(createElement(IngestView));
-    fireEvent.click(screen.getByRole("tab", { name: /Ingest & Uploads/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Local Upload/i }));
     expect(screen.getByText("Failed")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Clear Finished" }));
-    expect(screen.getByText(/No ingest jobs in this view/i)).toBeInTheDocument();
+    expect(screen.getByText(/No upload jobs in this view/i)).toBeInTheDocument();
   });
 });
 

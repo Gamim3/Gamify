@@ -35,33 +35,107 @@ export function isDesktopTauriRuntime(): boolean {
   return true;
 }
 
-// Cache public 600x600 iTunes album covers so Discord CDN can render art without Navidrome auth
+// Cache public album covers per artist+album so Discord CDN can render art without Navidrome auth
+// Never uploads local user files; uses a 3-stage public metadata fallback chain:
+// (a) iTunes Search entity=song, (b) iTunes Search entity=album, (c) MusicBrainz -> Cover Art Archive
+const MUSICBRAINZ_USER_AGENT = "Gamify/2.7.1 (https://github.com/Gamime/gamify)";
 const coverCache = new Map<string, string | null>();
 const coverInFlight = new Map<string, Promise<string | null>>();
 
-async function resolvePublicCoverArt(track: Track): Promise<string | null> {
-  const key = `${track.artist.toLowerCase()}::${(track.album || track.title).toLowerCase()}`;
+export function clearPublicCoverArtCache(): void {
+  coverCache.clear();
+  coverInFlight.clear();
+}
+
+async function fetchItunesArtwork(term: string, entity: "song" | "album"): Promise<string | null> {
+  const cleanTerm = term.trim();
+  if (!cleanTerm) return null;
+  try {
+    const res = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTerm)}&entity=${entity}&limit=1`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      results?: Array<{ artworkUrl100?: string }>;
+    };
+    const raw = data.results?.[0]?.artworkUrl100;
+    return raw ? raw.replace(/100x100bb/i, "600x600bb") : null;
+  } catch {
+    return null;
+  }
+}
+
+function escapeMusicBrainzTerm(value: string): string {
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+async function fetchMusicBrainzCoverArt(artist: string, release: string): Promise<string | null> {
+  const parts: string[] = [];
+  if (release) parts.push(`release:"${escapeMusicBrainzTerm(release)}"`);
+  if (artist) parts.push(`artist:"${escapeMusicBrainzTerm(artist)}"`);
+  if (parts.length === 0) return null;
+
+  try {
+    const query = parts.join(" AND ");
+    const mbRes = await fetch(
+      `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(query)}&fmt=json&limit=1`,
+      {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": MUSICBRAINZ_USER_AGENT,
+        },
+      }
+    );
+    if (!mbRes.ok) return null;
+    const mbData = (await mbRes.json()) as {
+      releases?: Array<{ id?: string }>;
+    };
+    const mbid = mbData.releases?.[0]?.id?.trim();
+    if (!mbid) return null;
+
+    const caaUrl = `https://coverartarchive.org/release/${encodeURIComponent(mbid)}/front-500`;
+    const headRes = await fetch(caaUrl, { method: "HEAD" });
+    return headRes.ok ? caaUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolvePublicCoverArt(track: Track): Promise<string | null> {
+  const artist = (track.artist || "").trim();
+  const album = (track.album || "").trim();
+  const title = (track.title || "").trim();
+  if (!artist && !album && !title) return null;
+
+  const key = `${artist.toLowerCase()}::${(album || title).toLowerCase()}`;
   if (coverCache.has(key)) {
     return coverCache.get(key) ?? null;
   }
   const existing = coverInFlight.get(key);
   if (existing) return existing;
 
-  const task = (async () => {
+  const task = (async (): Promise<string | null> => {
     try {
-      const term = [track.artist, track.album || track.title].filter(Boolean).join(" ").trim();
-      if (!term) return null;
-      const res = await fetch(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=1`
-      );
-      if (!res.ok) return null;
-      const data = (await res.json()) as {
-        results?: Array<{ artworkUrl100?: string }>;
-      };
-      const raw = data.results?.[0]?.artworkUrl100;
-      const art = raw ? raw.replace(/100x100bb/i, "600x600bb") : null;
-      coverCache.set(key, art);
-      return art;
+      // Stage (a): iTunes Search entity=song
+      const songTerm = [artist, title || album].filter(Boolean).join(" ").trim();
+      const stageA = await fetchItunesArtwork(songTerm, "song");
+      if (stageA) {
+        coverCache.set(key, stageA);
+        return stageA;
+      }
+
+      // Stage (b): iTunes Search entity=album using artist+album
+      const albumTerm = [artist, album || title].filter(Boolean).join(" ").trim();
+      const stageB = await fetchItunesArtwork(albumTerm, "album");
+      if (stageB) {
+        coverCache.set(key, stageB);
+        return stageB;
+      }
+
+      // Stage (c): MusicBrainz Release Search -> Cover Art Archive front-500
+      const stageC = await fetchMusicBrainzCoverArt(artist, album || title);
+      coverCache.set(key, stageC);
+      return stageC;
     } catch {
       coverCache.set(key, null);
       return null;

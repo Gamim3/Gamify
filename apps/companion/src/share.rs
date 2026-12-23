@@ -434,6 +434,8 @@ pub async fn render_share_og_html(
         let proto = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(str::trim)
             .filter(|p| *p == "https" || *p == "http")
             .unwrap_or("https");
         let host = headers
@@ -441,10 +443,24 @@ pub async fn render_share_og_html(
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|h| {
-                !h.is_empty()
-                    && h.len() <= 253
-                    && h.chars()
+                if h.is_empty()
+                    || h.len() > 253
+                    || !h
+                        .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+                {
+                    return false;
+                }
+                reqwest::Url::parse(&format!("{proto}://{h}"))
+                    .ok()
+                    .is_some_and(|u| {
+                        u.username().is_empty()
+                            && u.password().is_none()
+                            && u.path() == "/"
+                            && u.query().is_none()
+                            && u.fragment().is_none()
+                            && u.host_str().is_some()
+                    })
             })
             .unwrap_or("localhost");
         format!("{proto}://{host}")
@@ -606,14 +622,40 @@ pub async fn proxy_share_media(
         let cov_id = track.cover_art_id.as_deref().unwrap_or(&track.id);
         nav.cover_art_response(cov_id, Some(800))
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Cover fetch failed: {e}")))?
+            .map_err(|e| {
+                match e {
+                    emify_core::CoreError::Http(http_err) => {
+                        tracing::warn!("Share cover fetch failed: {}", http_err.without_url());
+                    }
+                    other => {
+                        tracing::warn!("Share cover fetch failed: {other}");
+                    }
+                }
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream media unavailable".to_string(),
+                )
+            })?
     } else {
         let range = headers
             .get(header::RANGE)
             .and_then(|v| v.to_str().ok());
         nav.stream_response(&track.id, range)
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Stream fetch failed: {e}")))?
+            .map_err(|e| {
+                match e {
+                    emify_core::CoreError::Http(http_err) => {
+                        tracing::warn!("Share stream fetch failed: {}", http_err.without_url());
+                    }
+                    other => {
+                        tracing::warn!("Share stream fetch failed: {other}");
+                    }
+                }
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream media unavailable".to_string(),
+                )
+            })?
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16())

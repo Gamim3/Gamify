@@ -12,8 +12,10 @@ use axum::{
     Json,
 };
 use bytes::Bytes;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures_util::{stream, StreamExt};
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +28,13 @@ const DOWNLOAD_TOKEN_TTL: Duration = Duration::from_secs(300);
 const MAX_DOWNLOAD_TOKENS: usize = 1000;
 const GITHUB_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_GITHUB_SYNC_ASSET_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap per installer
+const MAX_SHA256SUMS_BYTES: usize = 256 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
+
+/// Embedded Ed25519 release signing public key (32-byte raw key encoded as 64 hex chars).
+/// Empty until a release signing keypair is provisioned; can be overridden at runtime via
+/// `EMIFY_UPDATE_SIGNING_PUBKEY_HEX`.
+pub const EMBEDDED_UPDATE_SIGNING_PUBKEY_HEX: &str = "";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +121,12 @@ struct CachedGithubRelease {
 }
 
 #[derive(Clone)]
+struct CachedLocalManifest {
+    fingerprint: Vec<(String, u64, Option<std::time::SystemTime>)>,
+    manifest: LocalUpdateManifest,
+}
+
+#[derive(Clone)]
 pub struct UpdateManager {
     pub updates_dir: PathBuf,
     pub releases_dir: PathBuf,
@@ -119,6 +134,7 @@ pub struct UpdateManager {
     pub github_repo: String,
     tokens: Arc<RwLock<HashMap<String, DownloadTokenEntry>>>,
     github_cache: Arc<RwLock<Option<CachedGithubRelease>>>,
+    local_manifest_cache: Arc<RwLock<Option<CachedLocalManifest>>>,
 }
 
 impl UpdateManager {
@@ -157,6 +173,7 @@ impl UpdateManager {
             github_repo,
             tokens: Arc::new(RwLock::new(HashMap::new())),
             github_cache: Arc::new(RwLock::new(None)),
+            local_manifest_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -246,6 +263,181 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() % 2 != 0 {
+        return Err("Invalid hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "Invalid hex character".to_string())?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "Invalid hex character".to_string())?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+/// Resolve the active Ed25519 release signing public key (hex) from `EMIFY_UPDATE_SIGNING_PUBKEY_HEX`
+/// or `EMBEDDED_UPDATE_SIGNING_PUBKEY_HEX`. Returns `None` when neither is configured.
+pub fn resolve_update_signing_pubkey_hex() -> Option<String> {
+    if let Ok(env_val) = std::env::var("EMIFY_UPDATE_SIGNING_PUBKEY_HEX") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let embedded = EMBEDDED_UPDATE_SIGNING_PUBKEY_HEX.trim();
+    if !embedded.is_empty() {
+        return Some(embedded.to_string());
+    }
+    None
+}
+
+/// Decode an Ed25519 detached signature accepting raw 64-byte binary, 128-char hex, or Base64/Base64URL.
+pub fn decode_ed25519_signature(raw: &[u8]) -> Result<[u8; 64], String> {
+    if raw.len() == 64 {
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(raw);
+        return Ok(sig);
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "Signature is neither 64-byte raw binary nor valid UTF-8".to_string())?
+        .trim();
+    if text.len() == 128 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let decoded = decode_hex_bytes(text)?;
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&decoded);
+        return Ok(sig);
+    }
+    for engine in [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(decoded) = engine.decode(text) {
+            if decoded.len() == 64 {
+                let mut sig = [0u8; 64];
+                sig.copy_from_slice(&decoded);
+                return Ok(sig);
+            }
+        }
+    }
+    Err("Ed25519 signature must decode to 64 bytes (raw, hex, or base64)".into())
+}
+
+/// Verify a detached Ed25519 signature over `message` using a 32-byte hex-encoded public key.
+pub fn verify_ed25519_signature(
+    pubkey_hex: &str,
+    message: &[u8],
+    signature_raw: &[u8],
+) -> Result<(), String> {
+    let pubkey_bytes = decode_hex_bytes(pubkey_hex)
+        .map_err(|e| format!("Invalid Ed25519 public key hex: {e}"))?;
+    if pubkey_bytes.len() != 32 {
+        return Err(format!(
+            "Ed25519 public key must be 32 bytes (64 hex chars), got {} bytes",
+            pubkey_bytes.len()
+        ));
+    }
+    let sig_bytes = decode_ed25519_signature(signature_raw)?;
+    let verifier = UnparsedPublicKey::new(&ED25519, &pubkey_bytes);
+    verifier
+        .verify(message, &sig_bytes)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}
+
+/// Parse a standard `SHA256SUMS.txt` file into a map of `filename -> lowercase_sha256_hex`.
+pub fn parse_sha256sums(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if !is_valid_sha256_hex(hash) {
+            continue;
+        }
+        let cleaned = raw_name
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        let filename = Path::new(cleaned)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cleaned);
+        if is_safe_release_filename(filename) {
+            map.insert(filename.to_string(), hash.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+async fn download_small_github_asset(
+    sync_client: &reqwest::Client,
+    user_agent: &str,
+    github_token: Option<&str>,
+    url: &str,
+    use_api_accept: bool,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    if !is_allowed_github_download_url(url) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Asset URL host not allowed for {label}"),
+        ));
+    }
+    let mut req = sync_client.get(url).header(header::USER_AGENT, user_agent);
+    if use_api_accept {
+        req = req.header(header::ACCEPT, "application/octet-stream");
+        if let Some(tok) = github_token {
+            req = req.bearer_auth(tok);
+        }
+    }
+    let res = req.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Failed downloading {label}: {e}"),
+        )
+    })?;
+    if !res.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("GitHub download for {label} returned {}", res.status()),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut stream = res.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Stream error for {label}: {e}"),
+            )
+        })?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("{label} exceeded maximum allowed size"),
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Strictly validates a single-segment safe filename and resolves its canonical path inside `base_dir`.
@@ -592,12 +784,76 @@ async fn fetch_private_github_release(state: &AppState) -> Option<CachedGithubRe
     Some(cached)
 }
 
+fn dir_manifest_fingerprint(dir: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname == "manifest.json" || is_installer_artifact_filename(&fname) {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        items.push((fname, meta.len(), meta.modified().ok()));
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
+fn build_github_allowlisted_client(timeout_secs: u64) -> Result<reqwest::Client, (StatusCode, String)> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects");
+            }
+            if !is_allowed_github_download_url(attempt.url().as_str()) {
+                return attempt.error("Redirect target host not in GitHub allowlist");
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 /// `GET /api/v1/updates/manifest` — 100% local LAN update manifest backed by `UPDATES_DIR`.
+/// M1: Requires Navidrome authentication and caches computed SHA-256 digests by directory file mtimes.
 pub async fn get_local_manifest(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<Json<LocalUpdateManifest>, (StatusCode, String)> {
+    state.auth.verify_navidrome_user(&headers).await?;
+
     let updates_dir = state.updates.updates_dir.clone();
     let releases_dir = state.updates.releases_dir.clone();
+    let fp_updates = updates_dir.clone();
+    let fp_releases = releases_dir.clone();
+    let fingerprint = tokio::task::spawn_blocking(move || {
+        let mut fp = dir_manifest_fingerprint(&fp_updates);
+        if fp_releases != fp_updates {
+            let mut rfp = dir_manifest_fingerprint(&fp_releases);
+            for item in &mut rfp {
+                item.0 = format!("releases/{}", item.0);
+            }
+            fp.extend(rfp);
+        }
+        fp
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    {
+        let guard = state.updates.local_manifest_cache.read().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.fingerprint == fingerprint {
+                return Ok(Json(cached.manifest.clone()));
+            }
+        }
+    }
+
     let manifest = tokio::task::spawn_blocking(move || {
         let primary = build_local_manifest(&updates_dir);
         if !primary.artifacts.is_empty() || releases_dir == updates_dir {
@@ -608,6 +864,11 @@ pub async fn get_local_manifest(
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    *state.updates.local_manifest_cache.write().await = Some(CachedLocalManifest {
+        fingerprint,
+        manifest: manifest.clone(),
+    });
 
     Ok(Json(manifest))
 }
@@ -620,7 +881,8 @@ pub async fn sync_github_release(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LocalUpdateManifest>, (StatusCode, String)> {
-    state.auth.verify_navidrome_user(&headers).await?;
+    // M2: Gate release sync behind mutating/admin access control.
+    state.auth.verify_mutating_access(&headers).await?;
 
     let api_url = format!(
         "https://api.github.com/repos/{}/releases/latest",
@@ -631,20 +893,7 @@ pub async fn sync_github_release(
     }
 
     let user_agent = format!("Gamify-Companion/{}", env!("CARGO_PKG_VERSION"));
-    let sync_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                return attempt.error("Too many redirects");
-            }
-            if !is_allowed_github_download_url(attempt.url().as_str()) {
-                return attempt.error("Redirect target host not in GitHub allowlist");
-            }
-            attempt.follow()
-        }))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let sync_client = build_github_allowlisted_client(300)?;
 
     let mut req = sync_client
         .get(&api_url)
@@ -698,6 +947,89 @@ pub async fn sync_github_release(
         .to_string();
     let notes = release.body.unwrap_or_default();
     let published_at = release.published_at;
+
+    // H7: Verify Ed25519 detached signature over SHA256SUMS.txt when a signing pubkey is configured.
+    let expected_sha256_by_file: Option<HashMap<String, String>> =
+        if let Some(pubkey_hex) = resolve_update_signing_pubkey_hex() {
+            let sums_asset = release
+                .assets
+                .iter()
+                .find(|a| a.name == "SHA256SUMS.txt")
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "Release missing required SHA256SUMS.txt for Ed25519 signature verification"
+                            .to_string(),
+                    )
+                })?;
+            let sig_asset = release
+                .assets
+                .iter()
+                .find(|a| a.name == "SHA256SUMS.txt.sig")
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "Release missing required SHA256SUMS.txt.sig for Ed25519 signature verification"
+                            .to_string(),
+                    )
+                })?;
+
+            let (sums_url, sums_api) =
+                if state.updates.github_token.is_some() && !sums_asset.url.is_empty() {
+                    (sums_asset.url.as_str(), true)
+                } else {
+                    (sums_asset.browser_download_url.as_str(), false)
+                };
+            let (sig_url, sig_api) =
+                if state.updates.github_token.is_some() && !sig_asset.url.is_empty() {
+                    (sig_asset.url.as_str(), true)
+                } else {
+                    (sig_asset.browser_download_url.as_str(), false)
+                };
+
+            let sums_bytes = download_small_github_asset(
+                &sync_client,
+                &user_agent,
+                state.updates.github_token.as_deref(),
+                sums_url,
+                sums_api,
+                MAX_SHA256SUMS_BYTES,
+                "SHA256SUMS.txt",
+            )
+            .await?;
+            let sig_bytes = download_small_github_asset(
+                &sync_client,
+                &user_agent,
+                state.updates.github_token.as_deref(),
+                sig_url,
+                sig_api,
+                MAX_SIGNATURE_BYTES,
+                "SHA256SUMS.txt.sig",
+            )
+            .await?;
+
+            verify_ed25519_signature(&pubkey_hex, &sums_bytes, &sig_bytes).map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Release Ed25519 verification failed: {e}"),
+                )
+            })?;
+
+            let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "SHA256SUMS.txt is not valid UTF-8".to_string(),
+                )
+            })?;
+            Some(parse_sha256sums(&sums_text))
+        } else {
+            tracing::warn!(
+                "Ed25519 update signature verification is unconfigured \
+                 (EMIFY_UPDATE_SIGNING_PUBKEY_HEX / EMBEDDED_UPDATE_SIGNING_PUBKEY_HEX not set); \
+                 syncing GitHub release without cryptographic signature verification"
+            );
+            None
+        };
 
     tokio::fs::create_dir_all(&state.updates.updates_dir)
         .await
@@ -819,6 +1151,33 @@ pub async fn sync_github_release(
         })?;
         drop(out_file);
 
+        let sha256 = hex_encode(&hasher.finalize());
+        if let Some(ref expected_map) = expected_sha256_by_file {
+            match expected_map.get(&asset.name) {
+                Some(expected) if expected == &sha256 => {}
+                Some(_) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "SHA-256 mismatch for {} against signed SHA256SUMS.txt",
+                            asset.name
+                        ),
+                    ));
+                }
+                None => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "Artifact {} is missing from signed SHA256SUMS.txt",
+                            asset.name
+                        ),
+                    ));
+                }
+            }
+        }
+
         tokio::fs::rename(&tmp_path, &final_path).await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -826,7 +1185,6 @@ pub async fn sync_github_release(
             )
         })?;
 
-        let sha256 = hex_encode(&hasher.finalize());
         artifacts.push(LocalUpdateArtifact {
             platform: classify_asset_platform(&asset.name).to_string(),
             url: format!("/api/v1/updates/download/{}", asset.name),
@@ -1025,30 +1383,20 @@ async fn stream_local_file_response(
 }
 
 /// `GET /api/v1/updates/download/{filename}`
-/// Strictly validates single-segment safe filename + canonical path inside `UPDATES_DIR`,
-/// rejecting `..`/`/` with 400 and symlink escapes with 403.
+/// Strictly validates single-segment installer filename, requires a valid download token
+/// or Navidrome authentication BEFORE touching disk, and enforces canonical path inside `UPDATES_DIR`.
 pub async fn download_release_asset(
     State(state): State<AppState>,
     AxumPath(filename): AxumPath<String>,
     Query(query): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
-    if !is_safe_release_filename(&filename) {
+    // M1: Restrict downloads strictly to installer artifact filenames.
+    if !is_installer_artifact_filename(&filename) {
         return Err((StatusCode::BAD_REQUEST, "Invalid release filename".into()));
     }
 
-    // 1. Check local UPDATES_DIR (100% local LAN update server)
-    match resolve_safe_update_path(&state.updates.updates_dir, &filename) {
-        Ok(canonical_path) => {
-            return stream_local_file_response(canonical_path, &filename).await;
-        }
-        Err((StatusCode::BAD_REQUEST, msg)) => return Err((StatusCode::BAD_REQUEST, msg)),
-        Err((StatusCode::FORBIDDEN, msg)) => return Err((StatusCode::FORBIDDEN, msg)),
-        Err((StatusCode::NOT_FOUND, _)) => {}
-        Err(other) => return Err(other),
-    }
-
-    // 2. Fallback to legacy releases_dir / private GitHub proxy (requires token or Navidrome auth)
+    // M1: Always enforce download token or Navidrome auth BEFORE any UPDATES_DIR lookup.
     let mut github_asset_api_url: Option<String> = None;
     let mut authorized = false;
 
@@ -1067,6 +1415,18 @@ pub async fn download_release_asset(
         state.auth.verify_navidrome_user(&headers).await?;
     }
 
+    // 1. Check local UPDATES_DIR (100% local LAN update server)
+    match resolve_safe_update_path(&state.updates.updates_dir, &filename) {
+        Ok(canonical_path) => {
+            return stream_local_file_response(canonical_path, &filename).await;
+        }
+        Err((StatusCode::BAD_REQUEST, msg)) => return Err((StatusCode::BAD_REQUEST, msg)),
+        Err((StatusCode::FORBIDDEN, msg)) => return Err((StatusCode::FORBIDDEN, msg)),
+        Err((StatusCode::NOT_FOUND, _)) => {}
+        Err(other) => return Err(other),
+    }
+
+    // 2. Fallback to legacy releases_dir
     if state.updates.releases_dir != state.updates.updates_dir {
         match resolve_safe_update_path(&state.updates.releases_dir, &filename) {
             Ok(canonical_path) => {
@@ -1104,8 +1464,9 @@ pub async fn download_release_asset(
         .as_ref()
         .ok_or((StatusCode::NOT_FOUND, "Release asset not found".into()))?;
 
-    let upstream = state
-        .stream_http
+    // M2: Apply GitHub host-allowlist redirect policy on the GitHub proxy fallback client.
+    let gh_proxy_client = build_github_allowlisted_client(300)?;
+    let upstream = gh_proxy_client
         .get(&asset_url)
         .header(header::ACCEPT, "application/octet-stream")
         .header(
@@ -1387,5 +1748,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // M1: GET /api/v1/updates/manifest and /download/{filename} require auth even with files in UPDATES_DIR
+        let updates_dir = tmp.path().join("data").join("updates");
+        std::fs::create_dir_all(&updates_dir).unwrap();
+        std::fs::write(updates_dir.join("Gamify-2.7.1.apk"), b"apk-bytes").unwrap();
+        std::fs::write(updates_dir.join("manifest.json"), b"{}").unwrap();
+
+        let manifest_unauth = client
+            .get(format!("http://{addr}/api/v1/updates/manifest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(manifest_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let dl_unauth = client
+            .get(format!("http://{addr}/api/v1/updates/download/Gamify-2.7.1.apk"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // M1: Non-installer filename rejected with 400
+        let dl_non_installer = client
+            .get(format!("http://{addr}/api/v1/updates/download/manifest.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_non_installer.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn ed25519_signature_verification_passes_valid_and_rejects_tampered_or_wrong_key() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey_hex = hex_encode(key_pair.public_key().as_ref());
+
+        let payload = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Gamify-2.7.1.apk\n";
+        let sig = key_pair.sign(payload);
+
+        // 1. Valid signature passes in raw binary, hex, and base64 formats
+        verify_ed25519_signature(&pubkey_hex, payload, sig.as_ref())
+            .expect("raw 64-byte signature should verify");
+        let sig_hex = hex_encode(sig.as_ref());
+        verify_ed25519_signature(&pubkey_hex, payload, sig_hex.as_bytes())
+            .expect("hex signature should verify");
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+        verify_ed25519_signature(&pubkey_hex, payload, sig_b64.as_bytes())
+            .expect("base64 signature should verify");
+
+        // 2. Tampered payload is rejected
+        let tampered = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Gamify-2.7.2.apk\n";
+        assert!(
+            verify_ed25519_signature(&pubkey_hex, tampered, sig.as_ref()).is_err(),
+            "tampered payload must be rejected"
+        );
+
+        // 3. Wrong public key is rejected
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other_kp = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).unwrap();
+        let other_pubkey_hex = hex_encode(other_kp.public_key().as_ref());
+        assert!(
+            verify_ed25519_signature(&other_pubkey_hex, payload, sig.as_ref()).is_err(),
+            "wrong public key must be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_correctly() {
+        let sample = "\
+# comment line
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Gamify-2.7.1.apk
+ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *./dist/Gamify-2.7.1.AppImage
+notahash  ignored.apk
+";
+        let map = parse_sha256sums(sample);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get("Gamify-2.7.1.apk").map(String::as_str),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            map.get("Gamify-2.7.1.AppImage").map(String::as_str),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
     }
 }

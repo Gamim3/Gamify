@@ -98,10 +98,19 @@ pub enum EqMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ParametricFilterType {
     #[default]
-    #[serde(rename = "peaking", alias = "PK", alias = "pk", alias = "PEAKING")]
+    #[serde(
+        rename = "peaking",
+        alias = "Peaking",
+        alias = "PK",
+        alias = "pk",
+        alias = "PEAKING"
+    )]
     Peaking,
     #[serde(
         rename = "lowshelf",
+        alias = "LowShelf",
+        alias = "low_shelf",
+        alias = "low-shelf",
         alias = "LS",
         alias = "ls",
         alias = "LSC",
@@ -111,6 +120,9 @@ pub enum ParametricFilterType {
     LowShelf,
     #[serde(
         rename = "highshelf",
+        alias = "HighShelf",
+        alias = "high_shelf",
+        alias = "high-shelf",
         alias = "HS",
         alias = "hs",
         alias = "HSC",
@@ -118,6 +130,38 @@ pub enum ParametricFilterType {
         alias = "HIGHSHELF"
     )]
     HighShelf,
+    #[serde(
+        rename = "highpass",
+        alias = "HighPass",
+        alias = "high_pass",
+        alias = "high-pass",
+        alias = "HP",
+        alias = "hp",
+        alias = "HPF",
+        alias = "HPQ",
+        alias = "HIGHPASS"
+    )]
+    HighPass,
+    #[serde(
+        rename = "lowpass",
+        alias = "LowPass",
+        alias = "low_pass",
+        alias = "low-pass",
+        alias = "LP",
+        alias = "lp",
+        alias = "LPF",
+        alias = "LPQ",
+        alias = "LOWPASS"
+    )]
+    LowPass,
+    #[serde(
+        rename = "notch",
+        alias = "Notch",
+        alias = "NO",
+        alias = "no",
+        alias = "NOTCH"
+    )]
+    Notch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +257,220 @@ pub struct TrackReplayGain {
     pub album_db: Option<f32>,
     pub track_peak: Option<f32>,
     pub album_peak: Option<f32>,
+    #[serde(default)]
+    pub integrated_lufs: Option<f32>,
+    #[serde(default)]
+    pub loudness_range_lu: Option<f32>,
+    #[serde(default)]
+    pub true_peak_linear: Option<f32>,
+}
+
+pub const MATCHED_LOUDNESS_TARGET_LUFS: f32 = -16.0;
+pub const MATCHED_LOUDNESS_MIN_GAIN_DB: f32 = -14.0;
+pub const MATCHED_LOUDNESS_MAX_GAIN_DB: f32 = 12.0;
+pub const MATCHED_LOUDNESS_TRANSIENT_HEADROOM_DB: f32 = 4.0;
+pub const MATCHED_LOUDNESS_CONTINUITY_MAX_JUMP_LU: f32 = 1.5;
+pub const MATCHED_LOUDNESS_ANCHOR_DRIFT_PER_TRACK_LU: f32 = 1.0;
+pub const MATCHED_LOUDNESS_COLD_FALLBACK_DB: f32 = -3.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchedLoudnessResult {
+    pub mode: ReplayGainMode,
+    pub applied_db: f32,
+    pub linear_gain: f32,
+    pub target_lufs: f32,
+    pub perceived_lufs: Option<f32>,
+    pub effective_lufs: Option<f32>,
+    pub peak: Option<f32>,
+    pub loudness_range_lu: Option<f32>,
+    pub clipping_prevented: bool,
+    pub continuity_clamped: bool,
+    pub has_measurement: bool,
+}
+
+impl Default for MatchedLoudnessResult {
+    fn default() -> Self {
+        Self {
+            mode: ReplayGainMode::Off,
+            applied_db: 0.0,
+            linear_gain: 1.0,
+            target_lufs: MATCHED_LOUDNESS_TARGET_LUFS,
+            perceived_lufs: None,
+            effective_lufs: None,
+            peak: None,
+            loudness_range_lu: None,
+            clipping_prevented: false,
+            continuity_clamped: false,
+            has_measurement: false,
+        }
+    }
+}
+
+/// Bidirectional `-16.0 LUFS` perceived loudness solver with `[-14, +12 dB]` range,
+/// LRA dynamic-contour term (`I + 0.25 * max(0, lra - 8)`), `+4.0 dB` transient limiter
+/// headroom (`max_linear = 1.585 / peak` caught by the `0.98` soft-knee tanh limiter),
+/// and `±1.5 LU` song-to-song continuity anchor.
+pub fn resolve_matched_deck_loudness(
+    meta: Option<&TrackReplayGain>,
+    prev_effective_lufs: Option<f32>,
+    mode: ReplayGainMode,
+    offset_db: f32,
+) -> MatchedLoudnessResult {
+    let safe_offset = sanitize_finite(offset_db, 0.0).clamp(-6.0, 6.0);
+    let base_target_lufs = MATCHED_LOUDNESS_TARGET_LUFS + safe_offset;
+
+    if mode == ReplayGainMode::Off {
+        return MatchedLoudnessResult {
+            mode,
+            target_lufs: base_target_lufs,
+            ..Default::default()
+        };
+    }
+
+    let Some(meta) = meta else {
+        let applied_db = (MATCHED_LOUDNESS_COLD_FALLBACK_DB + safe_offset)
+            .clamp(MATCHED_LOUDNESS_MIN_GAIN_DB, MATCHED_LOUDNESS_MAX_GAIN_DB);
+        return MatchedLoudnessResult {
+            mode,
+            applied_db,
+            linear_gain: 10.0_f32.powf(applied_db / 20.0),
+            target_lufs: base_target_lufs,
+            perceived_lufs: None,
+            effective_lufs: None,
+            peak: None,
+            loudness_range_lu: None,
+            clipping_prevented: false,
+            continuity_clamped: false,
+            has_measurement: false,
+        };
+    };
+
+    let (rg_db, rg_peak) = match mode {
+        ReplayGainMode::Track => {
+            if let Some(d) = meta.track_db.filter(|v| v.is_finite()) {
+                (
+                    Some(d),
+                    meta.track_peak
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .or_else(|| meta.album_peak.filter(|v| v.is_finite() && *v > 0.0)),
+                )
+            } else {
+                (
+                    meta.album_db.filter(|v| v.is_finite()),
+                    meta.album_peak
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .or_else(|| meta.track_peak.filter(|v| v.is_finite() && *v > 0.0)),
+                )
+            }
+        }
+        ReplayGainMode::Album => {
+            if let Some(d) = meta.album_db.filter(|v| v.is_finite()) {
+                (
+                    Some(d),
+                    meta.album_peak
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .or_else(|| meta.track_peak.filter(|v| v.is_finite() && *v > 0.0)),
+                )
+            } else {
+                (
+                    meta.track_db.filter(|v| v.is_finite()),
+                    meta.track_peak
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .or_else(|| meta.album_peak.filter(|v| v.is_finite() && *v > 0.0)),
+                )
+            }
+        }
+        ReplayGainMode::Off => (None, None),
+    };
+
+    let measured_lufs = meta
+        .integrated_lufs
+        .filter(|v| v.is_finite() && *v > -70.0 && *v < 10.0);
+    let lra = meta
+        .loudness_range_lu
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let peak = rg_peak.or_else(|| meta.true_peak_linear.filter(|v| v.is_finite() && *v > 0.0));
+
+    let integrated_lufs = if let Some(d) = rg_db {
+        Some(-18.0 - d)
+    } else {
+        measured_lufs
+    };
+
+    let Some(integrated_lufs) = integrated_lufs else {
+        let applied_db = (MATCHED_LOUDNESS_COLD_FALLBACK_DB + safe_offset)
+            .clamp(MATCHED_LOUDNESS_MIN_GAIN_DB, MATCHED_LOUDNESS_MAX_GAIN_DB);
+        return MatchedLoudnessResult {
+            mode,
+            applied_db,
+            linear_gain: 10.0_f32.powf(applied_db / 20.0),
+            target_lufs: base_target_lufs,
+            perceived_lufs: None,
+            effective_lufs: None,
+            peak,
+            loudness_range_lu: if lra > 0.0 { Some(lra) } else { None },
+            clipping_prevented: false,
+            continuity_clamped: false,
+            has_measurement: false,
+        };
+    };
+
+    let perceived_lufs = integrated_lufs + 0.25 * (lra - 8.0).max(0.0);
+
+    let (desired_target_lufs, continuity_clamped) = match prev_effective_lufs.filter(|v| v.is_finite()) {
+        Some(prev) => {
+            let drift = base_target_lufs - prev;
+            let clamped_drift = drift.clamp(
+                -MATCHED_LOUDNESS_ANCHOR_DRIFT_PER_TRACK_LU,
+                MATCHED_LOUDNESS_ANCHOR_DRIFT_PER_TRACK_LU,
+            );
+            let anchored = prev + clamped_drift;
+            let bounded = anchored.clamp(
+                prev - MATCHED_LOUDNESS_CONTINUITY_MAX_JUMP_LU,
+                prev + MATCHED_LOUDNESS_CONTINUITY_MAX_JUMP_LU,
+            );
+            (bounded, (bounded - base_target_lufs).abs() > 1e-4)
+        }
+        None => (base_target_lufs, false),
+    };
+
+    let desired_db = desired_target_lufs - perceived_lufs;
+    let mut applied_db = desired_db.clamp(
+        MATCHED_LOUDNESS_MIN_GAIN_DB,
+        MATCHED_LOUDNESS_MAX_GAIN_DB,
+    );
+    let mut linear_gain = 10.0_f32.powf(applied_db / 20.0);
+    let mut clipping_prevented = false;
+
+    if let Some(p) = peak {
+        let transient_headroom_linear =
+            10.0_f32.powf(MATCHED_LOUDNESS_TRANSIENT_HEADROOM_DB / 20.0);
+        let max_linear = transient_headroom_linear / p;
+        if linear_gain > max_linear {
+            linear_gain = max_linear;
+            applied_db = (20.0 * linear_gain.max(1e-6).log10())
+                .clamp(MATCHED_LOUDNESS_MIN_GAIN_DB, MATCHED_LOUDNESS_MAX_GAIN_DB);
+            linear_gain = 10.0_f32.powf(applied_db / 20.0);
+            clipping_prevented = true;
+        }
+    }
+
+    let effective_lufs = perceived_lufs + applied_db;
+    MatchedLoudnessResult {
+        mode,
+        applied_db,
+        linear_gain,
+        target_lufs: desired_target_lufs,
+        perceived_lufs: Some(perceived_lufs),
+        effective_lufs: Some(effective_lufs),
+        peak,
+        loudness_range_lu: if lra > 0.0 { Some(lra) } else { None },
+        clipping_prevented,
+        continuity_clamped,
+        has_measurement: true,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +481,9 @@ pub struct ReplayGainResult {
     pub linear_gain: f32,
     pub peak: Option<f32>,
     pub clipping_prevented: bool,
+    /// True when valid REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_ALBUM_GAIN tags were present.
+    #[serde(default)]
+    pub has_tags: bool,
 }
 
 impl ReplayGainResult {
@@ -234,6 +495,7 @@ impl ReplayGainResult {
                 linear_gain: 1.0,
                 peak: None,
                 clipping_prevented: false,
+                has_tags: false,
             };
         };
         if mode == ReplayGainMode::Off {
@@ -243,6 +505,7 @@ impl ReplayGainResult {
                 linear_gain: 1.0,
                 peak: None,
                 clipping_prevented: false,
+                has_tags: false,
             };
         }
 
@@ -277,6 +540,7 @@ impl ReplayGainResult {
                 linear_gain: 1.0,
                 peak: None,
                 clipping_prevented: false,
+                has_tags: false,
             };
         };
 
@@ -298,6 +562,7 @@ impl ReplayGainResult {
             linear_gain: linear.clamp(0.05, 4.0),
             peak,
             clipping_prevented,
+            has_tags: true,
         }
     }
 }
@@ -401,13 +666,9 @@ impl StereoBiquad {
             self.set_identity();
             return;
         }
-        let max_freq = (sr * 0.48).min(20_000.0).max(20.0);
-        if freq_hz <= 0.0 || freq_hz >= sr * 0.49 {
-            self.set_identity();
-            return;
-        }
+        let max_freq = (sr * 0.49).max(20.0);
         let f0 = freq_hz.clamp(20.0, max_freq);
-        let safe_q = sanitize_finite(q, 1.0).clamp(0.1, 18.0);
+        let safe_q = sanitize_finite(q, 1.0).clamp(0.05, 18.0);
         let safe_gain = gain_db.clamp(-24.0, 24.0);
 
         let a = 10.0_f32.powf(safe_gain / 40.0);
@@ -432,13 +693,9 @@ impl StereoBiquad {
             self.set_identity();
             return;
         }
-        if freq_hz <= 0.0 || freq_hz >= sr * 0.49 {
-            self.set_identity();
-            return;
-        }
-        let max_freq = (sr * 0.48).min(20_000.0).max(20.0);
+        let max_freq = (sr * 0.49).max(20.0);
         let f0 = freq_hz.clamp(20.0, max_freq);
-        let safe_q = sanitize_finite(q, 0.707).clamp(0.1, 18.0);
+        let safe_q = sanitize_finite(q, 0.707).clamp(0.05, 18.0);
         let safe_gain = gain_db.clamp(-24.0, 24.0);
 
         let a = 10.0_f32.powf(safe_gain / 40.0);
@@ -464,13 +721,9 @@ impl StereoBiquad {
             self.set_identity();
             return;
         }
-        if freq_hz <= 0.0 || freq_hz >= sr * 0.49 {
-            self.set_identity();
-            return;
-        }
-        let max_freq = (sr * 0.48).min(20_000.0).max(20.0);
+        let max_freq = (sr * 0.49).max(20.0);
         let f0 = freq_hz.clamp(20.0, max_freq);
-        let safe_q = sanitize_finite(q, 0.707).clamp(0.1, 18.0);
+        let safe_q = sanitize_finite(q, 0.707).clamp(0.05, 18.0);
         let safe_gain = gain_db.clamp(-24.0, 24.0);
 
         let a = 10.0_f32.powf(safe_gain / 40.0);
@@ -491,8 +744,13 @@ impl StereoBiquad {
 
     pub fn set_lowpass(&mut self, sample_rate: f32, freq_hz: f32, q: f32) {
         let sr = sanitize_finite(sample_rate, 48_000.0).max(8_000.0);
-        let clamped = sanitize_finite(freq_hz, 700.0).clamp(20.0, sr * 0.48);
-        let safe_q = sanitize_finite(q, 0.707).clamp(0.1, 18.0);
+        if !freq_hz.is_finite() {
+            self.set_identity();
+            return;
+        }
+        let max_freq = (sr * 0.49).max(20.0);
+        let clamped = freq_hz.clamp(20.0, max_freq);
+        let safe_q = sanitize_finite(q, 0.707).clamp(0.05, 18.0);
         let w0 = 2.0 * PI * clamped / sr;
         let cos_w0 = w0.cos();
         let alpha = w0.sin() / (2.0 * safe_q);
@@ -509,8 +767,13 @@ impl StereoBiquad {
 
     pub fn set_highpass(&mut self, sample_rate: f32, freq_hz: f32, q: f32) {
         let sr = sanitize_finite(sample_rate, 48_000.0).max(8_000.0);
-        let clamped = sanitize_finite(freq_hz, 180.0).clamp(10.0, sr * 0.48);
-        let safe_q = sanitize_finite(q, 0.707).clamp(0.1, 18.0);
+        if !freq_hz.is_finite() {
+            self.set_identity();
+            return;
+        }
+        let max_freq = (sr * 0.49).max(20.0);
+        let clamped = freq_hz.clamp(20.0, max_freq);
+        let safe_q = sanitize_finite(q, 0.707).clamp(0.05, 18.0);
         let w0 = 2.0 * PI * clamped / sr;
         let cos_w0 = w0.cos();
         let alpha = w0.sin() / (2.0 * safe_q);
@@ -518,6 +781,30 @@ impl StereoBiquad {
         let b0 = (1.0 + cos_w0) * 0.5;
         let b1 = -(1.0 + cos_w0);
         let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        self.apply_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    /// RBJ Audio EQ Cookbook Notch (band-stop) biquad filter.
+    pub fn set_notch(&mut self, sample_rate: f32, freq_hz: f32, q: f32) {
+        let sr = sanitize_finite(sample_rate, 48_000.0).max(8_000.0);
+        if !freq_hz.is_finite() {
+            self.set_identity();
+            return;
+        }
+        let max_freq = (sr * 0.49).max(20.0);
+        let f0 = freq_hz.clamp(20.0, max_freq);
+        let safe_q = sanitize_finite(q, 1.0).clamp(0.05, 18.0);
+        let w0 = 2.0 * PI * f0 / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * safe_q);
+
+        let b0 = 1.0;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0;
         let a0 = 1.0 + alpha;
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
@@ -609,10 +896,11 @@ impl TenBandEq {
         }
         config.crossfeed = sanitize_finite(config.crossfeed, 0.0).clamp(0.0, 1.0);
         config.stereo_balance = sanitize_finite(config.stereo_balance, 0.0).clamp(-1.0, 1.0);
+        let max_nyquist_freq = (self.sample_rate * 0.49).max(20.0);
         for pb in &mut config.parametric_bands {
-            pb.frequency = sanitize_finite(pb.frequency, 1000.0).clamp(20.0, 20_000.0);
+            pb.frequency = sanitize_finite(pb.frequency, 1000.0).clamp(20.0, max_nyquist_freq);
             pb.gain_db = sanitize_finite(pb.gain_db, 0.0).clamp(-24.0, 24.0);
-            pb.q = sanitize_finite(pb.q, 0.707).clamp(0.1, 18.0);
+            pb.q = sanitize_finite(pb.q, 0.707).clamp(0.05, 18.0);
         }
         self.config = config;
         self.recompute();
@@ -667,6 +955,15 @@ impl TenBandEq {
                             band.q,
                             band.gain_db,
                         ),
+                        ParametricFilterType::HighPass => {
+                            filter.set_highpass(self.sample_rate, band.frequency, band.q)
+                        }
+                        ParametricFilterType::LowPass => {
+                            filter.set_lowpass(self.sample_rate, band.frequency, band.q)
+                        }
+                        ParametricFilterType::Notch => {
+                            filter.set_notch(self.sample_rate, band.frequency, band.q)
+                        }
                     }
                 }
             }
@@ -800,6 +1097,356 @@ impl VocalAttenuationStage {
     }
 }
 
+/// Sweet Fades envelope detection thresholds and guard constants.
+pub const SWEET_FADE_INTRO_THRESHOLD_DB: f32 = -24.0;
+pub const SWEET_FADE_OUTRO_THRESHOLD_DB: f32 = -18.0;
+pub const SWEET_FADE_COLD_OPEN_GUARD_SEC: f32 = 0.35;
+pub const SWEET_FADE_HEAD_SCAN_SEC: f32 = 15.0;
+pub const SWEET_FADE_TAIL_SCAN_SEC: f32 = 20.0;
+pub const SWEET_FADE_WINDOW_MS: f32 = 50.0;
+
+/// Real-envelope Sweet Fades cue-in / outro knees scanned from decoded PCM.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweetFadeEnvelope {
+    /// First sustained 50 ms window crossing -24 dBFS in the first 15 s.
+    pub intro_onset_sec: f32,
+    /// Last sustained 50 ms window above -18 dBFS in the final 20 s before tail silence.
+    pub outro_decay_sec: f32,
+    /// Total scanned audio duration in seconds.
+    pub duration_sec: f32,
+    /// True when `intro_onset_sec < 0.35s` (immediate vocal/downbeat attack).
+    pub is_cold_open: bool,
+    /// Recommended cue-in timestamp (0.0 when `is_cold_open` is true).
+    pub recommended_cue_in_sec: f32,
+    /// Recommended outro transition start timestamp in seconds.
+    pub recommended_outro_start_sec: f32,
+}
+
+/// Fast head/tail envelope scanner over the first 15 s and final 20 s of interleaved PCM.
+pub fn scan_sweet_fade_envelope(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+) -> SweetFadeEnvelope {
+    let sr = (sample_rate.max(8_000)) as usize;
+    let ch = (channels.max(1)) as usize;
+    let total_frames = samples.len() / ch;
+    let duration_sec = total_frames as f32 / sr as f32;
+
+    if total_frames == 0 {
+        return SweetFadeEnvelope {
+            intro_onset_sec: 0.0,
+            outro_decay_sec: 0.0,
+            duration_sec: 0.0,
+            is_cold_open: true,
+            recommended_cue_in_sec: 0.0,
+            recommended_outro_start_sec: 0.0,
+        };
+    }
+
+    let win_frames = ((sr as f32 * SWEET_FADE_WINDOW_MS) / 1000.0)
+        .round()
+        .max(1.0) as usize;
+    let intro_thresh_lin = 10.0_f32.powf(SWEET_FADE_INTRO_THRESHOLD_DB / 20.0);
+    let outro_thresh_lin = 10.0_f32.powf(SWEET_FADE_OUTRO_THRESHOLD_DB / 20.0);
+
+    let window_rms = |start_frame: usize, end_frame: usize| -> f32 {
+        let count = end_frame.saturating_sub(start_frame);
+        if count == 0 {
+            return 0.0;
+        }
+        let mut sum_sq = 0.0_f64;
+        let start_idx = start_frame * ch;
+        let end_idx = (end_frame * ch).min(samples.len());
+        let slice = &samples[start_idx..end_idx];
+        for &s in slice {
+            if s.is_finite() {
+                sum_sq += (s as f64) * (s as f64);
+            }
+        }
+        let denom = slice.len().max(1) as f64;
+        (sum_sq / denom).sqrt() as f32
+    };
+
+    // Head scan: first 15 seconds for -24 dBFS sustained 50 ms onset
+    let head_limit_frames = ((SWEET_FADE_HEAD_SCAN_SEC * sr as f32) as usize).min(total_frames);
+    let mut intro_onset_sec = 0.0_f32;
+    let mut found_intro = false;
+    let mut frame = 0usize;
+    while frame + win_frames <= head_limit_frames {
+        let rms_val = window_rms(frame, frame + win_frames);
+        if rms_val >= intro_thresh_lin {
+            intro_onset_sec = frame as f32 / sr as f32;
+            found_intro = true;
+            break;
+        }
+        frame += win_frames;
+    }
+    if !found_intro && head_limit_frames > 0 {
+        let rem_rms = window_rms(frame, head_limit_frames);
+        if rem_rms >= intro_thresh_lin {
+            intro_onset_sec = frame as f32 / sr as f32;
+        }
+    }
+
+    // Tail scan: final 20 seconds (bounded to <= 50% of track length so mid-song bridges are never scanned)
+    // backwards for last sustained 50 ms window >= -18 dBFS.
+    let max_tail_frames = ((SWEET_FADE_TAIL_SCAN_SEC * sr as f32) as usize).min(
+        if total_frames >= win_frames * 4 {
+            total_frames / 2
+        } else {
+            total_frames
+        },
+    );
+    let tail_start_frame = total_frames.saturating_sub(max_tail_frames);
+    let mut outro_decay_sec = duration_sec;
+    let mut found_outro = false;
+    let mut end_frame = total_frames;
+    while end_frame >= tail_start_frame + win_frames {
+        let start_f = end_frame - win_frames;
+        let rms_val = window_rms(start_f, end_frame);
+        if rms_val >= outro_thresh_lin {
+            outro_decay_sec = end_frame as f32 / sr as f32;
+            found_outro = true;
+            break;
+        }
+        end_frame = start_f;
+    }
+    if !found_outro {
+        // Track tail is entirely below -18 dBFS (e.g. quiet classical/ambient outro vs true dead silence).
+        // Scan backwards for the -42 dBFS silence floor so audible quiet outros are preserved while dead silence trims cleanly.
+        let silence_floor_lin = 10.0_f32.powf(-42.0 / 20.0);
+        let mut scan_end = total_frames;
+        let mut found_audible_tail = false;
+        while scan_end >= tail_start_frame + win_frames {
+            let start_f = scan_end - win_frames;
+            if window_rms(start_f, scan_end) >= silence_floor_lin {
+                outro_decay_sec = scan_end as f32 / sr as f32;
+                found_audible_tail = true;
+                break;
+            }
+            scan_end = start_f;
+        }
+        if !found_audible_tail {
+            outro_decay_sec = tail_start_frame as f32 / sr as f32;
+        }
+    }
+
+    let is_cold_open = intro_onset_sec < SWEET_FADE_COLD_OPEN_GUARD_SEC;
+    let recommended_cue_in_sec = if is_cold_open { 0.0 } else { intro_onset_sec };
+
+    SweetFadeEnvelope {
+        intro_onset_sec,
+        outro_decay_sec,
+        duration_sec,
+        is_cold_open,
+        recommended_cue_in_sec,
+        recommended_outro_start_sec: outro_decay_sec,
+    }
+}
+
+/// Cumulative integrated-LUFS loudness normalizer for untagged tracks (ITU-R BS.1770 relative gate).
+/// Targets -14 LUFS without mid-song sliding-window pumping:
+/// - Absolute gate at -40 LUFS (-56 dBFS raw RMS) ignores silence & ultra-quiet passages.
+/// - Relative gate at -10 dB below running loudest block prevents quiet verses/bridges from pulling LUFS down.
+/// - Clamped to [-9, +1.5] dB with gentle asymmetric slew (<= 0.5 dB/s down, <= 0.25 dB/s up).
+/// - Once >= 10 s of active audio has been integrated on a track, upward gain is locked so it can NEVER swell louder mid-song.
+/// - Followed by a 0.98 (-0.17 dBFS) soft-knee tanh true-peak limiter.
+pub const UNTAGGED_TARGET_LUFS: f32 = -14.0;
+pub const UNTAGGED_MIN_GAIN_DB: f32 = -9.0;
+pub const UNTAGGED_MAX_GAIN_DB: f32 = 1.5;
+pub const UNTAGGED_SLEW_DOWN_DB_PER_SEC: f32 = 0.5;
+pub const UNTAGGED_SLEW_UP_DB_PER_SEC: f32 = 0.25;
+pub const UNTAGGED_MAX_SLEW_DB_PER_SEC: f32 = UNTAGGED_SLEW_DOWN_DB_PER_SEC;
+pub const UNTAGGED_ABSOLUTE_GATE_LUFS: f32 = -40.0;
+pub const UNTAGGED_RELATIVE_GATE_DB: f32 = -10.0;
+pub const UNTAGGED_UPWARD_LOCK_SEC: f64 = 10.0;
+/// Momentary raw RMS gate (-56 dBFS) & K-weighted gate (-55 LUFS) preventing digital silence
+/// or -60 dBFS dithering/noise floor from ever affecting track loudness integration.
+pub const UNTAGGED_SILENCE_GATE_RAW_DB: f64 = -56.0;
+pub const UNTAGGED_SILENCE_GATE_LUFS: f32 = -55.0;
+
+#[derive(Debug, Clone)]
+pub struct UntaggedLoudnessNormalizer {
+    sample_rate: f32,
+    k_shelf: StereoBiquad,
+    k_highpass: StereoBiquad,
+    bucket_frames: usize,
+    frames_in_bucket: usize,
+    bucket_raw_sum_sq: f64,
+    bucket_k_sum_sq: f64,
+    integrated_power_sum: f64,
+    active_integrated_sec: f64,
+    peak_block_lufs: f32,
+    upward_locked: bool,
+    current_gain_db: f32,
+    current_gain_linear: f32,
+    estimated_lufs: f32,
+}
+
+impl UntaggedLoudnessNormalizer {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_finite(sample_rate, 48_000.0).clamp(8_000.0, 384_000.0);
+        let mut norm = Self {
+            sample_rate: sr,
+            k_shelf: StereoBiquad::identity(),
+            k_highpass: StereoBiquad::identity(),
+            bucket_frames: ((sr * 0.1).round() as usize).max(1),
+            frames_in_bucket: 0,
+            bucket_raw_sum_sq: 0.0,
+            bucket_k_sum_sq: 0.0,
+            integrated_power_sum: 0.0,
+            active_integrated_sec: 0.0,
+            peak_block_lufs: f32::NEG_INFINITY,
+            upward_locked: false,
+            current_gain_db: 0.0,
+            current_gain_linear: 1.0,
+            estimated_lufs: UNTAGGED_TARGET_LUFS,
+        };
+        norm.recompute_filters();
+        norm
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sanitize_finite(sample_rate, 48_000.0).clamp(8_000.0, 384_000.0);
+        if (sr - self.sample_rate).abs() > 1.0 {
+            self.sample_rate = sr;
+            self.bucket_frames = ((sr * 0.1).round() as usize).max(1);
+            self.recompute_filters();
+            self.reset();
+        }
+    }
+
+    fn recompute_filters(&mut self) {
+        // ITU-R BS.1770 K-weighting approximation: +4 dB high-shelf at 1681 Hz + 38 Hz HPF
+        self.k_shelf
+            .set_highshelf(self.sample_rate, 1681.974, 0.707, 4.0);
+        self.k_highpass.set_highpass(self.sample_rate, 38.135, 0.5);
+    }
+
+    pub fn reset(&mut self) {
+        self.k_shelf.reset_state();
+        self.k_highpass.reset_state();
+        self.frames_in_bucket = 0;
+        self.bucket_raw_sum_sq = 0.0;
+        self.bucket_k_sum_sq = 0.0;
+        self.integrated_power_sum = 0.0;
+        self.active_integrated_sec = 0.0;
+        self.peak_block_lufs = f32::NEG_INFINITY;
+        self.upward_locked = false;
+        self.current_gain_db = 0.0;
+        self.current_gain_linear = 1.0;
+        self.estimated_lufs = UNTAGGED_TARGET_LUFS;
+    }
+
+    /// Seed the normalizer from a previously settled per-track gain (in dB) so replaying a track
+    /// starts at the right gain from 0.0 s with upward gain already locked.
+    pub fn seed_cached_gain_db(&mut self, gain_db: f32, estimated_lufs: Option<f32>) {
+        self.reset();
+        let clamped = sanitize_finite(gain_db, 0.0).clamp(UNTAGGED_MIN_GAIN_DB, UNTAGGED_MAX_GAIN_DB);
+        self.current_gain_db = clamped;
+        self.current_gain_linear = 10.0_f32.powf(clamped / 20.0);
+        self.upward_locked = true;
+        if let Some(lufs) = estimated_lufs.filter(|v| v.is_finite()) {
+            self.estimated_lufs = lufs;
+        }
+    }
+
+    pub fn current_gain_db(&self) -> f32 {
+        self.current_gain_db
+    }
+
+    pub fn current_gain_linear(&self) -> f32 {
+        self.current_gain_linear
+    }
+
+    pub fn estimated_lufs(&self) -> f32 {
+        self.estimated_lufs
+    }
+
+    pub fn active_integrated_sec(&self) -> f64 {
+        self.active_integrated_sec
+    }
+
+    pub fn is_upward_locked(&self) -> bool {
+        self.upward_locked
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let l = sanitize_finite(l, 0.0);
+        let r = sanitize_finite(r, 0.0);
+
+        let raw_power = 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
+
+        // K-weighted measurement path
+        let (kl, kr) = self.k_shelf.process_stereo(l, r);
+        let (kl, kr) = self.k_highpass.process_stereo(kl, kr);
+        let frame_power = 0.5 * ((kl as f64) * (kl as f64) + (kr as f64) * (kr as f64));
+
+        self.bucket_raw_sum_sq += raw_power;
+        self.bucket_k_sum_sq += frame_power;
+        self.frames_in_bucket += 1;
+
+        if self.frames_in_bucket >= self.bucket_frames {
+            let cur_count = self.frames_in_bucket.max(1);
+            let safe_dur = (cur_count as f64 / self.sample_rate as f64).clamp(0.01, 1.0);
+            let cur_raw_mean_sq = (self.bucket_raw_sum_sq / cur_count as f64).max(1e-18);
+            let cur_raw_db = 10.0 * cur_raw_mean_sq.log10();
+            let cur_k_mean_sq = (self.bucket_k_sum_sq / cur_count as f64).max(1e-18);
+            let cur_k_lufs = (-0.691 + 10.0 * cur_k_mean_sq.log10()) as f32;
+            self.frames_in_bucket = 0;
+            self.bucket_raw_sum_sq = 0.0;
+            self.bucket_k_sum_sq = 0.0;
+
+            // 1. Absolute gate: ignore digital silence, -60 dBFS noise floor, and < -40 LUFS passages.
+            if cur_raw_db > UNTAGGED_SILENCE_GATE_RAW_DB && cur_k_lufs >= UNTAGGED_ABSOLUTE_GATE_LUFS
+            {
+                if cur_k_lufs > self.peak_block_lufs {
+                    self.peak_block_lufs = cur_k_lufs;
+                }
+
+                // 2. ITU-R BS.1770 relative gate: ignore blocks > 10 dB below the track's loudest block
+                // so quiet verses/bridges NEVER pull the integrated track LUFS down or pump gain up.
+                if cur_k_lufs >= self.peak_block_lufs + UNTAGGED_RELATIVE_GATE_DB {
+                    self.integrated_power_sum += cur_k_mean_sq * safe_dur;
+                    self.active_integrated_sec += safe_dur;
+                    if self.active_integrated_sec >= UNTAGGED_UPWARD_LOCK_SEC {
+                        self.upward_locked = true;
+                    }
+
+                    let mean_sq =
+                        (self.integrated_power_sum / self.active_integrated_sec).max(1e-12);
+                    let lufs = (-0.691 + 10.0 * mean_sq.log10()) as f32;
+                    self.estimated_lufs = lufs;
+
+                    let mut target_db = (UNTAGGED_TARGET_LUFS - lufs)
+                        .clamp(UNTAGGED_MIN_GAIN_DB, UNTAGGED_MAX_GAIN_DB);
+                    if self.upward_locked && target_db > self.current_gain_db {
+                        target_db = self.current_gain_db;
+                    }
+
+                    let max_down = UNTAGGED_SLEW_DOWN_DB_PER_SEC * safe_dur as f32;
+                    let max_up = if self.upward_locked {
+                        0.0
+                    } else {
+                        UNTAGGED_SLEW_UP_DB_PER_SEC * safe_dur as f32
+                    };
+                    let delta = (target_db - self.current_gain_db).clamp(-max_down, max_up);
+                    self.current_gain_db = (self.current_gain_db + delta)
+                        .clamp(UNTAGGED_MIN_GAIN_DB, UNTAGGED_MAX_GAIN_DB);
+                    self.current_gain_linear = 10.0_f32.powf(self.current_gain_db / 20.0);
+                }
+            }
+        }
+
+        let out_l = soft_limit(l * self.current_gain_linear);
+        let out_r = soft_limit(r * self.current_gain_linear);
+        (out_l, out_r)
+    }
+}
+
 /// Unified real-time stereo DSP chain for `NativeAudioEngine`.
 #[derive(Debug, Clone)]
 pub struct DspChain {
@@ -808,6 +1455,10 @@ pub struct DspChain {
     pub volume: f32,
     pub muted: bool,
     pub replay_gain: ReplayGainResult,
+    pub untagged_normalizer: UntaggedLoudnessNormalizer,
+    /// When true, `NativeAudioEngine` already applied independent per-deck static matched
+    /// loudness gains before mixing, so `DspChain` skips shared post-mix ReplayGain/AGC.
+    pub per_deck_loudness_applied: bool,
     pub eq: TenBandEq,
     pub karaoke: VocalAttenuationStage,
 }
@@ -823,6 +1474,8 @@ impl DspChain {
             volume: 1.0,
             muted: false,
             replay_gain: ReplayGainResult::compute(None, ReplayGainMode::Off),
+            untagged_normalizer: UntaggedLoudnessNormalizer::new(sample_rate),
+            per_deck_loudness_applied: false,
             eq: TenBandEq::new(sample_rate),
             karaoke: VocalAttenuationStage::new(sample_rate),
         }
@@ -830,8 +1483,16 @@ impl DspChain {
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate.max(8000.0);
+        self.untagged_normalizer.set_sample_rate(self.sample_rate);
         self.eq.set_sample_rate(self.sample_rate);
         self.karaoke.set_sample_rate(self.sample_rate);
+    }
+
+    /// True when ReplayGain is enabled on an untagged track (no REPLAYGAIN_* tags present).
+    pub fn is_untagged_fallback_active(&self) -> bool {
+        !self.bit_perfect
+            && self.replay_gain.mode != ReplayGainMode::Off
+            && !self.replay_gain.has_tags
     }
 
     /// Process interleaved stereo `f32` samples in-place.
@@ -852,12 +1513,21 @@ impl DspChain {
             return;
         }
 
-        let rg = self.replay_gain.linear_gain;
+        let use_untagged_fallback =
+            !self.per_deck_loudness_applied && self.is_untagged_fallback_active();
+        let rg = if self.per_deck_loudness_applied {
+            1.0
+        } else {
+            self.replay_gain.linear_gain
+        };
         let vol = self.volume.clamp(0.0, 1.0);
 
         for frame in samples.chunks_exact_mut(2) {
-            let mut l = frame[0] * rg;
-            let mut r = frame[1] * rg;
+            let (mut l, mut r) = if use_untagged_fallback {
+                self.untagged_normalizer.process_stereo(frame[0], frame[1])
+            } else {
+                (frame[0] * rg, frame[1] * rg)
+            };
 
             (l, r) = self.karaoke.process_stereo(l, r);
             (l, r) = self.eq.process_stereo(l, r);
@@ -865,7 +1535,7 @@ impl DspChain {
             l *= vol;
             r *= vol;
 
-            // Gentle soft-clipping guard above 0.98 to prevent harsh digital clipping
+            // Gentle soft-clipping guard above 0.98 (-0.17 dBFS) to prevent harsh digital clipping
             frame[0] = soft_limit(l);
             frame[1] = soft_limit(r);
         }
@@ -877,7 +1547,14 @@ impl DspChain {
         }
         let mut chain = vec!["Native PCM".to_string()];
         if self.replay_gain.mode != ReplayGainMode::Off {
-            chain.push(format!("ReplayGain ({:+.1} dB)", self.replay_gain.applied_db));
+            if self.replay_gain.has_tags {
+                chain.push(format!("ReplayGain ({:+.1} dB)", self.replay_gain.applied_db));
+            } else {
+                chain.push(format!(
+                    "Auto Loudness Fallback ({:+.1} dB -> -14 LUFS)",
+                    self.untagged_normalizer.current_gain_db()
+                ));
+            }
         }
         if self.karaoke.config().enabled && self.karaoke.config().attenuation > 0.01 {
             chain.push(format!(
@@ -913,7 +1590,7 @@ impl DspChain {
 }
 
 #[inline]
-fn soft_limit(x: f32) -> f32 {
+pub fn soft_limit(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
@@ -1230,6 +1907,7 @@ mod tests {
             track_peak: Some(0.95),
             album_db: None,
             album_peak: None,
+            ..Default::default()
         };
         let res = ReplayGainResult::compute(Some(&meta), ReplayGainMode::Track);
         assert!(res.clipping_prevented);
@@ -1563,5 +2241,445 @@ mod tests {
         assert!((snake.crossfeed - 0.45).abs() < 1e-5);
         assert!((snake.stereo_balance + 0.25).abs() < 1e-5);
         assert!(snake.mono_downmix);
+    }
+
+    #[test]
+    fn parametric_rbj_highpass_lowpass_notch_responses() {
+        let sr = 48_000.0;
+
+        // 1. HighPass at 1000 Hz, Q = 0.707
+        let mut hp_eq = TenBandEq::new(sr);
+        hp_eq.update(EqConfig {
+            enabled: true,
+            mode: EqMode::Parametric,
+            preset: "HP Test".into(),
+            parametric_bands: vec![ParametricBand {
+                id: "hp1".into(),
+                enabled: true,
+                filter_type: ParametricFilterType::HighPass,
+                frequency: 1000.0,
+                gain_db: 0.0,
+                q: 0.707,
+            }],
+            ..Default::default()
+        });
+        let hp_low = measure_tone_gain_db(&mut hp_eq, sr, 100.0);
+        let hp_high = measure_tone_gain_db(&mut hp_eq, sr, 6000.0);
+        assert!(hp_low < -20.0, "expected strong HP attenuation at 100Hz, got {hp_low:.2} dB");
+        assert!(hp_high.abs() < 0.6, "expected ~0 dB HP passband at 6kHz, got {hp_high:.2} dB");
+
+        // 2. LowPass at 1000 Hz, Q = 0.707
+        let mut lp_eq = TenBandEq::new(sr);
+        lp_eq.update(EqConfig {
+            enabled: true,
+            mode: EqMode::Parametric,
+            preset: "LP Test".into(),
+            parametric_bands: vec![ParametricBand {
+                id: "lp1".into(),
+                enabled: true,
+                filter_type: ParametricFilterType::LowPass,
+                frequency: 1000.0,
+                gain_db: 0.0,
+                q: 0.707,
+            }],
+            ..Default::default()
+        });
+        let lp_low = measure_tone_gain_db(&mut lp_eq, sr, 100.0);
+        let lp_high = measure_tone_gain_db(&mut lp_eq, sr, 8000.0);
+        assert!(lp_low.abs() < 0.6, "expected ~0 dB LP passband at 100Hz, got {lp_low:.2} dB");
+        assert!(lp_high < -20.0, "expected strong LP attenuation at 8kHz, got {lp_high:.2} dB");
+
+        // 3. Notch at 1000 Hz, Q = 4.0
+        let mut notch_eq = TenBandEq::new(sr);
+        notch_eq.update(EqConfig {
+            enabled: true,
+            mode: EqMode::Parametric,
+            preset: "Notch Test".into(),
+            parametric_bands: vec![ParametricBand {
+                id: "no1".into(),
+                enabled: true,
+                filter_type: ParametricFilterType::Notch,
+                frequency: 1000.0,
+                gain_db: 0.0,
+                q: 4.0,
+            }],
+            ..Default::default()
+        });
+        let notch_center = measure_tone_gain_db(&mut notch_eq, sr, 1000.0);
+        let notch_low = measure_tone_gain_db(&mut notch_eq, sr, 200.0);
+        let notch_high = measure_tone_gain_db(&mut notch_eq, sr, 5000.0);
+        assert!(
+            notch_center < -20.0,
+            "expected deep notch cut at 1kHz, got {notch_center:.2} dB"
+        );
+        assert!(
+            notch_low.abs() < 0.5 && notch_high.abs() < 0.5,
+            "expected ~0 dB away from notch (200Hz={notch_low:.2}, 5kHz={notch_high:.2})"
+        );
+    }
+
+    #[test]
+    fn sweet_fade_envelope_detects_intro_outro_and_cold_open_guard() {
+        let sr = 48_000u32;
+        let total_secs = 25usize;
+        let total_frames = total_secs * sr as usize;
+
+        // Track A: 3.0s silence intro -> loud body -> 4.0s silence tail
+        let mut samples = vec![0.0_f32; total_frames * 2];
+        for f in (3 * sr as usize)..(21 * sr as usize) {
+            let s = 0.5 * (2.0 * PI * 440.0 * f as f32 / sr as f32).sin();
+            samples[f * 2] = s;
+            samples[f * 2 + 1] = s;
+        }
+        let env = scan_sweet_fade_envelope(&samples, sr, 2);
+        assert!(!env.is_cold_open);
+        assert!(
+            (env.intro_onset_sec - 3.0).abs() <= 0.1,
+            "expected intro onset ~3.0s, got {}",
+            env.intro_onset_sec
+        );
+        assert!(
+            (env.recommended_cue_in_sec - 3.0).abs() <= 0.1,
+            "expected cue-in ~3.0s, got {}",
+            env.recommended_cue_in_sec
+        );
+        assert!(
+            (env.outro_decay_sec - 21.0).abs() <= 0.1,
+            "expected outro decay ~21.0s, got {}",
+            env.outro_decay_sec
+        );
+
+        // Track B: Cold-open vocal at 0.15s (< 0.35s guard) must force recommended_cue_in_sec = 0.0
+        let mut cold_samples = vec![0.0_f32; (10 * sr as usize) * 2];
+        let start_frame = (0.15 * sr as f32) as usize;
+        for f in start_frame..(10 * sr as usize) {
+            let s = 0.4 * (2.0 * PI * 880.0 * f as f32 / sr as f32).sin();
+            cold_samples[f * 2] = s;
+            cold_samples[f * 2 + 1] = s;
+        }
+        let cold_env = scan_sweet_fade_envelope(&cold_samples, sr, 2);
+        assert!(cold_env.is_cold_open);
+        assert!(cold_env.intro_onset_sec < SWEET_FADE_COLD_OPEN_GUARD_SEC);
+        assert_eq!(cold_env.recommended_cue_in_sec, 0.0);
+    }
+
+    #[test]
+    fn untagged_loudness_fallback_clamps_gain_limits_peaks_and_bypasses_tagged_tracks() {
+        let sr = 48_000.0;
+
+        // 1. Hot untagged signal (0.9 amp -> ~-3 LUFS) should attenuate smoothly (<= 0.5 dB/s), clamped >= -9 dB
+        let mut chain = DspChain::new(sr);
+        chain.replay_gain = ReplayGainResult::compute(None, ReplayGainMode::Track);
+        assert!(chain.is_untagged_fallback_active());
+
+        let mut hot = Vec::with_capacity((sr as usize * 12) * 2);
+        for i in 0..(sr as usize * 12) {
+            let s = 0.9 * (2.0 * PI * 1000.0 * i as f32 / sr).sin();
+            hot.push(s);
+            hot.push(s);
+        }
+        chain.process_interleaved(&mut hot);
+        let gain_db = chain.untagged_normalizer.current_gain_db();
+        assert!(
+            gain_db <= -4.0 && gain_db >= UNTAGGED_MIN_GAIN_DB - 0.01,
+            "expected hot untagged track attenuated within [-9, -4] dB, got {gain_db:.2} dB"
+        );
+        assert!(chain.untagged_normalizer.is_upward_locked());
+        for &s in &hot {
+            assert!(s.abs() <= 1.0, "soft limiter must cap true peaks <= 1.0, got {s}");
+        }
+
+        // 2. Quiet untagged signal (0.04 amp -> ~-31 LUFS) should boost gently (<= 0.25 dB/s), clamped <= +1.5 dB
+        let mut quiet_chain = DspChain::new(sr);
+        quiet_chain.replay_gain = ReplayGainResult::compute(None, ReplayGainMode::Track);
+        let mut quiet = Vec::with_capacity((sr as usize * 8) * 2);
+        for i in 0..(sr as usize * 8) {
+            let s = 0.04 * (2.0 * PI * 1000.0 * i as f32 / sr).sin();
+            quiet.push(s);
+            quiet.push(s);
+        }
+        quiet_chain.process_interleaved(&mut quiet);
+        let quiet_gain_db = quiet_chain.untagged_normalizer.current_gain_db();
+        assert!(
+            quiet_gain_db >= 1.0 && quiet_gain_db <= UNTAGGED_MAX_GAIN_DB + 0.01,
+            "expected quiet untagged track boosted within [+1.0, +1.5] dB, got {quiet_gain_db:.2} dB"
+        );
+
+        // 2b. Zero mid-song upward pumping: loud chorus (12s) dropping into quiet bridge (15s) MUST NEVER pump gain upward!
+        let mut chorus_bridge = UntaggedLoudnessNormalizer::new(sr);
+        for i in 0..(sr as usize * 12) {
+            let s = 0.85 * (2.0 * PI * 1000.0 * i as f32 / sr).sin();
+            chorus_bridge.process_stereo(s, s);
+        }
+        let gain_after_chorus = chorus_bridge.current_gain_db();
+        assert!(gain_after_chorus < -4.0);
+        assert!(chorus_bridge.is_upward_locked());
+
+        // Quiet bridge (~-22 LUFS, > 10 dB below chorus) for 15 seconds
+        for i in 0..(sr as usize * 15) {
+            let s = 0.08 * (2.0 * PI * 1000.0 * i as f32 / sr).sin();
+            chorus_bridge.process_stereo(s, s);
+        }
+        assert!(
+            chorus_bridge.current_gain_db() <= gain_after_chorus + 1e-4,
+            "quiet mid-song bridge must NEVER pump gain upward (was {gain_after_chorus:.2} dB, got {:.2} dB)",
+            chorus_bridge.current_gain_db()
+        );
+
+        // 3. Tagged track with REPLAYGAIN_* bypasses untagged normalizer completely
+        let meta = TrackReplayGain {
+            track_db: Some(-3.0),
+            track_peak: Some(0.9),
+            album_db: None,
+            album_peak: None,
+            ..Default::default()
+        };
+        let mut tagged_chain = DspChain::new(sr);
+        tagged_chain.replay_gain = ReplayGainResult::compute(Some(&meta), ReplayGainMode::Track);
+        assert!(tagged_chain.replay_gain.has_tags);
+        assert!(!tagged_chain.is_untagged_fallback_active());
+        let mut buf = vec![0.5_f32; 9600];
+        tagged_chain.process_interleaved(&mut buf);
+        assert_eq!(tagged_chain.untagged_normalizer.current_gain_db(), 0.0);
+    }
+
+    #[test]
+    fn untagged_loudness_gates_silence_and_minus_60db_noise_floor_and_honors_zero_db_rg_tag() {
+        // 1. Digital silence (0.0) and -60 dBFS noise floor MUST NOT ramp gain up before a loud drop
+        for &sr in &[44_100.0_f32, 48_000.0, 96_000.0, 192_000.0] {
+            let mut norm = UntaggedLoudnessNormalizer::new(sr);
+            // 4 seconds of pure digital silence
+            for _ in 0..(sr as usize * 4) {
+                let (l, r) = norm.process_stereo(0.0, 0.0);
+                assert_eq!(l, 0.0);
+                assert_eq!(r, 0.0);
+            }
+            assert_eq!(
+                norm.current_gain_db(),
+                0.0,
+                "digital silence at {sr} Hz must stay at 0.0 dB, got {}",
+                norm.current_gain_db()
+            );
+
+            // 4 seconds of -60 dBFS RMS noise floor / dither (amp ~ 0.001414 -> mean_sq = 1e-6 = -60 dBFS)
+            for i in 0..(sr as usize * 4) {
+                let dither = 0.0014 * (2.0 * PI * 3000.0 * i as f32 / sr).sin();
+                let (ol, or) = norm.process_stereo(dither, -dither);
+                assert!(ol.is_finite() && or.is_finite());
+            }
+            assert_eq!(
+                norm.current_gain_db(),
+                0.0,
+                "-60 dBFS noise floor at {sr} Hz must stay gated at 0.0 dB, got {}",
+                norm.current_gain_db()
+            );
+
+            // Inject NaN / Inf spikes: output must stay finite and bounded <= 1.0
+            let (nl, nr) = norm.process_stereo(f32::NAN, f32::INFINITY);
+            assert!(nl.is_finite() && nr.is_finite() && nl.abs() <= 1.0 && nr.abs() <= 1.0);
+        }
+
+        // 2. Hot track (-6 LUFS) followed by 3s dramatic silent pause before a drop must NOT ramp gain upward!
+        let sr = 48_000.0;
+        let mut drop_norm = UntaggedLoudnessNormalizer::new(sr);
+        for i in 0..(sr as usize * 8) {
+            let s = 0.85 * (2.0 * PI * 440.0 * i as f32 / sr).sin();
+            drop_norm.process_stereo(s, s);
+        }
+        let gain_before_pause = drop_norm.current_gain_db();
+        assert!(gain_before_pause < -3.0);
+        for _ in 0..(sr as usize * 3) {
+            drop_norm.process_stereo(0.0, 0.0);
+        }
+        assert!(
+            (drop_norm.current_gain_db() - gain_before_pause).abs() < 1e-4,
+            "silent pause on hot track must hold attenuation ({gain_before_pause} dB), got {}",
+            drop_norm.current_gain_db()
+        );
+
+        // 3. Explicit 0.0 dB ReplayGain tag (Some(0.0)) MUST be treated as a valid tag, bypassing untagged normalizer!
+        let zero_rg = TrackReplayGain {
+            track_db: Some(0.0),
+            album_db: None,
+            track_peak: Some(0.95),
+            album_peak: None,
+            ..Default::default()
+        };
+        let mut zero_chain = DspChain::new(48_000.0);
+        zero_chain.replay_gain = ReplayGainResult::compute(Some(&zero_rg), ReplayGainMode::Track);
+        assert!(zero_chain.replay_gain.has_tags);
+        assert_eq!(zero_chain.replay_gain.applied_db, 0.0);
+        assert!(!zero_chain.is_untagged_fallback_active());
+    }
+
+    #[test]
+    fn sweet_fade_quiet_mid_song_bridge_never_triggers_early_outro_fade() {
+        let sr = 16_000u32;
+        let total_secs = 60usize;
+        let total_frames = total_secs * sr as usize;
+        let mut samples = vec![0.0_f32; total_frames * 2];
+
+        // 0..2s intro silence, 2..20s chorus (0.45), 20..36s quiet mid-song bridge (0.005 = -49 dBFS),
+        // 36..57s final chorus (0.45), 57..60s outro silence
+        for f in (2 * sr as usize)..(57 * sr as usize) {
+            let amp = if f >= 20 * sr as usize && f < 36 * sr as usize {
+                0.005
+            } else {
+                0.45
+            };
+            let s = amp * (2.0 * PI * 440.0 * f as f32 / sr as f32).sin();
+            samples[f * 2] = s;
+            samples[f * 2 + 1] = s;
+        }
+
+        let env = scan_sweet_fade_envelope(&samples, sr, 2);
+        assert!((env.intro_onset_sec - 2.0).abs() <= 0.1);
+        assert!(
+            (env.outro_decay_sec - 57.0).abs() <= 0.1,
+            "quiet mid-song bridge must never pull outro_decay_sec early; expected ~57.0s, got {}",
+            env.outro_decay_sec
+        );
+    }
+
+    #[test]
+    fn biquad_clamps_nyquist_and_min_q_and_serde_matches_typescript_1_to_1() {
+        // 1. Serde 1:1 casing parity with TypeScript ("highpass", "lowpass", "notch") + PascalCase aliases
+        for (ts_str, variant) in [
+            ("peaking", ParametricFilterType::Peaking),
+            ("lowshelf", ParametricFilterType::LowShelf),
+            ("highshelf", ParametricFilterType::HighShelf),
+            ("highpass", ParametricFilterType::HighPass),
+            ("lowpass", ParametricFilterType::LowPass),
+            ("notch", ParametricFilterType::Notch),
+        ] {
+            let serialized = serde_json::to_string(&variant).unwrap();
+            assert_eq!(serialized, format!("\"{ts_str}\""));
+            let parsed: ParametricFilterType = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, variant);
+        }
+        assert_eq!(
+            serde_json::from_str::<ParametricFilterType>("\"HighPass\"").unwrap(),
+            ParametricFilterType::HighPass
+        );
+        assert_eq!(
+            serde_json::from_str::<ParametricFilterType>("\"LowPass\"").unwrap(),
+            ParametricFilterType::LowPass
+        );
+        assert_eq!(
+            serde_json::from_str::<ParametricFilterType>("\"Notch\"").unwrap(),
+            ParametricFilterType::Notch
+        );
+
+        // 2. Nyquist (freq >= 0.5 * sr) & zero/low Q (q = 0.0 / 0.05) stability at 44.1 kHz
+        let sr = 44_100.0;
+        let mut eq = TenBandEq::new(sr);
+        eq.update(EqConfig {
+            enabled: true,
+            mode: EqMode::Parametric,
+            preset: "NyquistClamp".into(),
+            parametric_bands: vec![
+                ParametricBand {
+                    id: "hp".into(),
+                    enabled: true,
+                    filter_type: ParametricFilterType::HighPass,
+                    frequency: 1.0, // clamps to 20 Hz
+                    gain_db: 0.0,
+                    q: 0.0, // clamps to 0.05
+                },
+                ParametricBand {
+                    id: "lp".into(),
+                    enabled: true,
+                    filter_type: ParametricFilterType::LowPass,
+                    frequency: 30_000.0, // above 22,050 Hz Nyquist -> clamps to 0.49 * 44100 = 21,609 Hz
+                    gain_db: 0.0,
+                    q: 0.05,
+                },
+                ParametricBand {
+                    id: "no".into(),
+                    enabled: true,
+                    filter_type: ParametricFilterType::Notch,
+                    frequency: 22_050.0, // exact Nyquist -> clamps to 21,609 Hz
+                    gain_db: 0.0,
+                    q: 0.02, // clamps to 0.05
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(eq.config().parametric_bands[0].frequency, 20.0);
+        assert!((eq.config().parametric_bands[0].q - 0.05).abs() < 1e-5);
+        assert!((eq.config().parametric_bands[1].frequency - sr * 0.49).abs() < 1.0);
+        assert!((eq.config().parametric_bands[2].frequency - sr * 0.49).abs() < 1.0);
+
+        for i in 0..10_000 {
+            let s = 0.8 * (2.0 * PI * 440.0 * i as f32 / sr).sin();
+            let (ol, or) = eq.process_stereo(s, -s);
+            assert!(
+                ol.is_finite() && or.is_finite() && ol.abs() < 5.0 && or.abs() < 5.0,
+                "unstable pole detected at sample {i}: ({ol}, {or})"
+            );
+        }
+    }
+
+    #[test]
+    fn matched_deck_loudness_parity_handles_hot_and_quiet_dynamic_tracks_with_continuity() {
+        // 1. Loud modern master (-7 LUFS, LRA 5, peak 1.0) -> attenuated to -16 LUFS (-9.0 dB)
+        let loud_meta = TrackReplayGain {
+            integrated_lufs: Some(-7.0),
+            loudness_range_lu: Some(5.0),
+            true_peak_linear: Some(1.0),
+            ..Default::default()
+        };
+        let loud = resolve_matched_deck_loudness(Some(&loud_meta), None, ReplayGainMode::Track, 0.0);
+        assert!((loud.applied_db - (-9.0)).abs() < 0.05);
+        assert!((loud.effective_lufs.unwrap() - (-16.0)).abs() < 0.05);
+        assert!(!loud.clipping_prevented);
+
+        // 2. Quiet dynamic 80s/acoustic track (-24 LUFS, LRA 14, single snare transient peak 0.98)
+        // Perceived LUFS = -24.0 + 0.25 * (14 - 8) = -22.5 LUFS -> desires +6.5 dB.
+        // With +4.0 dB transient limiter headroom (1.585 / 0.98 = +4.17 dB), receives > +4.0 dB
+        // instead of old 1.0 / 0.98 (+0.17 dB) whisper-quiet starvation!
+        let quiet_snare = TrackReplayGain {
+            integrated_lufs: Some(-24.0),
+            loudness_range_lu: Some(14.0),
+            true_peak_linear: Some(0.98),
+            ..Default::default()
+        };
+        let quiet = resolve_matched_deck_loudness(
+            Some(&quiet_snare),
+            loud.effective_lufs,
+            ReplayGainMode::Track,
+            0.0,
+        );
+        assert!(quiet.applied_db > 4.0, "expected > +4 dB boost, got {}", quiet.applied_db);
+        assert!(quiet.clipping_prevented);
+        // Downstream soft_limit keeps transient spikes <= 1.0
+        assert!(soft_limit(0.98 * quiet.linear_gain) <= 1.0);
+
+        // 3. Quiet track with moderate peak (0.65) gets full +6.5 dB boost -> -16.0 LUFS within ±1.0 LU of loud track!
+        let quiet_clean = TrackReplayGain {
+            integrated_lufs: Some(-24.0),
+            loudness_range_lu: Some(14.0),
+            true_peak_linear: Some(0.65),
+            ..Default::default()
+        };
+        let matched = resolve_matched_deck_loudness(
+            Some(&quiet_clean),
+            loud.effective_lufs,
+            ReplayGainMode::Track,
+            0.0,
+        );
+        assert!((matched.applied_db - 6.5).abs() < 0.05);
+        assert!((matched.effective_lufs.unwrap() - loud.effective_lufs.unwrap()).abs() <= 1.0);
+
+        // 4. Continuity anchor: when previous track ended at -18.5 LUFS, next track drifts at most +1.0 LU
+        let anchored = resolve_matched_deck_loudness(
+            Some(&loud_meta),
+            Some(-18.5),
+            ReplayGainMode::Track,
+            0.0,
+        );
+        assert!(anchored.continuity_clamped);
+        assert!((anchored.effective_lufs.unwrap() - (-17.5)).abs() < 0.05);
+        assert!((anchored.effective_lufs.unwrap() - (-18.5)).abs() <= 1.5);
     }
 }

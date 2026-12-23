@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Database,
   Disc3,
@@ -19,7 +20,9 @@ import {
   MoreHorizontal,
   MoreVertical,
   Play,
+  Plug,
   Plus,
+  Radio,
   RefreshCw,
   Share2,
   Shuffle,
@@ -34,27 +37,45 @@ import {
 } from "lucide-react";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { ContextualCutsShelf } from "../components/ContextualCutsShelf";
 import { ExternalMusicLinks } from "../components/ExternalMusicLinks";
+import {
+  buildContextualCutsForAlbum,
+  loadOrGenerateDailyMixes,
+  loadOrGenerateWeeklyMonthlyMixes,
+  subscribeDailyMixes,
+} from "../lib/dailyMixEngine";
 import { PdfBookletModal } from "../components/PdfBookletModal";
 import { PlayingEqBars } from "../components/PlayingEqBars";
+import { usePluginEnabled } from "../components/PluginSlotRenderer";
+import { QuickPicardModal } from "../components/QuickPicardModal";
+import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
 import { extractCreditsFromTracks } from "../components/TrackInspectorModal";
 import { UnifiedTrackTable } from "../components/UnifiedTrackTable";
 import { useViewportProfile } from "../hooks/useViewportProfile";
 import {
   analyzeAlbumCompletionLocal,
   checkAlbumCompletionRemote,
-  completeAlbumViaYubal,
+  extractEditionLabel,
   fixOvercompleteAlbumRemote,
+  formatAlbumCodecBadge,
+  getAlbumEditionKey,
   tagTracksRemote,
   type AlbumCompletionReport,
-  type MissingAlbumTrack,
 } from "../lib/libraryTools";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { gamifyPluginRegistry } from "../lib/pluginRegistry";
+import { runDeclarativePluginAction } from "../lib/pluginSidecarClient";
 import { sortTracks, type TrackSortField } from "../lib/trackQuery";
 import {
   isDontRecommendAlbum,
   toggleDontRecommendAlbum,
 } from "../lib/smartQueueEngine";
-import { getActiveSubsonicClient } from "../store/clientContext";
+import { computeAlbumCentroid } from "../lib/smartQueueFlowEngine";
+import {
+  companionAuthHeaders as getCompanionAuthHeaders,
+  getActiveSubsonicClient,
+} from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { ArtistLinks } from "../components/ArtistLinks";
 import { LocalizedText } from "../components/LocalizedText";
@@ -80,6 +101,7 @@ export function AlbumDetailView() {
 
   const album = useEmifyStore((s) => s.selectedAlbum);
   const albums = useEmifyStore((s) => s.albums);
+  const selectedArtistAlbums = useEmifyStore((s) => s.selectedArtistAlbums);
   const artists = useEmifyStore((s) => s.artists);
   const allTracks = useEmifyStore((s) => s.tracks);
   const tracks = useEmifyStore((s) => s.selectedAlbumTracks);
@@ -109,10 +131,20 @@ export function AlbumDetailView() {
   const manualOfflineTrackIds = useEmifyStore((s) => s.manualOfflineTrackIds);
 
   const [sortBy, setSortBy] = useState<TrackSortField>("trackNumber");
-  const [mobileTab, setMobileTab] = useState<"tracks" | "details">("tracks");
+  const [detailTab, setDetailTab] = useState<"tracks" | "details">("tracks");
   const [creditsExpanded, setCreditsExpanded] = useState(false);
+  const [editionsOpen, setEditionsOpen] = useState(false);
   const [mobileRowMenuId, setMobileRowMenuId] = useState<string | null>(null);
   const [manualCompleteOverride, setManualCompleteOverride] = useState<"complete" | "incomplete" | null>(null);
+  const gciToolsetEnabled = useEmifyStore((s) => s.gciToolsetEnabled);
+  const pluginSnapshot = useSyncExternalStore(
+    (cb) => gamifyPluginRegistry.subscribe(cb),
+    () => gamifyPluginRegistry.getSnapshotVersion()
+  );
+  const albumPluginActions = useMemo(
+    () => gamifyPluginRegistry.getEnabledActionsForSlot("album-menu"),
+    [pluginSnapshot]
+  );
   const [dontRecVersion, setDontRecVersion] = useState(0);
   const [playlistMenuOpen, setPlaylistMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -128,7 +160,9 @@ export function AlbumDetailView() {
   const [fixingAction, setFixingAction] = useState<string | null>(null);
   const [refreshingAlbum, setRefreshingAlbum] = useState(false);
   const [bookletOpen, setBookletOpen] = useState(false);
+  const [quickPicardOpen, setQuickPicardOpen] = useState(false);
   const [remoteBookletUrl, setRemoteBookletUrl] = useState<string | null>(null);
+  const picardPluginEnabled = usePluginEnabled(PICARD_TAGGER_PLUGIN_ID);
   const serverConfig = useEmifyStore((s) => s.serverConfig);
   const companionConnected = useEmifyStore((s) => s.companionConnected);
   const jamSession = useEmifyStore((s) => s.jamSession);
@@ -137,6 +171,14 @@ export function AlbumDetailView() {
   const didHoldShuffleRef = useRef(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const playlistMenuRef = useRef<HTMLDivElement>(null);
+  const editionsMenuRef = useRef<HTMLDivElement>(null);
+  const [coverImgFailed, setCoverImgFailed] = useState(false);
+  const [dailyMixTick, setDailyMixTick] = useState(0);
+  useEffect(() => subscribeDailyMixes(() => setDailyMixTick((n) => n + 1)), []);
+
+  useEffect(() => {
+    setCoverImgFailed(false);
+  }, [album?.id, album?.coverArtUrl]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -174,6 +216,24 @@ export function AlbumDetailView() {
     };
   }, [playlistMenuOpen]);
 
+  useEffect(() => {
+    if (!editionsOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (editionsMenuRef.current && !editionsMenuRef.current.contains(e.target as Node)) {
+        setEditionsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setEditionsOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [editionsOpen]);
+
   // Sync album starred state & saved rating when album changes
   useEffect(() => {
     setAlbumStarred(false);
@@ -181,7 +241,8 @@ export function AlbumDetailView() {
     setRemoteReport(null);
     setCompletionPanelOpen(false);
     setCreditsExpanded(false);
-    setMobileTab("tracks");
+    setEditionsOpen(false);
+    setDetailTab("tracks");
     setMobileRowMenuId(null);
     setManualCompleteOverride(null);
     if (!album?.id) return;
@@ -226,6 +287,49 @@ export function AlbumDetailView() {
   }, [mobileRowMenuId]);
 
   const offlineSet = useMemo(() => new Set(offlineTrackIds), [offlineTrackIds]);
+
+  // v2.7.1 Upgrade #12: Sibling Album Editions & Codec Formats
+  const siblingEditions = useMemo(() => {
+    if (IS_GAMIFY_LITE || !album) return [];
+    const key = getAlbumEditionKey(album);
+    if (!key) return [];
+    const candidateById = new Map<string, typeof album>();
+    for (const cand of [album, ...albums, ...selectedArtistAlbums]) {
+      if (cand && !candidateById.has(cand.id) && getAlbumEditionKey(cand) === key) {
+        candidateById.set(cand.id, cand);
+      }
+    }
+    if (candidateById.size < 2) return [];
+    const matches = Array.from(candidateById.values()).sort(
+      (a, b) =>
+        (a.year ?? 0) - (b.year ?? 0) ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id)
+    );
+    const tracksBySiblingId = new Map<string, typeof tracks>();
+    for (const t of allTracks) {
+      if (t.albumId && candidateById.has(t.albumId)) {
+        let bucket = tracksBySiblingId.get(t.albumId);
+        if (!bucket) {
+          bucket = [];
+          tracksBySiblingId.set(t.albumId, bucket);
+        }
+        bucket.push(t);
+      }
+    }
+    return matches.map((ed) => {
+      const edTracks =
+        ed.id === album.id && tracks.length > 0
+          ? tracks
+          : tracksBySiblingId.get(ed.id) ?? [];
+      return {
+        album: ed,
+        edTracks,
+        label: extractEditionLabel(ed.name),
+        codecBadge: formatAlbumCodecBadge(edTracks),
+      };
+    });
+  }, [album, albums, selectedArtistAlbums, tracks, allTracks]);
 
   const handleContributorClick = (contributorName: string) => {
     const clean = contributorName.trim();
@@ -275,6 +379,17 @@ export function AlbumDetailView() {
     return sortTracks(tracks, { field: sortBy, direction: dir });
   }, [tracks, sortBy]);
 
+  const contextualCuts = useMemo(() => {
+    if (IS_GAMIFY_LITE || !album || allTracks.length === 0) return [];
+    const existingMixes = [
+      ...loadOrGenerateDailyMixes(allTracks),
+      ...loadOrGenerateWeeklyMonthlyMixes(allTracks),
+    ];
+    return buildContextualCutsForAlbum(album, displayTracks, allTracks, {
+      existingMixes,
+    });
+  }, [album, displayTracks, allTracks, dailyMixTick]);
+
   const multiDisc = useMemo(() => {
     if (sortBy !== "trackNumber") return false;
     const discs = new Set(displayTracks.map((t) => t.discNumber ?? 1));
@@ -295,18 +410,51 @@ export function AlbumDetailView() {
     const timeLabel = mins >= 60 ? `${(mins / 60).toFixed(1)}h` : mins > 0 ? `${mins}m` : "0m";
     const first = tracks[0];
     const codecLabel = first
-      ? `${(first.suffix || "FLAC").toUpperCase()}${first.bitrateKbps ? ` · ${first.bitrateKbps}k` : ""}`
+      ? `${(first.suffix || "FLAC").toUpperCase()}${first.bitrateKbps ? ` ${first.bitrateKbps}k` : ""}`
       : null;
-    const milestone =
+    const earnedBadge =
       lovedCount > 0 && lovedCount === tracks.length && tracks.length >= 3
         ? "All Tracks Loved"
         : totalPlays >= 50
           ? "Heavy Rotation"
-          : codecLabel;
-    return { totalPlays, timeLabel, lovedCount, milestone };
+          : null;
+    const milestone = earnedBadge ?? codecLabel;
+    return { totalPlays, timeLabel, lovedCount, codecLabel, earnedBadge, milestone };
   }, [tracks]);
 
   const albumCredits = useMemo(() => extractCreditsFromTracks(tracks), [tracks]);
+
+  const featuredGuests = useMemo(() => {
+    if (!album) return [];
+    const primaryLower = album.artist.trim().toLowerCase();
+    const seen = new Set<string>([primaryLower]);
+    const guests: string[] = [];
+    for (const credit of albumCredits) {
+      const name = credit.name.trim();
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) continue;
+      seen.add(key);
+      guests.push(name);
+      if (guests.length >= 6) break;
+    }
+    return guests;
+  }, [album, albumCredits]);
+
+  const currentCodecBadge = useMemo(
+    () => formatAlbumCodecBadge(tracks) || albumStats.codecLabel || "",
+    [tracks, albumStats.codecLabel]
+  );
+
+  const codecBreakdown = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of tracks) {
+      const label = formatAlbumCodecBadge([t]) || (t.suffix || "FLAC").toUpperCase();
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [tracks]);
 
   const localBooklet = useMemo(() => {
     for (const t of tracks) {
@@ -318,14 +466,10 @@ export function AlbumDetailView() {
     return null;
   }, [tracks]);
 
-  const companionAuthHeaders = useMemo(() => {
-    const h: Record<string, string> = {};
-    if (serverConfig.username && serverConfig.password) {
-      h["X-Emify-User"] = serverConfig.username;
-      h["X-Emify-Pass"] = serverConfig.password;
-    }
-    return h;
-  }, [serverConfig.username, serverConfig.password]);
+  const companionAuthHeaders = useMemo(
+    () => getCompanionAuthHeaders(serverConfig),
+    [serverConfig]
+  );
 
   // Probe Companion /api/v1/library/booklet when no local linked booklet is present
   useEffect(() => {
@@ -411,22 +555,6 @@ export function AlbumDetailView() {
     }
   };
 
-  const handleCompleteViaYubal = async (missing: MissingAlbumTrack[]) => {
-    if (!album || missing.length === 0) return;
-    setFixingAction("yubal");
-    try {
-      const res = await completeAlbumViaYubal(serverConfig, album.name, album.artist, missing);
-      notify(
-        `Queued ${res.queued} missing track${res.queued === 1 ? "" : "s"} for "${album.name}" via Yubal`,
-        { tone: res.queued > 0 ? "success" : "warning" }
-      );
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to queue Yubal download", { tone: "warning" });
-    } finally {
-      setFixingAction(null);
-    }
-  };
-
   const handleRemoveDuplicates = async (paths: string[], labels?: string[]) => {
     const valid = paths.filter(Boolean);
     if (valid.length === 0) {
@@ -484,6 +612,59 @@ export function AlbumDetailView() {
     const shuffled = [...displayTracks].sort(() => Math.random() - 0.5);
     playTrack(shuffled[0], shuffled);
     notify(`Shuffling ${album.name}`);
+  };
+
+  const startEndlessQueue = () => {
+    const seed = displayTracks[0];
+    if (!seed) return;
+    const st = useEmifyStore.getState();
+    st.startRadio(seed, "Blend", {
+      seedContext: {
+        kind: "album",
+        label: album.name,
+        artistName: album.artist,
+        albumId: album.id,
+        albumName: album.name,
+        albumCentroid: computeAlbumCentroid(displayTracks),
+        seedTrackId: seed.id,
+      },
+      artists: st.artists,
+      fallbackTracks: displayTracks,
+      label: album.name,
+    });
+  };
+
+  const handleSelectEdition = (
+    ed: typeof album,
+    edTracks: typeof tracks
+  ) => {
+    if (ed.id === album.id) return;
+    const sortedLocal = [...edTracks].sort(
+      (a, b) =>
+        (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+        (a.trackNumber ?? 0) - (b.trackNumber ?? 0)
+    );
+    useEmifyStore.setState({
+      selectedAlbum: ed,
+      selectedAlbumTracks: sortedLocal,
+    });
+    void openAlbum(ed).then(() => {
+      if (sortedLocal.length > 0) {
+        const st = useEmifyStore.getState();
+        if (
+          st.selectedAlbum?.id === ed.id &&
+          st.selectedAlbumTracks.some(
+            (t) => Boolean(t.albumId) && t.albumId !== ed.id
+          )
+        ) {
+          useEmifyStore.setState({
+            selectedAlbumTracks: st.selectedAlbumTracks.filter(
+              (t) => t.albumId === ed.id
+            ),
+          });
+        }
+      }
+    });
   };
 
   const handlePlayPointerDown = () => {
@@ -577,55 +758,16 @@ export function AlbumDetailView() {
     );
   };
 
-  const visibleCredits = creditsExpanded ? albumCredits : albumCredits.slice(0, 6);
-  const hiddenCreditsCount = Math.max(0, albumCredits.length - 6);
-
-  const renderStatsCard = () => (
-    <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5 backdrop-blur-md">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-          Album Stats
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-medium text-zinc-300">
-          <Disc3 className="h-3 w-3 text-violet-300" />
-          {tracks.length || album.songCount}
-        </span>
-      </div>
-
-      <div className="grid grid-cols-3 gap-1.5 text-center">
-        <div className="rounded-lg border border-white/[0.05] bg-white/[0.03] px-1.5 py-2">
-          <div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums text-zinc-100">
-            <Headphones className="h-3 w-3 text-violet-300" />
-            {albumStats.totalPlays}
-          </div>
-          <div className="mt-0.5 text-[10px] text-zinc-500">Plays</div>
-        </div>
-
-        <div className="rounded-lg border border-white/[0.05] bg-white/[0.03] px-1.5 py-2">
-          <div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums text-zinc-100">
-            <Clock className="h-3 w-3 text-violet-300" />
-            {albumStats.timeLabel}
-          </div>
-          <div className="mt-0.5 text-[10px] text-zinc-500">Listened</div>
-        </div>
-
-        <div className="rounded-lg border border-white/[0.05] bg-white/[0.03] px-1.5 py-2">
-          <div className="flex items-center justify-center gap-1 text-sm font-bold tabular-nums text-zinc-100">
-            <Heart className="h-3 w-3 fill-violet-400 text-violet-400" />
-            {albumStats.lovedCount}
-          </div>
-          <div className="mt-0.5 text-[10px] text-zinc-500">Loved</div>
-        </div>
-      </div>
-
-      {albumStats.milestone && (
-        <div className="flex items-center justify-center gap-1.5 rounded-md border border-violet-500/20 bg-violet-500/[0.08] px-2 py-1 text-[10px] font-medium text-violet-200">
-          <Trophy className="h-3 w-3 shrink-0 text-violet-300" />
-          <span className="truncate">{albumStats.milestone}</span>
-        </div>
-      )}
-    </div>
-  );
+  const visibleCredits = creditsExpanded ? albumCredits : albumCredits.slice(0, 12);
+  const hiddenCreditsCount = Math.max(0, albumCredits.length - 12);
+  const currentEditionEntry = siblingEditions.find((e) => e.album.id === album.id);
+  const eyebrowParts = [
+    "ALBUM",
+    album.year ? String(album.year) : null,
+    album.genre ? album.genre.toUpperCase() : null,
+    `${tracks.length || album.songCount} TRACK${(tracks.length || album.songCount) === 1 ? "" : "S"}`,
+    totalSecs > 0 ? formatTotalDuration(totalSecs).toUpperCase() : null,
+  ].filter(Boolean);
 
   const renderSortChip = () => (
     <div className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-400">
@@ -720,7 +862,7 @@ export function AlbumDetailView() {
         Back
       </button>
 
-      {/* Atmospheric Album Hero Banner (Unified Clean Design — Desktop & Phone) */}
+      {/* Editorial Album Hero Banner (Unified Clean Design — Desktop & Phone) */}
       <section
         data-testid="album-hero"
         onContextMenu={(e) => {
@@ -728,25 +870,39 @@ export function AlbumDetailView() {
           e.stopPropagation();
           setAlbumMenu({ x: e.clientX, y: e.clientY, album });
         }}
-        className="glass-panel relative z-30 flex min-w-0 flex-col items-center gap-4 rounded-2xl border border-white/[0.08] p-4 text-center md:flex-row md:items-center md:gap-5 md:p-6 md:text-left"
+        className="glass-panel relative z-30 flex min-w-0 flex-col gap-4 rounded-2xl border border-white/[0.08] p-4 sm:rounded-3xl sm:p-6"
       >
-        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl">
-          {album.coverArtUrl && (
+        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl sm:rounded-3xl">
+          {album.coverArtUrl && !coverImgFailed ? (
             <img
               src={album.coverArtUrl}
               alt=""
               aria-hidden="true"
-              className="absolute left-1/2 top-0 h-64 w-64 -translate-x-1/2 rounded-2xl object-cover opacity-25 blur-3xl md:-left-10 md:-top-16 md:h-72 md:w-72 md:translate-x-0 md:opacity-20"
+              className="h-full w-full scale-125 object-cover opacity-20 blur-3xl saturate-150"
             />
+          ) : (
+            <div className="h-full w-full bg-gradient-to-br from-violet-600/20 via-fuchsia-600/10 to-transparent" />
           )}
+          <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-black/25 to-transparent" />
         </div>
 
-        <div className="group/cover relative h-40 w-40 shrink-0 md:h-36 md:w-36 @3xl:h-40 @3xl:w-40">
-          <img
-            src={album.coverArtUrl}
-            alt={album.name}
-            className="h-full w-full rounded-xl object-cover shadow-2xl shadow-black/60 ring-1 ring-white/15"
-          />
+        <div className="relative flex min-w-0 flex-1 flex-col items-center gap-4 text-center @lg:flex-row @lg:items-center @lg:gap-6 @lg:text-left">
+        <div className="group/cover relative h-36 w-36 shrink-0 @lg:h-36 @lg:w-36 @2xl:h-44 @2xl:w-44">
+          {album.coverArtUrl && !coverImgFailed ? (
+            <img
+              src={album.coverArtUrl}
+              alt={album.name}
+              onError={() => setCoverImgFailed(true)}
+              className="h-full w-full rounded-2xl object-cover shadow-2xl shadow-black/60 ring-1 ring-white/15"
+            />
+          ) : (
+            <div
+              aria-label={album.name}
+              className="flex h-full w-full items-center justify-center rounded-2xl bg-gradient-to-br from-violet-500/20 via-zinc-900/90 to-fuchsia-500/15 shadow-2xl shadow-black/60 ring-1 ring-white/15"
+            >
+              <Disc3 className="h-14 w-14 text-violet-300/60" />
+            </div>
+          )}
           <button
             type="button"
             onClick={() => void handleToggleAlbumStar()}
@@ -767,80 +923,129 @@ export function AlbumDetailView() {
           </button>
         </div>
 
-        <div className="relative flex min-w-0 flex-1 flex-col items-center space-y-2 md:items-start">
-          <div className="w-full space-y-1">
-            <h1 className="line-clamp-2 text-xl font-extrabold leading-tight tracking-tight text-white md:text-2xl @2xl:text-3xl">
+        <div className="relative flex min-w-0 w-full flex-1 flex-col items-center space-y-2.5 @lg:items-start">
+          <div className="w-full space-y-1.5">
+            {/* Uppercase Eyebrow */}
+            <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-400">
+              {eyebrowParts.join(" · ")}
+            </div>
+
+            {/* Editorial Display Title */}
+            <h1 className="line-clamp-2 text-2xl font-black leading-tight tracking-tight text-white @xl:text-3xl @3xl:text-4xl">
               <LocalizedText kind="album" text={album.name} artist={album.artist} variant="stacked" />
             </h1>
-            <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-xs text-zinc-300 md:justify-start">
+
+            {/* Clickable Artist · featuring Guests */}
+            <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-sm text-zinc-300 @lg:justify-start">
               <ArtistLinks
                 artist={album.artist}
                 artistId={album.artistId}
                 linkClassName="font-semibold text-violet-300 hover:underline"
               />
-              {album.year && (
+              {featuredGuests.length > 0 && (
                 <>
                   <span className="text-zinc-500">·</span>
-                  <span className="text-zinc-400">{album.year}</span>
-                </>
-              )}
-              {album.genre && !isPhone && (
-                <>
-                  <span className="text-zinc-500">·</span>
-                  <span className="text-zinc-400">{album.genre}</span>
-                </>
-              )}
-              <span className="text-zinc-500">·</span>
-              <span className="text-zinc-400">{tracks.length || album.songCount} tracks</span>
-              {totalSecs > 0 && (
-                <>
-                  <span className="text-zinc-500">·</span>
-                  <span className="text-zinc-400">{formatTotalDuration(totalSecs)}</span>
+                  <span className="text-xs text-zinc-400">featuring</span>
+                  <span className="inline-flex flex-wrap items-center gap-x-1 text-xs">
+                    {featuredGuests.map((guest, idx) => (
+                      <span key={guest} className="inline-flex items-center">
+                        <button
+                          type="button"
+                          onClick={() => handleContributorClick(guest)}
+                          className="font-medium text-zinc-200 transition hover:text-violet-300 hover:underline"
+                        >
+                          {guest}
+                        </button>
+                        {idx < featuredGuests.length - 1 && (
+                          <span className="text-zinc-500">,</span>
+                        )}
+                      </span>
+                    ))}
+                  </span>
                 </>
               )}
             </div>
+
+            {/* Compact Format / Edition Dropdown Pill Row */}
+            {(!IS_GAMIFY_LITE && siblingEditions.length > 1) || currentCodecBadge ? (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5 @lg:justify-start">
+                {!IS_GAMIFY_LITE && siblingEditions.length > 1 ? (
+                  <div ref={editionsMenuRef} className="relative inline-block">
+                    <button
+                      type="button"
+                      data-testid="album-editions-switcher"
+                      aria-haspopup="menu"
+                      aria-expanded={editionsOpen}
+                      onClick={() => setEditionsOpen((v) => !v)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-semibold text-zinc-100 backdrop-blur-md transition hover:border-violet-400/45 hover:bg-violet-500/15"
+                    >
+                      <span>
+                        {[
+                          currentEditionEntry?.codecBadge || currentCodecBadge || currentEditionEntry?.label,
+                          `${siblingEditions.length} Editions`,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 text-zinc-400 transition ${editionsOpen ? "rotate-180" : ""}`}
+                      />
+                    </button>
+
+                    {editionsOpen && (
+                      <div
+                        role="menu"
+                        aria-label="Album editions and formats"
+                        className="absolute left-1/2 top-full z-50 mt-1.5 w-64 -translate-x-1/2 rounded-xl border border-white/15 bg-[#151621] p-1.5 text-left text-xs text-zinc-100 shadow-2xl shadow-black/85 sm:left-0 sm:translate-x-0"
+                      >
+                        <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Editions &amp; Formats
+                        </div>
+                        {siblingEditions.map(({ album: ed, edTracks, label, codecBadge }) => {
+                          const isCurrent = ed.id === album.id;
+                          const metaParts = [
+                            label,
+                            ed.year ? String(ed.year) : "",
+                            codecBadge,
+                          ].filter(Boolean);
+                          return (
+                            <button
+                              key={ed.id}
+                              type="button"
+                              role="menuitem"
+                              data-testid={`album-edition-pill-${ed.id}`}
+                              aria-pressed={isCurrent}
+                              onClick={() => {
+                                handleSelectEdition(ed, edTracks);
+                                setEditionsOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                isCurrent
+                                  ? "bg-violet-500/20 font-semibold text-violet-100"
+                                  : "text-zinc-200 hover:bg-white/[0.08] hover:text-white"
+                              }`}
+                            >
+                              <span className="truncate">{metaParts.join(" · ")}</span>
+                              {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : currentCodecBadge ? (
+                  <span className="inline-flex items-center rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-medium text-zinc-300">
+                    {currentCodecBadge}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
-          {/* Folded Credits & Contributors directly inside Hero (links to Artist Detail page) */}
-          {albumCredits.length > 0 && (
-            <div
-              data-testid="album-hero-credits"
-              className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5 md:justify-start"
-            >
-              <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                <Users className="h-3 w-3 text-violet-300/80" />
-                <span className="hidden sm:inline">Credits</span>
-              </span>
-              {visibleCredits.map((credit) => (
-                <button
-                  key={`${credit.role}-${credit.name}`}
-                  type="button"
-                  onClick={() => handleContributorClick(credit.name)}
-                  title={`${credit.name} (${credit.role}) — View Artist`}
-                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.09] bg-white/[0.04] px-2.5 py-0.5 text-[11px] text-zinc-200 transition hover:border-violet-400/40 hover:bg-violet-500/15 hover:text-white"
-                >
-                  <span className="font-medium">{credit.name}</span>
-                  <span className="hidden text-[9px] uppercase tracking-wider text-violet-300/80 sm:inline">
-                    {credit.role}
-                  </span>
-                </button>
-              ))}
-              {hiddenCreditsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setCreditsExpanded((v) => !v)}
-                  className="inline-flex items-center rounded-full border border-violet-400/25 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20"
-                >
-                  {creditsExpanded ? "Show less" : `+${hiddenCreditsCount} more`}
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Essential-Only Single-Row Action Bar: Play · Shuffle · + Playlist · ⋯ */}
+          {/* Single-Row Container-Adaptive Action Bar: Play · Shuffle · + Playlist · Endless Queue · Quick Picard Fix (@3xl+) · ⋯ */}
           <div
             data-testid="album-hero-actions"
-            className="flex flex-nowrap items-center justify-center gap-2 pt-1.5 md:justify-start"
+            className="flex flex-wrap items-center justify-center gap-2 pt-0.5 @lg:justify-start"
           >
             <button
               type="button"
@@ -851,7 +1056,7 @@ export function AlbumDetailView() {
               onClick={handlePlayClick}
               disabled={tracks.length === 0}
               title="Click to Play · Hold to Shuffle"
-              className={`inline-flex h-9 shrink-0 select-none items-center gap-1.5 rounded-xl px-4 text-xs font-semibold shadow-lg transition disabled:opacity-40 ${
+              className={`inline-flex h-9 shrink-0 select-none items-center gap-1.5 rounded-lg px-4 text-xs font-semibold shadow-lg transition disabled:opacity-40 ${
                 holdingPlay
                   ? "scale-95 bg-violet-500 text-white shadow-violet-500/30"
                   : "bg-violet-600 text-white shadow-violet-600/25 hover:bg-violet-500"
@@ -871,10 +1076,10 @@ export function AlbumDetailView() {
               disabled={tracks.length === 0}
               aria-label="Shuffle"
               title="Shuffle album"
-              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-3 text-xs font-medium text-zinc-100 transition hover:bg-white/[0.12] disabled:opacity-40"
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40 @2xl:px-3.5"
             >
               <Shuffle className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Shuffle</span>
+              <span className="hidden @2xl:inline">Shuffle</span>
             </button>
 
             <div className="relative shrink-0" ref={playlistMenuRef}>
@@ -884,10 +1089,10 @@ export function AlbumDetailView() {
                 disabled={tracks.length === 0}
                 aria-label="Add to Playlist"
                 title="Add album to playlist"
-                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-3 text-xs font-medium text-zinc-100 transition hover:bg-white/[0.12] disabled:opacity-40"
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40 @2xl:px-3.5"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Playlist</span>
+                <span className="hidden @2xl:inline">Playlist</span>
               </button>
               {playlistMenuOpen && (
                 <div className="glass-panel absolute right-0 top-full z-50 mt-1.5 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-white/10 bg-[#151621] p-2 text-left shadow-2xl sm:left-0 sm:right-auto">
@@ -938,6 +1143,32 @@ export function AlbumDetailView() {
               )}
             </div>
 
+            <button
+              type="button"
+              onClick={startEndlessQueue}
+              disabled={tracks.length === 0}
+              aria-label="Endless Queue"
+              title="Start Endless Queue seeded from this album"
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40 @2xl:px-3.5"
+            >
+              <Radio className="h-3.5 w-3.5 text-violet-300" />
+              <span className="hidden @2xl:inline">Endless Queue</span>
+            </button>
+
+            {!IS_GAMIFY_LITE && picardPluginEnabled && (
+              <button
+                type="button"
+                onClick={() => setQuickPicardOpen(true)}
+                data-testid="album-quick-picard-btn"
+                aria-label="Quick Picard Fix"
+                title="Quick Picard Matcher, Cover Art & Multi-Artist Fix"
+                className="hidden h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white @3xl:inline-flex"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                <span>Quick Picard Fix</span>
+              </button>
+            )}
+
             {/* Unified Overflow Menu (⋯): Queue, Play Next, Share, Download, Don't Recommend, Complete, Tags, External Links */}
             <div ref={moreMenuRef} className="relative shrink-0">
               <button
@@ -947,7 +1178,7 @@ export function AlbumDetailView() {
                 aria-haspopup="menu"
                 aria-expanded={moreMenuOpen}
                 title="More album options"
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-white/[0.06] text-zinc-200 transition hover:bg-white/[0.12] hover:text-white"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-200 transition hover:bg-white/[0.1] hover:text-white"
               >
                 <MoreHorizontal className="h-4 w-4" />
               </button>
@@ -1118,6 +1349,21 @@ export function AlbumDetailView() {
 
                   <div className="my-1 border-t border-white/[0.07]" />
 
+                  {!IS_GAMIFY_LITE && picardPluginEnabled && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setQuickPicardOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 transition hover:bg-violet-500/15 hover:text-white lg:hidden"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                      Quick Picard Fix
+                    </button>
+                  )}
+
                   {(() => {
                     void dontRecVersion;
                     const hidden = isDontRecommendAlbum(album.id);
@@ -1130,7 +1376,7 @@ export function AlbumDetailView() {
                           setDontRecVersion((n) => n + 1);
                           notify(
                             nextHidden
-                              ? `Won't recommend "${album.name}" (heavy queue/radio penalty)`
+                              ? `Won't recommend "${album.name}" (heavy Endless Queue & Flow penalty)`
                               : `Recommendations re-enabled for "${album.name}"`,
                             { tone: nextHidden ? "warning" : "default" }
                           );
@@ -1174,6 +1420,46 @@ export function AlbumDetailView() {
                     Check &amp; Fix Album
                   </button>
 
+                  {albumPluginActions.map(({ plugin, action }) => (
+                    <button
+                      key={`${plugin.id}:${action.id}`}
+                      type="button"
+                      role="menuitem"
+                      onClick={async () => {
+                        setMoreMenuOpen(false);
+                        const artist = album?.artist ?? "";
+                        const name = album?.name ?? "";
+                        const query = `${artist} ${name}`.trim();
+                        notify(`${action.label}: "${name}" via ${plugin.name}…`, { tone: "default" });
+                        const res = await runDeclarativePluginAction(
+                          plugin,
+                          action,
+                          serverConfig,
+                          gciToolsetEnabled,
+                          {
+                            query,
+                            "album.artist": artist,
+                            "album.name": name,
+                            "album.query": query,
+                          }
+                        );
+                        if (res.ok) {
+                          notify(`${action.label}: "${name}" queued via ${plugin.name}`, {
+                            tone: "success",
+                          });
+                        } else {
+                          notify(res.error ?? `${plugin.name} action failed.`, {
+                            tone: "warning",
+                          });
+                        }
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-emerald-200 transition hover:bg-emerald-500/15 hover:text-white"
+                    >
+                      <Plug className="h-3.5 w-3.5 text-emerald-300" />
+                      {action.label}
+                    </button>
+                  ))}
+
                   <button
                     type="button"
                     role="menuitem"
@@ -1215,37 +1501,6 @@ export function AlbumDetailView() {
                     Refresh / Resync Album
                   </button>
 
-                  {sessionStatus === "authenticated" && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={async () => {
-                        setMoreMenuOpen(false);
-                        let rep = activeCompletionReport;
-                        if (companionConnected) {
-                          try {
-                            rep = await checkAlbumCompletionRemote(serverConfig, album, tracks);
-                            setRemoteReport(rep);
-                          } catch {
-                            // use local report
-                          }
-                        }
-                        if (!rep || rep.missingTracks.length === 0) {
-                          notify(
-                            `"${album.name}" looks complete (${rep?.actualCount ?? tracks.length}/${rep?.expectedCount ?? tracks.length} tracks)`,
-                            { tone: "success" }
-                          );
-                          return;
-                        }
-                        void handleCompleteViaYubal(rep.missingTracks);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-amber-200 transition hover:bg-amber-500/15 hover:text-white"
-                    >
-                      <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                      Complete Album (Yubal)
-                    </button>
-                  )}
-
                   <div className="my-1 border-t border-white/[0.07]" />
                   <div className="px-2 py-1">
                     <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -1262,15 +1517,41 @@ export function AlbumDetailView() {
               )}
             </div>
           </div>
-        </div>
 
-        {/* Desktop Right Corner inside Hero: Album Stats Card + Compact Sort Chip */}
-        {!isPhone && (
-          <div className="relative flex w-full shrink-0 flex-col gap-2 md:w-56 @3xl:w-60">
-            {renderStatsCard()}
-            <div className="flex justify-end">{renderSortChip()}</div>
+          {/* Inline Horizontal Stats Strip (Replaces Bulky Right-Hand ALBUM STATS Card) */}
+          <div
+            data-testid="album-inline-stats"
+            className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 pt-0.5 text-[11px] font-medium text-zinc-400 sm:justify-start"
+          >
+            <span className="inline-flex items-center gap-1 tabular-nums text-zinc-300">
+              <Headphones className="h-3 w-3 text-violet-300" />
+              {albumStats.totalPlays} Plays
+            </span>
+            <span className="text-zinc-600">·</span>
+            <span className="inline-flex items-center gap-1 tabular-nums text-zinc-300">
+              <Clock className="h-3 w-3 text-violet-300" />
+              {albumStats.timeLabel} Listened
+            </span>
+            <span className="text-zinc-600">·</span>
+            <span className="inline-flex items-center gap-1 tabular-nums text-zinc-300">
+              <Heart className="h-3 w-3 fill-violet-400 text-violet-400" />
+              {albumStats.lovedCount} Loved
+            </span>
+            {albumStats.codecLabel && (
+              <>
+                <span className="text-zinc-600">·</span>
+                <span className="tabular-nums text-zinc-300">{albumStats.codecLabel}</span>
+              </>
+            )}
+            {albumStats.earnedBadge && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-violet-400/25 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200">
+                <Trophy className="h-2.5 w-2.5 text-violet-300" />
+                {albumStats.earnedBadge}
+              </span>
+            )}
           </div>
-        )}
+        </div>
+        </div>
       </section>
 
       {downloadProgress.active && (
@@ -1359,21 +1640,6 @@ export function AlbumDetailView() {
                   Missing {activeCompletionReport.missingTracks.length} track
                   {activeCompletionReport.missingTracks.length === 1 ? "" : "s"}
                 </span>
-                {sessionStatus === "authenticated" && (
-                  <button
-                    type="button"
-                    disabled={fixingAction === "yubal"}
-                    onClick={() => void handleCompleteViaYubal(activeCompletionReport.missingTracks)}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-full bg-amber-500/25 px-3 text-[11px] font-semibold text-amber-100 ring-1 ring-amber-400/40 transition hover:bg-amber-500/35 disabled:opacity-50"
-                  >
-                    {fixingAction === "yubal" ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3 w-3" />
-                    )}
-                    Complete All via Yubal
-                  </button>
-                )}
               </div>
               <div className="divide-y divide-white/[0.05] text-xs">
                 {activeCompletionReport.missingTracks.map((mt) => (
@@ -1385,16 +1651,6 @@ export function AlbumDetailView() {
                       <span className="mr-2 tabular-nums text-amber-300/80">#{mt.trackNumber}</span>
                       {mt.title}
                     </div>
-                    {sessionStatus === "authenticated" && (
-                      <button
-                        type="button"
-                        disabled={fixingAction === "yubal"}
-                        onClick={() => void handleCompleteViaYubal([mt])}
-                        className="shrink-0 rounded-full border border-white/10 bg-white/[0.06] px-2.5 py-0.5 text-[10px] font-semibold text-zinc-200 hover:bg-white/[0.14]"
-                      >
-                        Download
-                      </button>
-                    )}
                   </div>
                 ))}
               </div>
@@ -1509,23 +1765,23 @@ export function AlbumDetailView() {
         </section>
       )}
 
-      {/* Phone 2-Tab Switcher (Tracks · Details) so Track #1 is immediately visible above the fold */}
-      {isPhone ? (
-        <div className="space-y-4">
+      {/* Universal Desktop + Mobile Editorial Underline Tab Bar */}
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08]">
           <div
             role="tablist"
             aria-label="Album sections"
-            className="grid grid-cols-2 gap-1 rounded-2xl border border-white/[0.08] bg-white/[0.025] p-1"
+            className="flex items-center gap-5"
           >
             <button
               type="button"
               role="tab"
-              aria-selected={mobileTab === "tracks"}
-              onClick={() => setMobileTab("tracks")}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                mobileTab === "tracks"
-                  ? "bg-violet-600 text-white shadow-sm"
-                  : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+              aria-selected={detailTab === "tracks"}
+              onClick={() => setDetailTab("tracks")}
+              className={`-mb-px border-b-2 pb-2.5 text-xs font-semibold transition sm:text-sm ${
+                detailTab === "tracks"
+                  ? "border-violet-400 text-white"
+                  : "border-transparent text-zinc-400 hover:text-zinc-200"
               }`}
             >
               Tracks ({displayTracks.length})
@@ -1533,26 +1789,30 @@ export function AlbumDetailView() {
             <button
               type="button"
               role="tab"
-              aria-selected={mobileTab === "details"}
-              onClick={() => setMobileTab("details")}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                mobileTab === "details"
-                  ? "bg-violet-600 text-white shadow-sm"
-                  : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+              aria-selected={detailTab === "details"}
+              onClick={() => setDetailTab("details")}
+              className={`-mb-px border-b-2 pb-2.5 text-xs font-semibold transition sm:text-sm ${
+                detailTab === "details"
+                  ? "border-violet-400 text-white"
+                  : "border-transparent text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              Details
+              Details &amp; Credits
             </button>
           </div>
 
-          {mobileTab === "tracks" ? (
-            <div role="tabpanel" aria-label="Tracks">
-              {loading ? (
-                <div className="glass-panel flex items-center justify-center gap-2 rounded-xl py-12 text-xs text-zinc-400">
-                  <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
-                  Loading album tracks…
-                </div>
-              ) : displayTracks.length === 0 ? (
+          {detailTab === "tracks" && <div className="pb-2">{renderSortChip()}</div>}
+        </div>
+
+        {detailTab === "tracks" ? (
+          <div role="tabpanel" aria-label="Tracks" className="space-y-5">
+            {loading ? (
+              <div className="glass-panel flex items-center justify-center gap-2 rounded-xl py-12 text-xs text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
+                Loading album tracks…
+              </div>
+            ) : isPhone ? (
+              displayTracks.length === 0 ? (
                 <div className="glass-panel rounded-2xl px-6 py-12 text-center text-xs text-zinc-500">
                   No tracks in this album.
                 </div>
@@ -1703,13 +1963,82 @@ export function AlbumDetailView() {
                     );
                   })}
                 </div>
+              )
+            ) : (
+              <UnifiedTrackTable
+                tracks={displayTracks}
+                contextList={displayTracks}
+                showCover={false}
+                showAlbum={false}
+                showDiscHeaders={multiDisc}
+                useTrackNumber
+                onOpenContextMenu={(menu) => setContextMenu(menu)}
+                emptyMessage="No tracks in this album."
+              />
+            )}
+
+            {/* Contextual Flow Cuts Shelf (1-row, 0..3 smart cards) */}
+            <ContextualCutsShelf
+              cuts={contextualCuts}
+              title="Flow Cuts"
+              allTracks={allTracks}
+            />
+
+            {/* More by Artist */}
+            {renderMoreByArtist()}
+          </div>
+        ) : (
+          <div
+            role="tabpanel"
+            aria-label="Details & Credits"
+            className="grid grid-cols-1 gap-4 md:grid-cols-2"
+          >
+            {/* Credits & Contributors */}
+            <div className="glass-panel space-y-3 rounded-2xl border border-white/[0.08] p-4">
+              <div className="flex items-center gap-2">
+                <Users className="h-4 w-4 text-violet-300" />
+                <h2 className="text-sm font-bold text-white">Credits &amp; Contributors</h2>
+              </div>
+              {albumCredits.length > 0 ? (
+                <div
+                  data-testid="album-hero-credits"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {visibleCredits.map((credit) => (
+                    <button
+                      key={`${credit.role}-${credit.name}`}
+                      type="button"
+                      onClick={() => handleContributorClick(credit.name)}
+                      title={`${credit.name} (${credit.role}) — View Artist`}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.09] bg-white/[0.04] px-2.5 py-1 text-xs text-zinc-200 transition hover:border-violet-400/40 hover:bg-violet-500/15 hover:text-white"
+                    >
+                      <span className="font-medium">{credit.name}</span>
+                      <span className="text-[10px] uppercase tracking-wider text-violet-300/80">
+                        {credit.role}
+                      </span>
+                    </button>
+                  ))}
+                  {hiddenCreditsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCreditsExpanded((v) => !v)}
+                      className="inline-flex items-center rounded-full border border-violet-400/25 bg-violet-500/10 px-2.5 py-1 text-xs font-medium text-violet-200 transition hover:bg-violet-500/20"
+                    >
+                      {creditsExpanded ? "Show less" : `+${hiddenCreditsCount} more`}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-zinc-500">
+                  No additional featured artists or production credits embedded in this album&apos;s tags.
+                </p>
               )}
             </div>
-          ) : (
-            <div role="tabpanel" aria-label="Details" className="space-y-4">
-              {renderStatsCard()}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                {renderSortChip()}
+
+            {/* 5-Star Album Rating & Listening Summary */}
+            <div className="glass-panel space-y-3 rounded-2xl border border-white/[0.08] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-white">Rating &amp; Album Stats</h2>
                 {activeCompletionReport && (
                   <button
                     type="button"
@@ -1735,35 +2064,152 @@ export function AlbumDetailView() {
                   </button>
                 )}
               </div>
-              {renderMoreByArtist()}
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
-          {/* Album Tracklist — Desktop Unified Tracks UI */}
-          {loading ? (
-            <div className="glass-panel flex items-center justify-center gap-2 rounded-xl py-12 text-xs text-zinc-400">
-              <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
-              Loading album tracks…
-            </div>
-          ) : (
-            <UnifiedTrackTable
-              tracks={displayTracks}
-              contextList={displayTracks}
-              showCover={false}
-              showAlbum={false}
-              showDiscHeaders={multiDisc}
-              useTrackNumber
-              onOpenContextMenu={(menu) => setContextMenu(menu)}
-              emptyMessage="No tracks in this album."
-            />
-          )}
 
-          {/* More by Artist */}
-          {renderMoreByArtist()}
-        </>
-      )}
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2">
+                <span className="text-xs font-medium text-zinc-400">Your Rating</span>
+                <div className="flex items-center gap-1">
+                  {[1, 2, 3, 4, 5].map((star) => (
+                    <button
+                      key={star}
+                      type="button"
+                      onClick={() => void handleRateAlbum(star)}
+                      aria-label={`Rate ${star} star${star > 1 ? "s" : ""}`}
+                      title={`Rate ${star} star${star > 1 ? "s" : ""}`}
+                      className="p-0.5 text-zinc-600 transition hover:text-violet-300"
+                    >
+                      <Star
+                        className={`h-4 w-4 ${
+                          albumRating >= star ? "fill-violet-400 text-violet-400" : ""
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-xl border border-white/[0.06] bg-white/[0.03] px-2 py-2">
+                  <div className="text-sm font-bold tabular-nums text-white">{albumStats.totalPlays}</div>
+                  <div className="text-[10px] text-zinc-500">Plays</div>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-white/[0.03] px-2 py-2">
+                  <div className="text-sm font-bold tabular-nums text-white">{albumStats.timeLabel}</div>
+                  <div className="text-[10px] text-zinc-500">Listened</div>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-white/[0.03] px-2 py-2">
+                  <div className="text-sm font-bold tabular-nums text-white">{albumStats.lovedCount}</div>
+                  <div className="text-[10px] text-zinc-500">Loved</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Edition & Codec Forensics */}
+            <div className="glass-panel space-y-3 rounded-2xl border border-white/[0.08] p-4">
+              <div className="flex items-center gap-2">
+                <Disc3 className="h-4 w-4 text-violet-300" />
+                <h2 className="text-sm font-bold text-white">Edition &amp; Codec Forensics</h2>
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between text-zinc-400">
+                  <span>Tracks / Duration</span>
+                  <span className="font-medium tabular-nums text-zinc-200">
+                    {tracks.length || album.songCount} tracks
+                    {totalSecs > 0 ? ` · ${formatTotalDuration(totalSecs)}` : ""}
+                  </span>
+                </div>
+                {album.year && (
+                  <div className="flex items-center justify-between text-zinc-400">
+                    <span>Release Year</span>
+                    <span className="font-medium tabular-nums text-zinc-200">{album.year}</span>
+                  </div>
+                )}
+                {album.genre && (
+                  <div className="flex items-center justify-between text-zinc-400">
+                    <span>Genre</span>
+                    <span className="font-medium text-zinc-200">{album.genre}</span>
+                  </div>
+                )}
+                {codecBreakdown.length > 0 && (
+                  <div className="pt-1">
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Audio Formats
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {codecBreakdown.map((c) => (
+                        <span
+                          key={c.label}
+                          className="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-medium text-zinc-200"
+                        >
+                          {c.label} · {c.count}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {!IS_GAMIFY_LITE && siblingEditions.length > 1 && (
+                  <div className="pt-1.5">
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Available Editions
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {siblingEditions.map(({ album: ed, edTracks, label, codecBadge }) => {
+                        const isCurrent = ed.id === album.id;
+                        return (
+                          <button
+                            key={`forensics-${ed.id}`}
+                            type="button"
+                            onClick={() => handleSelectEdition(ed, edTracks)}
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                              isCurrent
+                                ? "border-violet-400/50 bg-violet-500/20 text-violet-100"
+                                : "border-white/10 bg-white/[0.04] text-zinc-300 hover:border-white/25 hover:text-white"
+                            }`}
+                          >
+                            {[label, ed.year ? String(ed.year) : "", codecBadge].filter(Boolean).join(" · ")}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Digital Booklet & External Links */}
+            <div className="glass-panel space-y-3 rounded-2xl border border-white/[0.08] p-4">
+              <div className="flex items-center gap-2">
+                <BookOpen className="h-4 w-4 text-violet-300" />
+                <h2 className="text-sm font-bold text-white">Liner Notes &amp; External Links</h2>
+              </div>
+              {activeBookletUrl ? (
+                <button
+                  type="button"
+                  onClick={() => setBookletOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-violet-400/35 bg-violet-500/15 px-3.5 py-2 text-xs font-semibold text-violet-100 transition hover:bg-violet-500/25"
+                >
+                  <BookOpen className="h-3.5 w-3.5 text-violet-300" />
+                  Open Digital Booklet (PDF)
+                </button>
+              ) : (
+                <p className="text-xs text-zinc-500">
+                  No PDF liner notes detected in this album folder.
+                </p>
+              )}
+              <div className="pt-1">
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Open External
+                </div>
+                <ExternalMusicLinks
+                  query={`${album.artist} ${album.name}`}
+                  artistName={album.artist}
+                  albumName={album.name}
+                  type="album"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       <ContextMenu state={contextMenu} onClose={() => setContextMenu(null)} />
       <AlbumContextMenu state={albumMenu} onClose={() => setAlbumMenu(null)} />
@@ -1779,6 +2225,15 @@ export function AlbumDetailView() {
           `${album.artist} - ${album.name} (Liner Notes).pdf`.replace(/[\\/:*?"<>|]+/g, "_")
         }
       />
+      {!IS_GAMIFY_LITE && picardPluginEnabled && (
+        <QuickPicardModal
+          open={quickPicardOpen}
+          onClose={() => setQuickPicardOpen(false)}
+          mode="album"
+          album={album}
+          tracks={tracks}
+        />
+      )}
     </div>
   );
 }

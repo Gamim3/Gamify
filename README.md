@@ -4,7 +4,7 @@
   <h3>Your self-hosted & local music library, elevated with frosted-glass design, native Rust audio, and a psychoacoustic Queue & Flow Engine.</h3>
 
   <p>
-    <img src="https://img.shields.io/badge/version-v2.7.0-7c3aed?style=for-the-badge" alt="Version v2.7.0" />
+    <img src="https://img.shields.io/badge/version-v2.7.1-7c3aed?style=for-the-badge" alt="Version v2.7.1" />
     <img src="https://img.shields.io/badge/license-AGPL--3.0--only-2563eb?style=for-the-badge" alt="License AGPL-3.0-only" />
     <img src="https://img.shields.io/badge/logos%20%26%20brand-All%20Rights%20Reserved-dc2626?style=for-the-badge" alt="Logos All Rights Reserved" />
     <img src="https://img.shields.io/badge/tests-591%20passing-16a34a?style=for-the-badge" alt="591 Automated Tests Passing" />

@@ -220,8 +220,8 @@ describe("Tier 1 — Core Happy Paths & Protocol Contract Baseline (LG, F1–F18
       assert.equal(new URL(page.url()).pathname, "/radio");
     });
 
-    it("T1-F3-08: Clicking Yubal Ingest & Connect & Jam update pathnames /ingest and /connect", async () => {
-      await page.locator("aside").getByRole("button", { name: "Yubal Ingest", exact: true }).click();
+    it("T1-F3-08: Clicking Discover & Connect & Jam update pathnames /ingest and /connect", async () => {
+      await page.locator("aside").getByRole("button", { name: "Discover", exact: true }).click();
       assert.equal(new URL(page.url()).pathname, "/ingest");
       await page.locator("aside").getByRole("button", { name: "Connect & Jam", exact: true }).click();
       assert.equal(new URL(page.url()).pathname, "/connect");

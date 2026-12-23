@@ -49,7 +49,7 @@ if command -v pct >/dev/null 2>&1; then
   NET_IP="${NET_IP:-dhcp}"
   NET_CFG="name=eth0,bridge=${BRIDGE},ip=${NET_IP}"
   if [ "${NET_IP}" != "dhcp" ]; then
-    read -r -p "IPv4 Gateway (e.g. 192.168.0.1): " NET_GW
+    read -r -p "IPv4 Gateway (e.g. 192.168.1.1): " NET_GW
     if [ -n "${NET_GW}" ]; then
       NET_CFG="${NET_CFG},gw=${NET_GW}"
     fi
@@ -70,7 +70,7 @@ if command -v pct >/dev/null 2>&1; then
       read -r -p "Host directory path (e.g. /mnt/music): " HOST_MUSIC_DIR
       ;;
     2)
-      read -r -p "NFS export (e.g. 192.168.0.10:/mnt/tank/music): " NFS_EXPORT
+      read -r -p "NFS export (e.g. nas.local:/mnt/music): " NFS_EXPORT
       HOST_MUSIC_DIR="/mnt/pve/gamify-music-${CTID}"
       mkdir -p "${HOST_MUSIC_DIR}"
       if ! command -v mount.nfs >/dev/null 2>&1; then
@@ -81,7 +81,7 @@ if command -v pct >/dev/null 2>&1; then
       mountpoint -q "${HOST_MUSIC_DIR}" || mount "${HOST_MUSIC_DIR}" || echo "Warning: NFS mount failed — check export permissions and run 'mount ${HOST_MUSIC_DIR}'."
       ;;
     3)
-      read -r -p "SMB share path (e.g. //192.168.0.10/music): " SMB_SHARE
+      read -r -p "SMB share path (e.g. //nas.local/music): " SMB_SHARE
       read -r -p "SMB username (leave blank for guest): " SMB_USER
       SMB_PASS=""
       if [ -n "${SMB_USER}" ]; then
@@ -96,7 +96,7 @@ if command -v pct >/dev/null 2>&1; then
       # uid=100000,gid=100000 maps SMB ownership cleanly to root inside an unprivileged LXC
       if [ -n "${SMB_USER}" ]; then
         CRED_FILE="/root/.gamify-smb-${CTID}.cred"
-        printf "username=%s\npassword=%s\n" "${SMB_USER}" "${SMB_PASS}" > "${CRED_FILE}"
+        (umask 077; printf "username=%s\npassword=%s\n" "${SMB_USER}" "${SMB_PASS}" > "${CRED_FILE}")
         chmod 600 "${CRED_FILE}"
         SMB_OPTS="credentials=${CRED_FILE},uid=100000,gid=100000,_netdev,nofail,vers=3.0,iocharset=utf8"
       else
@@ -143,7 +143,7 @@ if command -v pct >/dev/null 2>&1; then
 
   echo "[3/4] Bootstrapping base tools & Docker inside LXC ${CTID}..."
   sleep 4
-  pct exec "${CTID}" -- bash -euo pipefail -c "
+  pct exec "${CTID}" -- bash -euo pipefail -c '
     apt-get update -qq
     apt-get install -y -qq curl ca-certificates git gnupg
     if ! command -v docker >/dev/null 2>&1; then
@@ -151,9 +151,9 @@ if command -v pct >/dev/null 2>&1; then
       systemctl enable --now docker
     fi
     if [ ! -d /opt/gamify/.git ]; then
-      git clone --branch '${BRANCH}' '${REPO_URL}' /opt/gamify
+      git clone --branch "$1" "$2" /opt/gamify
     fi
-  "
+  ' _ "${BRANCH}" "${REPO_URL}"
 
   echo "[4/4] Launching interactive Gamify stack installer inside LXC ${CTID}..."
   if [ -n "${HOST_MUSIC_DIR}" ]; then

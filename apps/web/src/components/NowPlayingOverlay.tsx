@@ -23,18 +23,20 @@ import {
   Sliders,
   Sparkles,
   Star,
+  ThumbsDown,
+  ThumbsUp,
   Volume2,
   VolumeX,
   Waves,
   X,
 } from "lucide-react";
 import { audioEngine } from "../lib/audioEngine";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { ArtistLinks } from "./ArtistLinks";
 import { InfiniteSleepSlider } from "./InfiniteSleepSlider";
 import { LocalizedText } from "./LocalizedText";
 import { extractAlbumColors } from "../lib/colorExtract";
 import { getNativeBridge } from "../lib/nativeBridge";
-import { generateTunableRadio } from "../lib/radioEngine";
 import {
   subscribePlayerSheetDrag,
   type SheetDragEventDetail,
@@ -84,6 +86,10 @@ export function NowPlayingOverlay() {
   const sendRemoteCommand = useEmifyStore((s) => s.sendRemoteCommand);
   const isTransitioning = useEmifyStore((s) => s.isTransitioning);
   const autoMixStatus = useEmifyStore((s) => s.autoMixStatus);
+  const nextMyxerPreview = useEmifyStore((s) => s.nextMyxerPreview);
+  const smartSkipTarget = useEmifyStore((s) => s.smartSkipTarget);
+  const smartSkipInstantArmed = useEmifyStore((s) => s.smartSkipInstantArmed);
+  const instantSkipNow = useEmifyStore((s) => s.instantSkipNow);
   const activeDeck = useEmifyStore((s) => s.activeDeck);
   const transitionMode = useEmifyStore((s) => s.transitionMode);
   const currentTime = useEmifyStore((s) => s.currentTime);
@@ -96,6 +102,7 @@ export function NowPlayingOverlay() {
   const vocalAttenuation = useEmifyStore((s) => s.vocalAttenuation);
   const vocalPreset = useEmifyStore((s) => s.vocalPreset);
   const autoMixDurationSec = useEmifyStore((s) => s.autoMixDurationSec);
+  const quickSteerQueueTrack = useEmifyStore((s) => s.quickSteerQueueTrack);
   const jamSession = useEmifyStore((s) => s.jamSession);
 
   const togglePlay = useEmifyStore((s) => s.togglePlay);
@@ -198,6 +205,7 @@ export function NowPlayingOverlay() {
   const [overlayDragging, setOverlayDragging] = useState(false);
   const [overlayDismissing, setOverlayDismissing] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [inlineSteerByTrack, setInlineSteerByTrack] = useState<Record<string, "more" | "less">>({});
   const [castOpen, setCastOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [vizMode, setVizMode] = useState<VisualizerMode>("spectrum");
@@ -409,20 +417,23 @@ export function NowPlayingOverlay() {
     setOverlayDragY(0);
   };
 
-  const handleStartRadio = async () => {
+  const handleStartRadio = () => {
     if (!track) return;
-    const st = useEmifyStore.getState();
-    const res = await generateTunableRadio(
-      track,
-      "Blend",
-      st.tracks,
-      st.serverConfig.companionUrl,
-      st.companionConnected
+    useEmifyStore.getState().startRadio(track, "Blend");
+  };
+
+  const activeInlineSteer = inlineSteerByTrack[track.id] ?? null;
+
+  const handleQuickSteer = (direction: "more" | "less") => {
+    if (!track || IS_GAMIFY_LITE) return;
+    quickSteerQueueTrack(track, direction);
+    setInlineSteerByTrack((prev) => ({ ...prev, [track.id]: direction }));
+    notify(
+      direction === "more"
+        ? `More like "${track.title}" — steered upcoming queue`
+        : `Less like "${track.title}" — softly steered upcoming queue`,
+      { tone: direction === "more" ? "success" : "default" }
     );
-    if (res.tracks.length > 0) {
-      st.playTrack(res.tracks[0], res.tracks);
-      notify(`Started ${track.title} Radio (${res.tracks.length} tracks)`, { tone: "success" });
-    }
   };
 
   const handleToggleMute = () => {
@@ -459,6 +470,16 @@ export function NowPlayingOverlay() {
   const handleSelectQueueIndex = (idx: number) => {
     const target = coverFlowTracks[idx];
     if (!target) return;
+    // Route adjacent CoverFlow swipes through nextTrack/prevTrack so Smart Skip,
+    // 3-tap guard, and Long-Listen Skip behave identically to transport buttons.
+    if (idx === activeCoverIndex + 1) {
+      nextTrack();
+      return;
+    }
+    if (idx === activeCoverIndex - 1) {
+      prevTrack();
+      return;
+    }
     playTrack(target, coverFlowTracks, idx);
   };
 
@@ -543,7 +564,9 @@ export function NowPlayingOverlay() {
 
 
   const autoMixLabel = autoMixStatus
-    ? `FlowMix ${autoMixStatus.progressPct}% · ${autoMixStatus.outgoingBpm ?? "—"}→${autoMixStatus.incomingBpm ?? "—"} BPM`
+    ? autoMixStatus.myxerLabel
+      ? `Myxer ${autoMixStatus.progressPct}% · ${autoMixStatus.myxerLabel}`
+      : `FlowMix ${autoMixStatus.progressPct}% · ${autoMixStatus.outgoingBpm ?? "—"}→${autoMixStatus.incomingBpm ?? "—"} BPM`
     : null;
 
   const TABS = [
@@ -652,8 +675,19 @@ export function NowPlayingOverlay() {
         <div className="flex min-w-0 flex-1 items-center justify-center gap-1.5 overflow-hidden px-1 text-[11px] text-zinc-400">
           <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
           <span className="truncate font-medium capitalize text-zinc-300">
-            {transitionMode.replace("_", " ")}
+            {transitionMode === "myxer" ? "Gamify Myxer" : transitionMode.replace("_", " ")}
           </span>
+          {!IS_GAMIFY_LITE && transitionMode === "myxer" && nextMyxerPreview && !autoMixStatus && (
+            <>
+              <span className="text-zinc-600">·</span>
+              <span
+                data-testid="now-playing-myxer-pill"
+                className="truncate rounded-full border border-violet-400/25 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200"
+              >
+                Next Mix: {nextMyxerPreview.label}
+              </span>
+            </>
+          )}
           <span className="hidden text-zinc-600 sm:inline">·</span>
           <span className="hidden shrink-0 text-zinc-400 sm:inline">Deck {activeDeck}</span>
           {typeof track.bpm === "number" && track.bpm > 0 && (
@@ -686,8 +720,8 @@ export function NowPlayingOverlay() {
           <button
             type="button"
             onClick={() => void handleStartRadio()}
-            aria-label="Start Song Radio"
-            title="Start Song Radio"
+            aria-label="Start Endless Queue"
+            title="Start Endless Queue"
             className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-violet-300 transition hover:border-violet-400/40 hover:bg-violet-500/20 hover:text-white active:scale-90"
           >
             <Radio className="h-3.5 w-3.5" />
@@ -826,6 +860,33 @@ export function NowPlayingOverlay() {
                   <Sparkles className="h-3.5 w-3.5 text-violet-400" />
                   <span>Preview FlowMix Transition</span>
                 </button>
+
+                {!IS_GAMIFY_LITE && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleQuickSteer("more");
+                        setMoreMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/15 hover:text-white"
+                    >
+                      <ThumbsUp className="h-3.5 w-3.5 text-emerald-300" />
+                      <span>More like this</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleQuickSteer("less");
+                        setMoreMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-amber-200 transition hover:bg-amber-500/15 hover:text-white"
+                    >
+                      <ThumbsDown className="h-3.5 w-3.5 text-amber-300" />
+                      <span>Less like this</span>
+                    </button>
+                  </>
+                )}
 
                 <button
                   type="button"
@@ -968,6 +1029,46 @@ export function NowPlayingOverlay() {
                 {typeof track.bitrateKbps === "number" && track.bitrateKbps > 0 && (
                   <span className="tabular-nums">{track.bitrateKbps} kbps</span>
                 )}
+                {!IS_GAMIFY_LITE && (
+                  <div
+                    role="group"
+                    aria-label="Steer upcoming queue"
+                    data-testid="nowplaying-inline-steer-group"
+                    className="ml-1 inline-flex shrink-0 items-center overflow-hidden rounded-full border border-white/[0.1] bg-white/[0.05] backdrop-blur-md"
+                  >
+                    <button
+                      type="button"
+                      data-testid="nowplaying-inline-steer-more"
+                      aria-label="More like this"
+                      aria-pressed={activeInlineSteer === "more"}
+                      title="More like this"
+                      onClick={() => handleQuickSteer("more")}
+                      className={`flex h-6 w-7 items-center justify-center transition ${
+                        activeInlineSteer === "more"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "text-zinc-300 hover:bg-emerald-500/15 hover:text-emerald-200"
+                      }`}
+                    >
+                      <ThumbsUp className="h-3 w-3" />
+                    </button>
+                    <span className="h-3 w-px bg-white/[0.1]" aria-hidden="true" />
+                    <button
+                      type="button"
+                      data-testid="nowplaying-inline-steer-less"
+                      aria-label="Less like this"
+                      aria-pressed={activeInlineSteer === "less"}
+                      title="Less like this"
+                      onClick={() => handleQuickSteer("less")}
+                      className={`flex h-6 w-7 items-center justify-center transition ${
+                        activeInlineSteer === "less"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : "text-zinc-300 hover:bg-amber-500/15 hover:text-amber-200"
+                      }`}
+                    >
+                      <ThumbsDown className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
                 {typeof track.bitDepth === "number" &&
                   track.bitDepth > 0 &&
                   typeof track.sampleRateHz === "number" &&
@@ -989,6 +1090,70 @@ export function NowPlayingOverlay() {
                 )}
               </div>
             </div>
+
+            {/* Frosted-Glass Smart Skip / FlowMix Transition Overlay Banner */}
+            {(isTransitioning || smartSkipTarget) && (
+              <div
+                data-testid="nowplaying-smart-skip-banner"
+                role="status"
+                aria-live="polite"
+                className={`relative overflow-hidden rounded-2xl border px-3.5 py-2.5 backdrop-blur-xl shadow-lg transition-colors ${
+                  smartSkipInstantArmed
+                    ? "border-amber-400/50 bg-amber-500/15"
+                    : "border-violet-400/35 bg-black/55"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Sparkles
+                      className={`h-4 w-4 shrink-0 animate-pulse ${
+                        smartSkipInstantArmed ? "text-amber-300" : "text-violet-300"
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-white">
+                        {smartSkipInstantArmed
+                          ? "Smart Skip in progress — skip again to instant skip"
+                          : smartSkipTarget
+                            ? `Smart Skipping → ${smartSkipTarget.title}`
+                            : autoMixStatus
+                              ? `FlowMix ${autoMixStatus.progressPct}%`
+                              : "Smart Skipping…"}
+                      </div>
+                      <div className="truncate text-[10px] text-zinc-300/85">
+                        {smartSkipTarget
+                          ? `${smartSkipTarget.artist}${autoMixStatus ? ` · ${autoMixStatus.progressPct}%` : ""}`
+                          : autoMixLabel || "Seamless transition active"}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="nowplaying-instant-skip-btn"
+                    onClick={instantSkipNow}
+                    className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold transition active:scale-95 ${
+                      smartSkipInstantArmed
+                        ? "bg-amber-400 text-black hover:bg-amber-300"
+                        : "border border-white/15 bg-white/10 text-white hover:bg-white/20"
+                    }`}
+                  >
+                    Instant Skip
+                  </button>
+                </div>
+                <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ${
+                      smartSkipInstantArmed
+                        ? "bg-gradient-to-r from-amber-400 to-orange-400"
+                        : "bg-gradient-to-r from-violet-400 via-fuchsia-400 to-cyan-300"
+                    }`}
+                    style={{
+                      width: `${Math.max(12, Math.min(100, autoMixStatus?.progressPct ?? 35))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Sleek Scrubber */}
             <div className="space-y-1.5">
@@ -1309,6 +1474,7 @@ export function NowPlayingOverlay() {
                         tracks: [item],
                         contextList: queue,
                         queueIndex: idx,
+                        fromQueue: true,
                         onNavigate: () => setOpen(false),
                       })
                     }

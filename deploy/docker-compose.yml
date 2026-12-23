@@ -5,6 +5,8 @@ services:
       dockerfile: apps/companion/Dockerfile
     container_name: gamify-companion
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     environment:
       EMIFY_BIND: "0.0.0.0:4534"
       NAVIDROME_URL: "${NAVIDROME_URL:-http://navidrome:4533}"
@@ -36,6 +38,8 @@ services:
         VITE_COMPANION_URL: "same-origin"
     container_name: gamify-web
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     depends_on:
       gamify-companion:
         condition: service_healthy
@@ -50,10 +54,12 @@ services:
   # Enable via: COMPOSE_PROFILES=with-navidrome
   # ---------------------------------------------------------------------------
   navidrome:
-    image: deluan/navidrome:latest
+    image: "${NAVIDROME_IMAGE:-deluan/navidrome:0.55.2}"
     container_name: gamify-navidrome
     profiles: ["with-navidrome"]
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     environment:
       ND_SCANSCHEDULE: "${ND_SCANSCHEDULE:-1h}"
       ND_LOGLEVEL: "info"
@@ -61,8 +67,9 @@ services:
     volumes:
       - "${MUSIC_DIR:-./music}:/music:ro"
       - navidrome_data:/data
+    # Bound to loopback by default; Gamify Web proxies /rest/ internally via nginx.
     ports:
-      - "${NAVIDROME_PORT:-4533}:4533"
+      - "127.0.0.1:${NAVIDROME_PORT:-4533}:4533"
 
   # ---------------------------------------------------------------------------
   # Optional Profile: AudioMuse-AI + Redis (Sonic Similarity & Bridge Path AI)
@@ -73,14 +80,18 @@ services:
     container_name: gamify-audiomuse-redis
     profiles: ["with-audiomuse"]
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     volumes:
       - audiomuse_redis:/data
 
   audiomuse-ai:
-    image: ghcr.io/neptunehub/audiomuse-ai:latest
+    image: "${AUDIOMUSE_IMAGE:-ghcr.io/neptunehub/audiomuse-ai:v3.8.4}"
     container_name: gamify-audiomuse-ai
     profiles: ["with-audiomuse"]
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     depends_on:
       - audiomuse-redis
     environment:
@@ -90,22 +101,28 @@ services:
       NAVIDROME_PASSWORD: "${AUDIOMUSE_NAVIDROME_PASS:-}"
       REDIS_URL: "redis://audiomuse-redis:6379/0"
       TEMP_DIR: "/tmp/audiomuse"
-    ports:
-      - "${AUDIOMUSE_PORT:-8000}:8000"
+    # Internal compose network only (no 0.0.0.0 host exposure; Companion accesses http://audiomuse-ai:8000).
+    # Uncomment only if local loopback debugging is needed:
+    # ports:
+    #   - "127.0.0.1:${AUDIOMUSE_PORT:-8000}:8000"
 
   # ---------------------------------------------------------------------------
   # Optional Profile: Self-Hosted LibreTranslate (Offline Lyrics/Title Translation)
   # Enable via: COMPOSE_PROFILES=with-translate
   # ---------------------------------------------------------------------------
   libretranslate:
-    image: libretranslate/libretranslate:latest
+    image: "${LIBRETRANSLATE_IMAGE:-libretranslate/libretranslate:v1.6.4}"
     container_name: gamify-libretranslate
     profiles: ["with-translate"]
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     environment:
       LT_LOAD_ONLY: "${LT_LOAD_ONLY:-en,ja,ko,zh,es,fr,de,nl}"
-    ports:
-      - "${LIBRETRANSLATE_PORT:-5000}:5000"
+    # Internal compose network only (no 0.0.0.0 host exposure; Companion accesses http://libretranslate:5000).
+    # Uncomment only if local loopback debugging is needed:
+    # ports:
+    #   - "127.0.0.1:${LIBRETRANSLATE_PORT:-5000}:5000"
 
 volumes:
   gamify_data:

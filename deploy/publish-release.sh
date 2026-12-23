@@ -6,7 +6,7 @@ set -euo pipefail
 
 LXC_HOST="${EMIFY_LXC_HOST:-root@your-server-ip}"
 REMOTE_DIR="/opt/emify/releases"
-LOCAL_DIR="${1:-releases/2.7.0}"
+LOCAL_DIR="${1:-releases/2.7.1}"
 
 if [ ! -d "$LOCAL_DIR" ]; then
   echo "Error: local releases directory '$LOCAL_DIR' not found."

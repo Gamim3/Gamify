@@ -1,7 +1,9 @@
 import { md5 } from "js-md5";
+import { IS_GAMIFY_LITE } from "./appFlavor";
 import { extractElrcWords, parseLyricsAuto } from "./lyricsParser";
 import type {
   Album,
+  ArtistCreditRef,
   ArtistSummary,
   GenreItem,
   LyricLine,
@@ -58,13 +60,27 @@ function finiteNum(val: unknown): number | undefined {
   return undefined;
 }
 
-/** Redacts Subsonic auth credentials (`t`, `s`, `p`) before UI display or logging. */
+/** Redacts Subsonic/Jellyfin/Plex auth credentials before UI display or logging. */
 export function maskSubsonicUrl(rawUrl?: string): string {
   if (!rawUrl) return "";
   if (rawUrl.startsWith("blob:") || rawUrl.startsWith("data:")) {
     return rawUrl;
   }
-  return rawUrl.replace(/([?&](?:t|s|p)=)[^&#]+/gi, "$1***");
+  return rawUrl.replace(/([?&](?:t|s|p|api_key|apikey|x-plex-token|token|auth)=)[^&#]+/gi, "$1***");
+}
+
+function generateSubsonicSalt(length = 12): string {
+  const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(length);
+    crypto.getRandomValues(bytes);
+    let out = "";
+    for (let i = 0; i < length; i++) {
+      out += alphabet[bytes[i] % alphabet.length];
+    }
+    return out;
+  }
+  return Math.random().toString(36).slice(2, 2 + length);
 }
 
 export type AlbumListType =
@@ -86,6 +102,22 @@ export interface StreamUrlOptions {
   format?: string;
 }
 
+export type OfflineCacheFormat = "original" | "opus_160";
+
+/**
+ * Returns Subsonic `stream.view` transcode parameters for offline caching.
+ * When `cacheFormat === "opus_160"` (Gamify Full only), requests Opus 160 kbps;
+ * otherwise returns `null` (use bit-perfect original download).
+ */
+export function buildOfflineStreamOptions(
+  cacheFormat: OfflineCacheFormat
+): StreamUrlOptions | null {
+  if (!IS_GAMIFY_LITE && cacheFormat === "opus_160") {
+    return { format: "opus", maxBitRate: 160 };
+  }
+  return null;
+}
+
 export interface ArtistInfoDetail {
   biography?: string;
   largeImageUrl?: string;
@@ -94,14 +126,35 @@ export interface ArtistInfoDetail {
 
 type QueryParamValue = string | number | boolean | Array<string | number> | undefined;
 
+interface SubsonicArtistCreditRaw {
+  id?: string;
+  name?: string;
+}
+
+function mapArtistCreditRefs(raw?: SubsonicArtistCreditRaw[]): ArtistCreditRef[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ArtistCreditRef[] = [];
+  for (const item of raw) {
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    if (!name) continue;
+    const id = typeof item?.id === "string" && item.id.trim() ? item.id.trim() : undefined;
+    out.push(id ? { id, name } : { name });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 interface SubsonicSongRaw {
   id: string;
   title: string;
   artist?: string;
   artistId?: string;
+  artists?: SubsonicArtistCreditRaw[];
+  displayArtist?: string;
   album?: string;
   albumId?: string;
   albumArtist?: string;
+  albumArtists?: SubsonicArtistCreditRaw[];
+  displayAlbumArtist?: string;
   duration?: number;
   track?: number;
   discNumber?: number;
@@ -139,6 +192,10 @@ interface SubsonicAlbumRaw {
   name: string;
   artist?: string;
   artistId?: string;
+  artists?: SubsonicArtistCreditRaw[];
+  albumArtists?: SubsonicArtistCreditRaw[];
+  displayArtist?: string;
+  isCompilation?: boolean;
   year?: number;
   genre?: string;
   genres?: Array<{ name?: string }>;
@@ -156,6 +213,8 @@ interface SubsonicArtistRaw {
   name: string;
   albumCount?: number;
   coverArt?: string;
+  roles?: string[];
+  musicBrainzId?: string;
   album?: SubsonicAlbumRaw[];
 }
 
@@ -196,7 +255,7 @@ export class SubsonicClient {
   }
 
   private buildUrl(endpoint: string, extraParams: Record<string, QueryParamValue> = {}): string {
-    const salt = Math.random().toString(36).slice(2, 14);
+    const salt = generateSubsonicSalt(12);
     const token = md5(`${this.password}${salt}`);
     const params = new URLSearchParams({
       u: this.username,
@@ -367,12 +426,32 @@ export class SubsonicClient {
     });
   }
 
+  /**
+   * Builds the offline cache download URL for a track.
+   * In Gamify Full, `cacheFormat === "opus_160"` requests `stream.view` with
+   * `format=opus&maxBitRate=160` so mobile devices cache ~10x more tracks while
+   * live streaming and Desktop retain bit-perfect FLAC.
+   */
+  getOfflineCacheUrl(songId: string, cacheFormat: OfflineCacheFormat = "original"): string {
+    const opusOpts = buildOfflineStreamOptions(cacheFormat);
+    if (opusOpts) {
+      return this.getStreamUrl(songId, opusOpts);
+    }
+    return this.getDownloadUrl(songId, "original");
+  }
+
   private mapAlbum(a: SubsonicAlbumRaw): Album {
+    const artists = mapArtistCreditRefs(a.artists);
+    const albumArtists = mapArtistCreditRefs(a.albumArtists);
     return {
       id: a.id,
       name: a.name,
-      artist: a.artist || "Unknown Artist",
+      artist: a.artist || a.displayArtist || "Unknown Artist",
       artistId: a.artistId,
+      ...(artists ? { artists } : {}),
+      ...(albumArtists ? { albumArtists } : {}),
+      ...(a.displayArtist ? { displayArtist: a.displayArtist } : {}),
+      ...(typeof a.isCompilation === "boolean" ? { isCompilation: a.isCompilation } : {}),
       year: finiteNum(a.year),
       genre: a.genre,
       songCount: finiteNum(a.songCount) ?? 0,
@@ -384,6 +463,8 @@ export class SubsonicClient {
 
   private mapTrack(raw: SubsonicSongRaw): Track {
     const bpm = finiteNum(raw.bpm);
+    const artists = mapArtistCreditRefs(raw.artists);
+    const albumArtists = mapArtistCreditRefs(raw.albumArtists);
     const genres = Array.isArray(raw.genres)
       ? raw.genres
           .map((g) => (typeof g?.name === "string" ? g.name.trim() : ""))
@@ -408,11 +489,15 @@ export class SubsonicClient {
     return {
       id: raw.id,
       title: raw.title,
-      artist: raw.artist || "Unknown Artist",
+      artist: raw.artist || raw.displayArtist || "Unknown Artist",
       artistId: raw.artistId,
+      ...(artists ? { artists } : {}),
+      ...(raw.displayArtist ? { displayArtist: raw.displayArtist } : {}),
       album: raw.album || "Unknown Album",
       albumId: raw.albumId,
-      albumArtist: raw.albumArtist,
+      albumArtist: raw.albumArtist || raw.displayAlbumArtist,
+      ...(albumArtists ? { albumArtists } : {}),
+      ...(raw.displayAlbumArtist ? { displayAlbumArtist: raw.displayAlbumArtist } : {}),
       durationSecs: finiteNum(raw.duration) ?? 0,
       trackNumber: finiteNum(raw.track),
       discNumber: finiteNum(raw.discNumber),
@@ -726,11 +811,16 @@ export class SubsonicClient {
     const out: ArtistSummary[] = [];
     for (const idx of data.artists?.index ?? []) {
       for (const a of idx.artist ?? []) {
+        const roles = Array.isArray(a.roles)
+          ? a.roles.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+          : undefined;
         out.push({
           id: a.id,
           name: a.name,
           albumCount: a.albumCount ?? 0,
           coverArtUrl: this.getCoverArtUrl(a.coverArt, 300),
+          ...(roles && roles.length > 0 ? { roles } : {}),
+          ...(a.musicBrainzId ? { musicBrainzId: a.musicBrainzId } : {}),
         });
       }
     }

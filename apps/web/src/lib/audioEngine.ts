@@ -1,16 +1,45 @@
 import type {
   EqSettings,
+  MyxerMoveKind,
+  MyxerPreviewBadge,
+  MyxerStylePreset,
+  MyxerTransitionPlan,
+  MyxerTuning,
   RepeatMode,
   ReplayGainMode,
   Track,
   TransitionMode,
   VocalPreset,
 } from "../types/music";
+import {
+  analyzeTrackPcmForMyxer,
+  computeMyxerPlan,
+  getCachedMyxerAnalysis,
+  loadSavedMyxerPreset,
+  loadSavedMyxerTuning,
+  sanitizeMyxerTuning,
+  saveCachedMyxerAnalysis,
+  saveMyxerPreset,
+  saveMyxerTuning,
+} from "./myxerEngine";
+import {
+  gamifaiProfileToMyxerAnalysis,
+  getCachedGamifaiProfile,
+  isGamifyMixPlusEnabled,
+} from "./gamifaiClient";
 import { recordLiveAcousticSample } from "./acousticEnergy";
 import { isAndroidTauriRuntime, sendAutoDsp } from "./androidAutoBridge";
+import { IS_GAMIFY_LITE } from "./appFlavor";
 import { NativeAudioController } from "./nativeAudioController";
 import { getNativeBridge, type NativeAudioStateSnapshot } from "./nativeBridge";
+import {
+  computeRbjBiquadCoefficients,
+  normalizeWebAudioBiquadType,
+  type ParametricFilterType,
+  type RbjBiquadCoefficients,
+} from "./parametricEq";
 import { estimateTrackEnergy } from "./smartQueueEngine";
+import { syncBoundOutputDspForEq } from "../store/slices/audioSlice";
 import {
   amountFromVocalPreset,
   clampVocalAmount,
@@ -52,6 +81,778 @@ export interface AutoMixTelemetry {
   compatibilityScore: number;
   cueInSec?: number;
   loudnessDeltaDb?: number;
+  myxerMove?: MyxerMoveKind;
+  myxerLabel?: string;
+  preset?: MyxerStylePreset;
+}
+
+export const SWEET_FADE_INTRO_THRESHOLD_DB = -24;
+export const SWEET_FADE_OUTRO_THRESHOLD_DB = -18;
+export const SWEET_FADE_SILENCE_FLOOR_DB = -42;
+export const SWEET_FADE_COLD_OPEN_GUARD_SEC = 0.35;
+export const SWEET_FADE_HEAD_SCAN_SEC = 15;
+export const SWEET_FADE_TAIL_SCAN_SEC = 20;
+export const SWEET_FADE_WINDOW_MS = 50;
+/** Hard byte ceiling for HTTP Sweet Fades probing so 50–150 MB remote FLACs are never re-downloaded. */
+export const SWEET_FADE_MAX_HTTP_DECODE_BYTES = 12 * 1024 * 1024;
+/** Hard byte ceiling for in-memory blob:/data: Sweet Fades probing. */
+export const SWEET_FADE_MAX_BLOB_DECODE_BYTES = 20 * 1024 * 1024;
+
+const LOSSLESS_LARGE_STREAM_SUFFIXES = new Set([
+  "flac",
+  "wav",
+  "wave",
+  "aif",
+  "aiff",
+  "alac",
+  "ape",
+  "wv",
+  "dsf",
+  "dff",
+  "pcm",
+]);
+
+export interface SweetFadeEnvelope {
+  /** First sustained 50 ms window crossing -24 dBFS in the first 15 s. */
+  introOnsetSec: number;
+  /** Last sustained 50 ms window above -18 dBFS in the final 20 s before tail silence. */
+  outroDecaySec: number;
+  /** Total scanned audio duration in seconds. */
+  durationSec: number;
+  /** True when introOnsetSec < 0.35s (immediate vocal/downbeat attack). */
+  isColdOpen: boolean;
+  /** Safe cue-in offset (0 when isColdOpen is true). */
+  recommendedCueInSec: number;
+  /** Real outro knee timestamp in seconds. */
+  recommendedOutroStartSec: number;
+}
+
+/**
+ * Fast head/tail envelope scanner over the first 15 s and final 20 s of interleaved PCM.
+ * Computes intro onset (-24 dBFS), outro decay (-18 dBFS), and the <0.35s cold-open guard.
+ */
+export function scanSweetFadeEnvelope(
+  samples: Float32Array | number[],
+  sampleRate: number,
+  channels = 2
+): SweetFadeEnvelope {
+  const sr = Math.max(8000, Math.round(Number.isFinite(sampleRate) ? sampleRate : 48000));
+  const ch = Math.max(1, Math.round(Number.isFinite(channels) ? channels : 2));
+  const totalFrames = Math.floor(samples.length / ch);
+  const durationSec = totalFrames / sr;
+
+  if (totalFrames <= 0) {
+    return {
+      introOnsetSec: 0,
+      outroDecaySec: 0,
+      durationSec: 0,
+      isColdOpen: true,
+      recommendedCueInSec: 0,
+      recommendedOutroStartSec: 0,
+    };
+  }
+
+  const winFrames = Math.max(1, Math.round((sr * SWEET_FADE_WINDOW_MS) / 1000));
+  const introThreshLin = Math.pow(10, SWEET_FADE_INTRO_THRESHOLD_DB / 20);
+  const outroThreshLin = Math.pow(10, SWEET_FADE_OUTRO_THRESHOLD_DB / 20);
+
+  const windowRms = (startFrame: number, endFrame: number): number => {
+    const startIdx = startFrame * ch;
+    const endIdx = Math.min(samples.length, endFrame * ch);
+    const count = endIdx - startIdx;
+    if (count <= 0) return 0;
+    let sumSq = 0;
+    for (let i = startIdx; i < endIdx; i++) {
+      const s = samples[i];
+      if (Number.isFinite(s)) sumSq += s * s;
+    }
+    return Math.sqrt(sumSq / count);
+  };
+
+  // Head scan: first 15s for first sustained 50 ms window >= -24 dBFS
+  const headLimitFrames = Math.min(totalFrames, Math.floor(SWEET_FADE_HEAD_SCAN_SEC * sr));
+  let introOnsetSec = 0;
+  let foundIntro = false;
+  let frame = 0;
+  while (frame + winFrames <= headLimitFrames) {
+    if (windowRms(frame, frame + winFrames) >= introThreshLin) {
+      introOnsetSec = frame / sr;
+      foundIntro = true;
+      break;
+    }
+    frame += winFrames;
+  }
+  if (!foundIntro && frame < headLimitFrames) {
+    if (windowRms(frame, headLimitFrames) >= introThreshLin) {
+      introOnsetSec = frame / sr;
+    }
+  }
+
+  // Tail scan: final 20s (bounded to <= 50% of track length so mid-song bridges are never scanned)
+  // backwards for last sustained 50 ms window >= -18 dBFS
+  const maxTailFrames = Math.min(
+    Math.floor(SWEET_FADE_TAIL_SCAN_SEC * sr),
+    totalFrames >= winFrames * 4 ? Math.floor(totalFrames * 0.5) : totalFrames
+  );
+  const tailStartFrame = Math.max(0, totalFrames - maxTailFrames);
+  let outroDecaySec = durationSec;
+  let foundOutro = false;
+  let endFrame = totalFrames;
+  while (endFrame >= tailStartFrame + winFrames) {
+    const startF = endFrame - winFrames;
+    if (windowRms(startF, endFrame) >= outroThreshLin) {
+      outroDecaySec = endFrame / sr;
+      foundOutro = true;
+      break;
+    }
+    endFrame = startF;
+  }
+  if (!foundOutro) {
+    // Track tail is entirely below -18 dBFS (quiet ambient/classical outro vs dead silence).
+    // Scan backwards for the -42 dBFS silence floor so audible quiet outros aren't chopped early.
+    const silenceFloorLin = Math.pow(10, SWEET_FADE_SILENCE_FLOOR_DB / 20);
+    let scanEnd = totalFrames;
+    let foundAudibleTail = false;
+    while (scanEnd >= tailStartFrame + winFrames) {
+      const startF = scanEnd - winFrames;
+      if (windowRms(startF, scanEnd) >= silenceFloorLin) {
+        outroDecaySec = scanEnd / sr;
+        foundAudibleTail = true;
+        break;
+      }
+      scanEnd = startF;
+    }
+    if (!foundAudibleTail) {
+      outroDecaySec = tailStartFrame / sr;
+    }
+  }
+
+  const isColdOpen = introOnsetSec < SWEET_FADE_COLD_OPEN_GUARD_SEC;
+  const recommendedCueInSec = isColdOpen ? 0 : Math.round(introOnsetSec * 100) / 100;
+  const roundedIntro = Math.round(introOnsetSec * 100) / 100;
+  const roundedOutro = Math.round(outroDecaySec * 100) / 100;
+
+  return {
+    introOnsetSec: roundedIntro,
+    outroDecaySec: roundedOutro,
+    durationSec: Math.round(durationSec * 100) / 100,
+    isColdOpen,
+    recommendedCueInSec,
+    recommendedOutroStartSec: roundedOutro,
+  };
+}
+
+/**
+ * Zero-full-allocation scanner over a decoded Web Audio `AudioBuffer`.
+ * Inspects ONLY the first 15 s and final 20 s directly from planar channel buffers
+ * instead of allocating/copying an entire multi-minute interleaved Float32Array on the main thread.
+ */
+export function scanSweetFadeEnvelopeFromAudioBuffer(buffer: AudioBuffer): SweetFadeEnvelope {
+  const sr = Math.max(8000, Math.round(Number.isFinite(buffer.sampleRate) ? buffer.sampleRate : 48000));
+  const ch = Math.max(1, Math.min(2, buffer.numberOfChannels || 1));
+  const totalFrames = Math.max(0, buffer.length || 0);
+  const durationSec = totalFrames / sr;
+
+  if (totalFrames <= 0) {
+    return {
+      introOnsetSec: 0,
+      outroDecaySec: 0,
+      durationSec: 0,
+      isColdOpen: true,
+      recommendedCueInSec: 0,
+      recommendedOutroStartSec: 0,
+    };
+  }
+
+  const left = buffer.getChannelData(0);
+  const right = ch > 1 ? buffer.getChannelData(1) : left;
+  const winFrames = Math.max(1, Math.round((sr * SWEET_FADE_WINDOW_MS) / 1000));
+  const introThreshLin = Math.pow(10, SWEET_FADE_INTRO_THRESHOLD_DB / 20);
+  const outroThreshLin = Math.pow(10, SWEET_FADE_OUTRO_THRESHOLD_DB / 20);
+
+  const planarWindowRms = (startFrame: number, endFrame: number): number => {
+    const sF = Math.max(0, startFrame);
+    const eF = Math.min(totalFrames, endFrame);
+    const frames = eF - sF;
+    if (frames <= 0) return 0;
+    let sumSq = 0;
+    if (ch === 1) {
+      for (let i = sF; i < eF; i++) {
+        const s = left[i];
+        if (Number.isFinite(s)) sumSq += s * s;
+      }
+      return Math.sqrt(sumSq / frames);
+    }
+    for (let i = sF; i < eF; i++) {
+      const l = left[i];
+      const r = right[i];
+      if (Number.isFinite(l)) sumSq += l * l;
+      if (Number.isFinite(r)) sumSq += r * r;
+    }
+    return Math.sqrt(sumSq / (frames * 2));
+  };
+
+  const headLimitFrames = Math.min(totalFrames, Math.floor(SWEET_FADE_HEAD_SCAN_SEC * sr));
+  let introOnsetSec = 0;
+  let foundIntro = false;
+  let frame = 0;
+  while (frame + winFrames <= headLimitFrames) {
+    if (planarWindowRms(frame, frame + winFrames) >= introThreshLin) {
+      introOnsetSec = frame / sr;
+      foundIntro = true;
+      break;
+    }
+    frame += winFrames;
+  }
+  if (!foundIntro && frame < headLimitFrames) {
+    if (planarWindowRms(frame, headLimitFrames) >= introThreshLin) {
+      introOnsetSec = frame / sr;
+    }
+  }
+
+  const maxTailFrames = Math.min(
+    Math.floor(SWEET_FADE_TAIL_SCAN_SEC * sr),
+    totalFrames >= winFrames * 4 ? Math.floor(totalFrames * 0.5) : totalFrames
+  );
+  const tailStartFrame = Math.max(0, totalFrames - maxTailFrames);
+  let outroDecaySec = durationSec;
+  let foundOutro = false;
+  let endFrame = totalFrames;
+  while (endFrame >= tailStartFrame + winFrames) {
+    const startF = endFrame - winFrames;
+    if (planarWindowRms(startF, endFrame) >= outroThreshLin) {
+      outroDecaySec = endFrame / sr;
+      foundOutro = true;
+      break;
+    }
+    endFrame = startF;
+  }
+  if (!foundOutro) {
+    const silenceFloorLin = Math.pow(10, SWEET_FADE_SILENCE_FLOOR_DB / 20);
+    let scanEnd = totalFrames;
+    let foundAudibleTail = false;
+    while (scanEnd >= tailStartFrame + winFrames) {
+      const startF = scanEnd - winFrames;
+      if (planarWindowRms(startF, scanEnd) >= silenceFloorLin) {
+        outroDecaySec = scanEnd / sr;
+        foundAudibleTail = true;
+        break;
+      }
+      scanEnd = startF;
+    }
+    if (!foundAudibleTail) {
+      outroDecaySec = tailStartFrame / sr;
+    }
+  }
+
+  const isColdOpen = introOnsetSec < SWEET_FADE_COLD_OPEN_GUARD_SEC;
+  const recommendedCueInSec = isColdOpen ? 0 : Math.round(introOnsetSec * 100) / 100;
+  const roundedIntro = Math.round(introOnsetSec * 100) / 100;
+  const roundedOutro = Math.round(outroDecaySec * 100) / 100;
+
+  return {
+    introOnsetSec: roundedIntro,
+    outroDecaySec: roundedOutro,
+    durationSec: Math.round(durationSec * 100) / 100,
+    isColdOpen,
+    recommendedCueInSec,
+    recommendedOutroStartSec: roundedOutro,
+  };
+}
+
+export const UNTAGGED_TARGET_LUFS = -14;
+export const UNTAGGED_MIN_GAIN_DB = -9;
+export const UNTAGGED_MAX_GAIN_DB = 1.5;
+export const UNTAGGED_SLEW_DOWN_DB_PER_SEC = 0.5;
+export const UNTAGGED_SLEW_UP_DB_PER_SEC = 0.25;
+export const UNTAGGED_MAX_SLEW_DB_PER_SEC = UNTAGGED_SLEW_DOWN_DB_PER_SEC;
+export const UNTAGGED_ABSOLUTE_GATE_LUFS = -40;
+export const UNTAGGED_RELATIVE_GATE_DB = -10;
+export const UNTAGGED_UPWARD_LOCK_SEC = 10;
+export const UNTAGGED_SILENCE_GATE_RAW_DB = -56;
+export const UNTAGGED_SILENCE_GATE_LUFS = -55;
+export const TRUE_PEAK_LIMITER_THRESHOLD = 0.98;
+export const UNTAGGED_LUFS_CACHE_STORAGE_KEY = "emify_untagged_lufs_cache_v1";
+const UNTAGGED_LUFS_CACHE_MAX_ENTRIES = 500;
+
+export const MATCHED_LOUDNESS_TARGET_LUFS = -16.0;
+export const MATCHED_LOUDNESS_MIN_GAIN_DB = -14.0;
+export const MATCHED_LOUDNESS_MAX_GAIN_DB = 12.0;
+export const MATCHED_LOUDNESS_TRANSIENT_HEADROOM_DB = 4.0;
+export const MATCHED_LOUDNESS_CONTINUITY_MAX_JUMP_LU = 1.5;
+export const MATCHED_LOUDNESS_ANCHOR_DRIFT_PER_TRACK_LU = 1.0;
+export const MATCHED_LOUDNESS_COLD_FALLBACK_DB = -3.0;
+export const LOUDNESS_OFFSET_STORAGE_KEY = "emify_loudness_offset_db_v1";
+
+export function loadSavedLoudnessOffsetDb(): number {
+  if (typeof localStorage === "undefined") return 0;
+  try {
+    const raw = localStorage.getItem(LOUDNESS_OFFSET_STORAGE_KEY);
+    if (!raw) return 0;
+    const val = Number(raw);
+    return Number.isFinite(val) ? Math.max(-6, Math.min(6, Math.round(val * 2) / 2)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveLoudnessOffsetDb(db: number): number {
+  const safe = Number.isFinite(db) ? Math.max(-6, Math.min(6, Math.round(db * 2) / 2)) : 0;
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(LOUDNESS_OFFSET_STORAGE_KEY, String(safe));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return safe;
+}
+
+export interface CachedUntaggedTrackLoudness {
+  gainDb: number;
+  estimatedLufs: number;
+  loudnessRangeLu?: number;
+  truePeakLinear?: number;
+  source?: "companion" | "probe" | "runtime";
+  updatedAt: number;
+}
+
+const untaggedLufsMemCache = new Map<string, CachedUntaggedTrackLoudness>();
+let untaggedLufsCacheHydrated = false;
+
+function hydrateUntaggedLufsCache(): void {
+  if (untaggedLufsCacheHydrated) return;
+  untaggedLufsCacheHydrated = true;
+  if (typeof localStorage === "undefined") return;
+  try {
+    const raw = localStorage.getItem(UNTAGGED_LUFS_CACHE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, Partial<CachedUntaggedTrackLoudness>>;
+    if (!parsed || typeof parsed !== "object") return;
+    const entries = Object.entries(parsed)
+      .filter(
+        ([id, v]) =>
+          Boolean(id) &&
+          v &&
+          typeof v.gainDb === "number" &&
+          Number.isFinite(v.gainDb)
+      )
+      .sort((a, b) => (a[1].updatedAt ?? 0) - (b[1].updatedAt ?? 0))
+      .slice(-UNTAGGED_LUFS_CACHE_MAX_ENTRIES);
+    for (const [id, v] of entries) {
+      untaggedLufsMemCache.set(id, {
+        gainDb: Math.max(UNTAGGED_MIN_GAIN_DB, Math.min(UNTAGGED_MAX_GAIN_DB, v.gainDb!)),
+        estimatedLufs:
+          typeof v.estimatedLufs === "number" && Number.isFinite(v.estimatedLufs)
+            ? v.estimatedLufs
+            : UNTAGGED_TARGET_LUFS - v.gainDb!,
+        loudnessRangeLu:
+          typeof v.loudnessRangeLu === "number" && Number.isFinite(v.loudnessRangeLu) && v.loudnessRangeLu >= 0
+            ? v.loudnessRangeLu
+            : undefined,
+        truePeakLinear:
+          typeof v.truePeakLinear === "number" && Number.isFinite(v.truePeakLinear) && v.truePeakLinear > 0
+            ? v.truePeakLinear
+            : undefined,
+        source:
+          v.source === "companion" || v.source === "probe" || v.source === "runtime"
+            ? v.source
+            : undefined,
+        updatedAt: typeof v.updatedAt === "number" && Number.isFinite(v.updatedAt) ? v.updatedAt : Date.now(),
+      });
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+}
+
+function persistUntaggedLufsCache(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const out: Record<string, CachedUntaggedTrackLoudness> = {};
+    for (const [k, v] of untaggedLufsMemCache.entries()) {
+      out[k] = v;
+    }
+    localStorage.setItem(UNTAGGED_LUFS_CACHE_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    // ignore quota/private-mode errors
+  }
+}
+
+export function getCachedUntaggedTrackGain(
+  trackId: string | null | undefined
+): CachedUntaggedTrackLoudness | null {
+  if (!trackId) return null;
+  hydrateUntaggedLufsCache();
+  const hit = untaggedLufsMemCache.get(trackId);
+  if (!hit) return null;
+  // Refresh LRU recency
+  untaggedLufsMemCache.delete(trackId);
+  untaggedLufsMemCache.set(trackId, hit);
+  return hit;
+}
+
+export function setCachedUntaggedTrackGain(
+  trackId: string | null | undefined,
+  gainDb: number,
+  estimatedLufs: number
+): void {
+  if (!trackId || !Number.isFinite(gainDb)) return;
+  hydrateUntaggedLufsCache();
+  const clampedGain = Math.max(UNTAGGED_MIN_GAIN_DB, Math.min(UNTAGGED_MAX_GAIN_DB, gainDb));
+  const safeLufs = Number.isFinite(estimatedLufs) ? estimatedLufs : UNTAGGED_TARGET_LUFS - clampedGain;
+  untaggedLufsMemCache.delete(trackId);
+  untaggedLufsMemCache.set(trackId, {
+    gainDb: Math.round(clampedGain * 100) / 100,
+    estimatedLufs: Math.round(safeLufs * 100) / 100,
+    updatedAt: Date.now(),
+  });
+  while (untaggedLufsMemCache.size > UNTAGGED_LUFS_CACHE_MAX_ENTRIES) {
+    const oldestKey = untaggedLufsMemCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    untaggedLufsMemCache.delete(oldestKey);
+  }
+  persistUntaggedLufsCache();
+}
+
+export function setCachedMeasuredTrackLoudness(
+  trackId: string | null | undefined,
+  measurement: {
+    integratedLufs: number;
+    loudnessRangeLu?: number | null;
+    truePeakLinear?: number | null;
+    source?: "companion" | "probe" | "runtime";
+  }
+): void {
+  if (
+    !trackId ||
+    !Number.isFinite(measurement.integratedLufs) ||
+    measurement.integratedLufs <= -70 ||
+    measurement.integratedLufs >= 10
+  ) {
+    return;
+  }
+  hydrateUntaggedLufsCache();
+  const safeLufs = Math.round(measurement.integratedLufs * 100) / 100;
+  const legacyGain = Math.max(
+    UNTAGGED_MIN_GAIN_DB,
+    Math.min(UNTAGGED_MAX_GAIN_DB, MATCHED_LOUDNESS_TARGET_LUFS - safeLufs)
+  );
+  const safeLra =
+    typeof measurement.loudnessRangeLu === "number" &&
+    Number.isFinite(measurement.loudnessRangeLu) &&
+    measurement.loudnessRangeLu >= 0
+      ? Math.round(measurement.loudnessRangeLu * 100) / 100
+      : undefined;
+  const safePeak =
+    typeof measurement.truePeakLinear === "number" &&
+    Number.isFinite(measurement.truePeakLinear) &&
+    measurement.truePeakLinear > 0
+      ? Math.round(Math.min(4.0, Math.max(0.0001, measurement.truePeakLinear)) * 10000) / 10000
+      : undefined;
+  untaggedLufsMemCache.delete(trackId);
+  untaggedLufsMemCache.set(trackId, {
+    gainDb: Math.round(legacyGain * 100) / 100,
+    estimatedLufs: safeLufs,
+    loudnessRangeLu: safeLra,
+    truePeakLinear: safePeak,
+    source: measurement.source ?? "probe",
+    updatedAt: Date.now(),
+  });
+  while (untaggedLufsMemCache.size > UNTAGGED_LUFS_CACHE_MAX_ENTRIES) {
+    const oldestKey = untaggedLufsMemCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    untaggedLufsMemCache.delete(oldestKey);
+  }
+  persistUntaggedLufsCache();
+}
+
+export function clearUntaggedTrackGainCache(): void {
+  untaggedLufsMemCache.clear();
+  untaggedLufsCacheHydrated = false;
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.removeItem(UNTAGGED_LUFS_CACHE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * 0.98 (-0.17 dBFS) soft-knee tanh true-peak limiter matching `crates/emify-audio/src/dsp.rs`.
+ */
+export function softLimitTruePeak(x: number): number {
+  if (!Number.isFinite(x)) return 0;
+  const ax = Math.abs(x);
+  if (ax <= TRUE_PEAK_LIMITER_THRESHOLD) return x;
+  const knee = 1 - TRUE_PEAK_LIMITER_THRESHOLD;
+  return Math.sign(x) * (TRUE_PEAK_LIMITER_THRESHOLD + knee * Math.tanh((ax - TRUE_PEAK_LIMITER_THRESHOLD) / knee));
+}
+
+export function buildSoftKneeLimiterCurve(
+  samples = 4096,
+  inputScale = 1.0
+): Float32Array<ArrayBuffer> {
+  const curve = new Float32Array(new ArrayBuffer(samples * 4));
+  const scale = Number.isFinite(inputScale) && inputScale > 0 ? inputScale : 1.0;
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / (samples - 1) - 1;
+    // When preceded by a 1/scale pre-gain (e.g. 0.5x = -6 dB with scale=2.0),
+    // |y| <= 0.98 passes through 100% bit-linearly (1.000x) with zero pumping,
+    // while transient peaks up to +6 dB (2.0x) round asymptotically below 1.0.
+    curve[i] = softLimitTruePeak(x * scale);
+  }
+  return curve;
+}
+
+/**
+ * Cumulative integrated-LUFS loudness normalizer for untagged tracks (ITU-R BS.1770 relative gate).
+ * Targets -14 LUFS without mid-song sliding-window pumping:
+ * - Absolute gate at -40 LUFS (-56 dBFS raw RMS) ignores silence & ultra-quiet passages.
+ * - Relative gate at -10 dB below running loudest block prevents quiet verses/bridges from pulling LUFS down.
+ * - Clamped to [-9, +1.5] dB with gentle asymmetric slew (<= 0.5 dB/s down, <= 0.25 dB/s up).
+ * - Once >= 10 s of active audio has been integrated on a track, upward gain is locked so it can NEVER swell louder mid-song.
+ * - Followed by a 0.98 (-0.17 dBFS) soft-knee tanh true-peak limiter.
+ */
+export class UntaggedLoudnessNormalizer {
+  private framesInBucket = 0;
+  private bucketRawSumSq = 0;
+  private bucketKSumSq = 0;
+  private integratedPowerSum = 0;
+  private activeIntegratedSec = 0;
+  private peakBlockLufs = Number.NEGATIVE_INFINITY;
+  private upwardLocked = false;
+  private bucketFrames: number;
+  private sampleRate: number;
+  private currentGainDb = 0;
+  private currentGainLinear = 1;
+  private estimatedLufs = UNTAGGED_TARGET_LUFS;
+
+  // Sample-rate-aware ITU-R BS.1770 K-weighting RBJ biquad coefficients & DF2T state (44.1k–192k safe)
+  private shelfCoeffs!: RbjBiquadCoefficients;
+  private hpCoeffs!: RbjBiquadCoefficients;
+  private shelfZ1 = 0;
+  private shelfZ2 = 0;
+  private hpZ1 = 0;
+  private hpZ2 = 0;
+
+  constructor(sampleRate = 48000) {
+    this.sampleRate = this.sanitizeSampleRate(sampleRate);
+    this.bucketFrames = Math.max(1, Math.round(this.sampleRate * 0.1));
+    this.recomputeKWeightingFilters();
+  }
+
+  private sanitizeSampleRate(sr: number): number {
+    if (!Number.isFinite(sr)) return 48000;
+    return Math.max(8000, Math.min(384000, sr));
+  }
+
+  private recomputeKWeightingFilters(): void {
+    this.shelfCoeffs = computeRbjBiquadCoefficients(
+      { enabled: true, type: "highshelf", frequency: 1681.974, gainDb: 4.0, q: 0.707 },
+      this.sampleRate
+    );
+    this.hpCoeffs = computeRbjBiquadCoefficients(
+      { enabled: true, type: "highpass", frequency: 38.135, gainDb: 0, q: 0.5 },
+      this.sampleRate
+    );
+  }
+
+  setSampleRate(sampleRate: number): void {
+    const sr = this.sanitizeSampleRate(sampleRate);
+    if (Math.abs(sr - this.sampleRate) > 1) {
+      this.sampleRate = sr;
+      this.bucketFrames = Math.max(1, Math.round(this.sampleRate * 0.1));
+      this.recomputeKWeightingFilters();
+      this.reset();
+    }
+  }
+
+  getSampleRate(): number {
+    return this.sampleRate;
+  }
+
+  reset(): void {
+    this.framesInBucket = 0;
+    this.bucketRawSumSq = 0;
+    this.bucketKSumSq = 0;
+    this.integratedPowerSum = 0;
+    this.activeIntegratedSec = 0;
+    this.peakBlockLufs = Number.NEGATIVE_INFINITY;
+    this.upwardLocked = false;
+    this.currentGainDb = 0;
+    this.currentGainLinear = 1;
+    this.estimatedLufs = UNTAGGED_TARGET_LUFS;
+    this.shelfZ1 = 0;
+    this.shelfZ2 = 0;
+    this.hpZ1 = 0;
+    this.hpZ2 = 0;
+  }
+
+  /**
+   * Seed the normalizer from a cached per-track gain so replaying a track starts at the
+   * settled gain from 0.0 s with upward gain already locked (zero song-change swell).
+   */
+  seedCachedGainDb(gainDb: number, estimatedLufs?: number): void {
+    this.reset();
+    const clamped = Number.isFinite(gainDb)
+      ? Math.max(UNTAGGED_MIN_GAIN_DB, Math.min(UNTAGGED_MAX_GAIN_DB, gainDb))
+      : 0;
+    this.currentGainDb = clamped;
+    this.currentGainLinear = Math.pow(10, clamped / 20);
+    this.upwardLocked = true;
+    if (typeof estimatedLufs === "number" && Number.isFinite(estimatedLufs)) {
+      this.estimatedLufs = estimatedLufs;
+    }
+  }
+
+  getCurrentGainDb(): number {
+    return this.currentGainDb;
+  }
+
+  getCurrentGainLinear(): number {
+    return this.currentGainLinear;
+  }
+
+  getEstimatedLufs(): number {
+    return this.estimatedLufs;
+  }
+
+  getActiveIntegratedSec(): number {
+    return this.activeIntegratedSec;
+  }
+
+  isUpwardLocked(): boolean {
+    return this.upwardLocked;
+  }
+
+  private filterKWeightMono(x: number): number {
+    const sc = this.shelfCoeffs;
+    const sOut = sc.b0 * x + this.shelfZ1;
+    this.shelfZ1 = sc.b1 * x - sc.a1 * sOut + this.shelfZ2;
+    this.shelfZ2 = sc.b2 * x - sc.a2 * sOut;
+
+    const hc = this.hpCoeffs;
+    const hOut = hc.b0 * sOut + this.hpZ1;
+    this.hpZ1 = hc.b1 * sOut - hc.a1 * hOut + this.hpZ2;
+    this.hpZ2 = hc.b2 * sOut - hc.a2 * hOut;
+
+    if (!Number.isFinite(hOut)) {
+      this.shelfZ1 = 0;
+      this.shelfZ2 = 0;
+      this.hpZ1 = 0;
+      this.hpZ2 = 0;
+      return 0;
+    }
+    return hOut;
+  }
+
+  private advanceBlock(blockCount: number, blockDurationSec: number): void {
+    const safeCount = Math.max(1, blockCount);
+    const safeDur = Number.isFinite(blockDurationSec)
+      ? Math.max(0.01, Math.min(1.0, blockDurationSec))
+      : 0.1;
+    const curRawMeanSq = Math.max(1e-18, this.bucketRawSumSq / safeCount);
+    const curRawDb = 10 * Math.log10(curRawMeanSq);
+    const curKMeanSq = Math.max(1e-18, this.bucketKSumSq / safeCount);
+    const curKLufs = -0.691 + 10 * Math.log10(curKMeanSq);
+    this.bucketRawSumSq = 0;
+    this.bucketKSumSq = 0;
+
+    // 1. Absolute gate: ignore digital silence, -60 dBFS noise floor, and < -40 LUFS passages.
+    if (curRawDb <= UNTAGGED_SILENCE_GATE_RAW_DB || curKLufs < UNTAGGED_ABSOLUTE_GATE_LUFS) {
+      return;
+    }
+
+    if (curKLufs > this.peakBlockLufs) {
+      this.peakBlockLufs = curKLufs;
+    }
+
+    // 2. ITU-R BS.1770 relative gate: ignore blocks > 10 dB below the track's loudest block
+    // so quiet verses/bridges NEVER pull the integrated track LUFS down or pump gain up.
+    if (curKLufs < this.peakBlockLufs + UNTAGGED_RELATIVE_GATE_DB) {
+      return;
+    }
+
+    this.integratedPowerSum += curKMeanSq * safeDur;
+    this.activeIntegratedSec += safeDur;
+    if (this.activeIntegratedSec >= UNTAGGED_UPWARD_LOCK_SEC) {
+      this.upwardLocked = true;
+    }
+
+    const meanSq = Math.max(1e-12, this.integratedPowerSum / this.activeIntegratedSec);
+    const lufs = -0.691 + 10 * Math.log10(meanSq);
+    this.estimatedLufs = lufs;
+
+    let targetDb = Math.max(
+      UNTAGGED_MIN_GAIN_DB,
+      Math.min(UNTAGGED_MAX_GAIN_DB, UNTAGGED_TARGET_LUFS - lufs)
+    );
+    if (this.upwardLocked && targetDb > this.currentGainDb) {
+      targetDb = this.currentGainDb;
+    }
+
+    const maxDownStep = UNTAGGED_SLEW_DOWN_DB_PER_SEC * safeDur;
+    const maxUpStep = this.upwardLocked ? 0 : UNTAGGED_SLEW_UP_DB_PER_SEC * safeDur;
+    const delta = Math.max(-maxDownStep, Math.min(maxUpStep, targetDb - this.currentGainDb));
+    this.currentGainDb = Math.max(
+      UNTAGGED_MIN_GAIN_DB,
+      Math.min(UNTAGGED_MAX_GAIN_DB, this.currentGainDb + delta)
+    );
+    this.currentGainLinear = Math.pow(10, this.currentGainDb / 20);
+  }
+
+  /**
+   * Observes a Web Audio time-domain frame (mono or interleaved) spanning `durationSec`
+   * and returns the updated slewed linear gain.
+   */
+  observeFrame(samples: Float32Array | number[], durationSec = 0.1): number {
+    if (!samples || samples.length === 0) return this.currentGainLinear;
+    let sumSq = 0;
+    let rawSumSq = 0;
+    let count = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const s = Number.isFinite(samples[i]) ? samples[i] : 0;
+      rawSumSq += s * s;
+      const kWeighted = this.filterKWeightMono(s);
+      sumSq += kWeighted * kWeighted;
+      count += 1;
+    }
+    this.bucketRawSumSq += rawSumSq;
+    this.bucketKSumSq += sumSq;
+    this.advanceBlock(count, durationSec);
+    return this.currentGainLinear;
+  }
+
+  /**
+   * Processes interleaved stereo PCM samples in-place with K-weighted cumulative integrated LUFS gain
+   * and 0.98 soft-knee tanh true-peak limiting.
+   */
+  processInterleavedStereo(samples: Float32Array): Float32Array {
+    for (let i = 0; i + 1 < samples.length; i += 2) {
+      const l = Number.isFinite(samples[i]) ? samples[i] : 0;
+      const r = Number.isFinite(samples[i + 1]) ? samples[i + 1] : 0;
+      const rawPower = 0.5 * (l * l + r * r);
+      const mono = 0.5 * (l + r);
+      const kWeighted = this.filterKWeightMono(mono);
+
+      const power = kWeighted * kWeighted;
+      this.bucketRawSumSq += rawPower;
+      this.bucketKSumSq += power;
+      this.framesInBucket += 1;
+
+      if (this.framesInBucket >= this.bucketFrames) {
+        const count = this.framesInBucket;
+        this.framesInBucket = 0;
+        this.advanceBlock(count, count / this.sampleRate);
+      }
+
+      samples[i] = softLimitTruePeak(l * this.currentGainLinear);
+      samples[i + 1] = softLimitTruePeak(r * this.currentGainLinear);
+    }
+    return samples;
+  }
 }
 
 export interface SmartCueInPlan {
@@ -65,19 +866,26 @@ export interface SmartCueInPlan {
   loudnessMatchGain: number;
   /** 0..100 overall BPM + energy compatibility score. */
   compatibilityScore: number;
+  /** Real Sweet Fades intro onset knee in seconds (when scanned in Gamify Full). */
+  introOnsetSec?: number;
+  /** Real Sweet Fades outro decay knee in seconds (when scanned in Gamify Full). */
+  outroDecaySec?: number;
+  /** True when the <0.35s cold-open guard forced cueInSec = 0. */
+  coldOpenGuardTriggered?: boolean;
 }
 
 /**
  * Shared Smart Skipping & Smart Mixing cue-in planner:
  * Matches incoming track BPM & loudness to the outgoing track and calculates a
- * bar-aligned intro offset (typically 4–10s on upbeat tracks >= 90s) so quiet intros
- * don't kill the energy during Smart Skip or AutoMix transitions.
+ * real Sweet Fades envelope offset (or bar-aligned fallback) so quiet intros
+ * don't kill the energy while cold-open vocals (< 0.35s) are never clipped.
  */
 export function computeSmartCueInPlan(
   outgoing: Track | null | undefined,
   incoming: Track | null | undefined,
   smartSkipEnabled = true,
-  skippedWhileMixing = false
+  skippedWhileMixing = false,
+  incomingEnvelope?: SweetFadeEnvelope | null
 ): SmartCueInPlan {
   const outEnergy = estimateTrackEnergy(outgoing);
   const inEnergy = estimateTrackEnergy(incoming);
@@ -109,9 +917,20 @@ export function computeSmartCueInPlan(
   // Beat/bar-aligned intro cue-in: skip past quiet intros on non-ambient tracks >= 75s.
   // When skipping mid-mix, jump further into a louder energetic peak so there is zero silence gap.
   let cueInSec = 0;
+  let coldOpenGuardTriggered = false;
   const dur = incoming?.durationSecs ?? 0;
   const combinedEnergy = (outEnergy + inEnergy) / 2;
-  if (smartSkipEnabled && skippedWhileMixing && dur >= 60) {
+
+  if (!IS_GAMIFY_LITE && incomingEnvelope && !skippedWhileMixing) {
+    if (incomingEnvelope.introOnsetSec < SWEET_FADE_COLD_OPEN_GUARD_SEC) {
+      // Cold-Open Guard: never clip immediate vocals/downbeats
+      cueInSec = 0;
+      coldOpenGuardTriggered = true;
+    } else if (smartSkipEnabled) {
+      const maxSafeEnvelopeCue = dur > 0 ? Math.min(SWEET_FADE_HEAD_SCAN_SEC, dur * 0.18) : SWEET_FADE_HEAD_SCAN_SEC;
+      cueInSec = Math.round(Math.min(maxSafeEnvelopeCue, incomingEnvelope.introOnsetSec) * 100) / 100;
+    }
+  } else if (smartSkipEnabled && skippedWhileMixing && dur >= 60) {
     const effectiveBpm = inBpm ?? outBpm ?? 120;
     const barSecs = (60 / effectiveBpm) * 4;
     const peakTargetBars = combinedEnergy >= 60 ? 8 : 6;
@@ -138,6 +957,13 @@ export function computeSmartCueInPlan(
     loudnessDeltaDb,
     loudnessMatchGain,
     compatibilityScore,
+    ...(!IS_GAMIFY_LITE && incomingEnvelope
+      ? {
+          introOnsetSec: incomingEnvelope.introOnsetSec,
+          outroDecaySec: incomingEnvelope.outroDecaySec,
+          coldOpenGuardTriggered,
+        }
+      : {}),
   };
 }
 
@@ -351,6 +1177,8 @@ export interface DspTelemetrySnapshot {
   replayGainAppliedDb: number;
   replayGainLinear: number;
   replayGainClippingPrevented: boolean;
+  loudnessOffsetDb?: number;
+  effectiveTargetLufs?: number;
   karaokeEnabled: boolean;
   vocalAttenuation: number;
   vocalPreset: VocalPreset;
@@ -479,6 +1307,387 @@ export function computeReplayGainLinear(
   return computeReplayGain(track, mode).linearGain;
 }
 
+export interface MeasuredTrackLoudness {
+  integratedLufs: number;
+  loudnessRangeLu: number;
+  truePeakLinear: number;
+  source?: "companion" | "probe" | "cache";
+}
+
+export interface MatchedDeckLoudnessResult {
+  mode: ReplayGainMode;
+  appliedDb: number;
+  linearGain: number;
+  targetLufs: number;
+  perceivedLufs: number | null;
+  effectiveLufs: number | null;
+  peak: number | null;
+  loudnessRangeLu: number | null;
+  clippingPrevented: boolean;
+  continuityClamped: boolean;
+  source: "track_tag" | "album_tag" | "companion" | "probe" | "cache" | "cold_fallback" | "none";
+}
+
+/**
+ * Fast client-side ITU-R BS.1770 K-weighted PCM loudness probe (integrated LUFS, LRA, true peak).
+ * Used as an offline/Companion-less fallback during `preloadNext()` so quiet & loud untagged
+ * tracks are accurately measured BEFORE frame 0 without blindly attenuating quiet songs.
+ */
+export function measurePcmLoudnessBs1770(
+  pcmInterleaved: Float32Array,
+  sampleRate: number,
+  channels = 2
+): { integratedLufs: number; loudnessRangeLu: number; truePeakLinear: number } | null {
+  const sr = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 48000;
+  const ch = Math.max(1, Math.min(2, Math.floor(channels)));
+  const totalFrames = Math.floor(pcmInterleaved.length / ch);
+  if (totalFrames < Math.floor(sr * 0.2)) return null;
+
+  // Stage 1: ITU-R BS.1770 pre-filter high-shelf (+4 dB @ 1681.97 Hz, Q = 0.707175)
+  const shelfFc = Math.min(1681.974450955533, sr * 0.45);
+  const shelfW0 = (2 * Math.PI * shelfFc) / sr;
+  const shelfCos = Math.cos(shelfW0);
+  const shelfSin = Math.sin(shelfW0);
+  const shelfA = Math.pow(10, 4.0 / 40.0);
+  const shelfAlpha = shelfSin / (2 * 0.7071752369554196);
+  const shelfBeta = 2 * Math.sqrt(shelfA) * shelfAlpha;
+  const sa0 = (shelfA + 1) - (shelfA - 1) * shelfCos + shelfBeta;
+  const sb0 = (shelfA * ((shelfA + 1) + (shelfA - 1) * shelfCos + shelfBeta)) / sa0;
+  const sb1 = (-2 * shelfA * ((shelfA - 1) + (shelfA + 1) * shelfCos)) / sa0;
+  const sb2 = (shelfA * ((shelfA + 1) + (shelfA - 1) * shelfCos - shelfBeta)) / sa0;
+  const sa1 = (2 * ((shelfA - 1) - (shelfA + 1) * shelfCos)) / sa0;
+  const sa2 = ((shelfA + 1) - (shelfA - 1) * shelfCos - shelfBeta) / sa0;
+
+  // Stage 2: RLB high-pass (38.135 Hz, Q = 0.500327)
+  const hpW0 = (2 * Math.PI * 38.13547087602444) / sr;
+  const hpCos = Math.cos(hpW0);
+  const hpSin = Math.sin(hpW0);
+  const hpAlpha = hpSin / (2 * 0.5003270373238773);
+  const ha0 = 1 + hpAlpha;
+  const hb0 = ((1 + hpCos) * 0.5) / ha0;
+  const hb1 = -(1 + hpCos) / ha0;
+  const hb2 = ((1 + hpCos) * 0.5) / ha0;
+  const ha1 = (-2 * hpCos) / ha0;
+  const ha2 = (1 - hpAlpha) / ha0;
+
+  // 100 ms sub-blocks -> 400 ms sliding BS.1770 gating blocks (75% overlap)
+  const hopFrames = Math.max(1, Math.round(sr * 0.1));
+  const subEnergies: number[] = [];
+  let truePeak = 0;
+
+  let s1L = 0, s2L = 0, s1R = 0, s2R = 0;
+  let h1L = 0, h2L = 0, h1R = 0, h2R = 0;
+  let accEnergy = 0;
+  let accFrames = 0;
+
+  for (let f = 0; f < totalFrames; f++) {
+    const rawL = pcmInterleaved[f * ch];
+    const rawR = ch > 1 ? pcmInterleaved[f * ch + 1] : rawL;
+    const l = Number.isFinite(rawL) ? rawL : 0;
+    const r = Number.isFinite(rawR) ? rawR : 0;
+    const absMax = Math.max(Math.abs(l), Math.abs(r));
+    if (absMax > truePeak) truePeak = absMax;
+
+    // Shelf L/R (Direct Form II Transposed)
+    const yl1 = sb0 * l + s1L;
+    s1L = sb1 * l - sa1 * yl1 + s2L;
+    s2L = sb2 * l - sa2 * yl1;
+
+    const yr1 = sb0 * r + s1R;
+    s1R = sb1 * r - sa1 * yr1 + s2R;
+    s2R = sb2 * r - sa2 * yr1;
+
+    // RLB HP L/R
+    const yl = hb0 * yl1 + h1L;
+    h1L = hb1 * yl1 - ha1 * yl + h2L;
+    h2L = hb2 * yl1 - ha2 * yl;
+
+    const yr = hb0 * yr1 + h1R;
+    h1R = hb1 * yr1 - ha1 * yr + h2R;
+    h2R = hb2 * yr1 - ha2 * yr;
+
+    // BS.1770 stereo sum of mean-square channels (channel weights G_L = G_R = 1.0)
+    accEnergy += yl * yl + yr * yr;
+    accFrames++;
+
+    if (accFrames >= hopFrames) {
+      subEnergies.push(accEnergy / accFrames);
+      accEnergy = 0;
+      accFrames = 0;
+    }
+  }
+  if (accFrames > hopFrames * 0.4) {
+    subEnergies.push(accEnergy / accFrames);
+  }
+  if (subEnergies.length === 0 || truePeak < 1e-5) return null;
+
+  // Build 400 ms blocks (4 consecutive 100 ms sub-blocks)
+  const blockEnergies: number[] = [];
+  if (subEnergies.length < 4) {
+    const mean = subEnergies.reduce((a, b) => a + b, 0) / subEnergies.length;
+    if (mean > 1e-12) blockEnergies.push(mean);
+  } else {
+    for (let i = 0; i <= subEnergies.length - 4; i++) {
+      const z = (subEnergies[i] + subEnergies[i + 1] + subEnergies[i + 2] + subEnergies[i + 3]) * 0.25;
+      if (z > 1e-12) blockEnergies.push(z);
+    }
+  }
+
+  // Absolute gate (-70 LUFS)
+  const absGated = blockEnergies.filter((z) => -0.691 + 10 * Math.log10(z) > -70);
+  if (absGated.length === 0) return null;
+
+  const ungatedMean = absGated.reduce((a, b) => a + b, 0) / absGated.length;
+  const relThresholdLufs = -0.691 + 10 * Math.log10(ungatedMean) - 10;
+  const relGated = absGated.filter((z) => -0.691 + 10 * Math.log10(z) >= relThresholdLufs);
+  const finalBlocks = relGated.length > 0 ? relGated : absGated;
+  const finalMean = finalBlocks.reduce((a, b) => a + b, 0) / finalBlocks.length;
+  const integratedLufs = -0.691 + 10 * Math.log10(Math.max(finalMean, 1e-12));
+  if (!Number.isFinite(integratedLufs) || integratedLufs <= -70 || integratedLufs >= 10) {
+    return null;
+  }
+
+  // Loudness Range (LRA): 95th - 10th percentile of blocks above (I - 20 LU)
+  const lraCandidates = absGated
+    .map((z) => -0.691 + 10 * Math.log10(z))
+    .filter((lu) => lu >= integratedLufs - 20)
+    .sort((a, b) => a - b);
+  let loudnessRangeLu = 0;
+  if (lraCandidates.length >= 4) {
+    const p10 = lraCandidates[Math.floor(lraCandidates.length * 0.1)];
+    const p95 = lraCandidates[Math.min(lraCandidates.length - 1, Math.floor(lraCandidates.length * 0.95))];
+    loudnessRangeLu = Math.max(0, Math.min(30, p95 - p10));
+  }
+
+  return {
+    integratedLufs: Math.round(integratedLufs * 100) / 100,
+    loudnessRangeLu: Math.round(loudnessRangeLu * 100) / 100,
+    truePeakLinear: Math.round(Math.min(4.0, Math.max(0.0001, truePeak)) * 10000) / 10000,
+  };
+}
+
+export function measureAudioBufferLoudnessBs1770(
+  buffer: AudioBuffer
+): { integratedLufs: number; loudnessRangeLu: number; truePeakLinear: number } | null {
+  if (!buffer || buffer.length === 0 || buffer.numberOfChannels === 0) return null;
+  const sr = buffer.sampleRate || 48000;
+  const ch = Math.min(2, buffer.numberOfChannels);
+  const left = buffer.getChannelData(0);
+  const right = ch > 1 ? buffer.getChannelData(1) : left;
+
+  // Sample up to 3 representative body slices (total <= 30s) for sub-5ms probing on long tracks
+  const maxFramesTotal = Math.min(buffer.length, Math.floor(sr * 30));
+  const interleaved = new Float32Array(maxFramesTotal * 2);
+  if (buffer.length <= maxFramesTotal) {
+    for (let i = 0; i < buffer.length; i++) {
+      interleaved[i * 2] = left[i];
+      interleaved[i * 2 + 1] = right[i];
+    }
+  } else {
+    const sliceLen = Math.floor(maxFramesTotal / 3);
+    const starts = [
+      Math.floor(buffer.length * 0.15),
+      Math.floor(buffer.length * 0.45),
+      Math.floor(buffer.length * 0.72),
+    ];
+    let outIdx = 0;
+    for (const start of starts) {
+      const end = Math.min(buffer.length, start + sliceLen);
+      for (let i = start; i < end && outIdx + 1 < interleaved.length; i++) {
+        interleaved[outIdx++] = left[i];
+        interleaved[outIdx++] = right[i];
+      }
+    }
+  }
+  return measurePcmLoudnessBs1770(interleaved, sr, 2);
+}
+
+/**
+ * Bidirectional `-16.0 LUFS` perceived loudness solver (`[-14.0 dB, +12.0 dB]`) with:
+ * - LRA dynamic-contour term (`I + 0.25 * max(0, lra - 8)`)
+ * - `+4.0 dB` transient limiter headroom (`maxLinear = 1.585 / peak`, caught by the `0.98` soft-knee tanh limiter)
+ * - `±1.5 LU` song-to-song continuity anchor (`1.0 LU` max drift per track toward target)
+ */
+export function resolveMatchedDeckLoudness(
+  track: Track | null | undefined,
+  prevEffectiveLufs: number | null | undefined,
+  mode: ReplayGainMode,
+  eqSettings?: (Partial<EqSettings> & { loudnessOffsetDb?: number }) | null,
+  measuredOverride?: Partial<MeasuredTrackLoudness> | null
+): MatchedDeckLoudnessResult {
+  const rawOffset = eqSettings?.loudnessOffsetDb;
+  const offsetDb =
+    typeof rawOffset === "number" && Number.isFinite(rawOffset)
+      ? Math.max(-6, Math.min(6, rawOffset))
+      : 0;
+  const baseTargetLufs = MATCHED_LOUDNESS_TARGET_LUFS + offsetDb;
+
+  if (!track || mode === "off") {
+    return {
+      mode,
+      appliedDb: 0,
+      linearGain: 1,
+      targetLufs: baseTargetLufs,
+      perceivedLufs: null,
+      effectiveLufs: null,
+      peak: null,
+      loudnessRangeLu: null,
+      clippingPrevented: false,
+      continuityClamped: false,
+      source: "none",
+    };
+  }
+
+  const trackDb = finiteNumber(track.replayGainTrackDb);
+  const albumDb = finiteNumber(track.replayGainAlbumDb);
+  const trackPeak = finitePositive(track.replayGainTrackPeak);
+  const albumPeak = finitePositive(track.replayGainAlbumPeak);
+
+  let rgDb: number | null = null;
+  let rgPeak: number | null = null;
+  let tagSource: "track_tag" | "album_tag" | null = null;
+
+  if (mode === "track") {
+    if (trackDb !== null) {
+      rgDb = trackDb;
+      tagSource = "track_tag";
+    } else if (albumDb !== null) {
+      rgDb = albumDb;
+      tagSource = "album_tag";
+    }
+    rgPeak = trackPeak ?? albumPeak;
+  } else {
+    if (albumDb !== null) {
+      rgDb = albumDb;
+      tagSource = "album_tag";
+    } else if (trackDb !== null) {
+      rgDb = trackDb;
+      tagSource = "track_tag";
+    }
+    rgPeak = albumPeak ?? trackPeak;
+  }
+
+  const cached = track.id ? getCachedUntaggedTrackGain(track.id) : null;
+  const overrideLufs =
+    typeof measuredOverride?.integratedLufs === "number" &&
+    Number.isFinite(measuredOverride.integratedLufs) &&
+    measuredOverride.integratedLufs > -70 &&
+    measuredOverride.integratedLufs < 10
+      ? measuredOverride.integratedLufs
+      : null;
+  const cachedLufs =
+    cached &&
+    Number.isFinite(cached.estimatedLufs) &&
+    cached.estimatedLufs > -70 &&
+    cached.estimatedLufs < 10
+      ? cached.estimatedLufs
+      : null;
+
+  let integratedLufs: number | null = null;
+  let lra = 0;
+  let peak: number | null = rgPeak;
+  let source: MatchedDeckLoudnessResult["source"] = "none";
+
+  if (rgDb !== null && tagSource !== null) {
+    // Convert ReplayGain 2.0 (-18.0 LUFS ref) to unified integrated LUFS scale
+    integratedLufs = -18.0 - rgDb;
+    lra =
+      finiteNumber(measuredOverride?.loudnessRangeLu) ??
+      finiteNumber(cached?.loudnessRangeLu) ??
+      0;
+    peak =
+      rgPeak ??
+      finitePositive(measuredOverride?.truePeakLinear) ??
+      finitePositive(cached?.truePeakLinear);
+    source = tagSource;
+  } else if (overrideLufs !== null) {
+    integratedLufs = overrideLufs;
+    lra = finiteNumber(measuredOverride?.loudnessRangeLu) ?? 0;
+    peak = finitePositive(measuredOverride?.truePeakLinear);
+    source = measuredOverride?.source ?? "companion";
+  } else if (cachedLufs !== null) {
+    integratedLufs = cachedLufs;
+    lra = finiteNumber(cached?.loudnessRangeLu) ?? 0;
+    peak = finitePositive(cached?.truePeakLinear);
+    source = cached?.source === "companion" ? "companion" : cached?.source === "probe" ? "probe" : "cache";
+  } else {
+    // Cold fallback: neither tag, Companion, nor PCM pre-probe available yet -> gentle -3.0 dB trim
+    const appliedDb = Math.max(
+      MATCHED_LOUDNESS_MIN_GAIN_DB,
+      Math.min(MATCHED_LOUDNESS_MAX_GAIN_DB, MATCHED_LOUDNESS_COLD_FALLBACK_DB + offsetDb)
+    );
+    return {
+      mode,
+      appliedDb,
+      linearGain: Math.pow(10, appliedDb / 20),
+      targetLufs: baseTargetLufs,
+      perceivedLufs: null,
+      effectiveLufs: null,
+      peak: null,
+      loudnessRangeLu: null,
+      clippingPrevented: false,
+      continuityClamped: false,
+      source: "cold_fallback",
+    };
+  }
+
+  const safeLra = Number.isFinite(lra) && lra > 0 ? lra : 0;
+  const perceivedLufs = integratedLufs + 0.25 * Math.max(0, safeLra - 8);
+
+  let desiredTargetLufs = baseTargetLufs;
+  let continuityClamped = false;
+  if (typeof prevEffectiveLufs === "number" && Number.isFinite(prevEffectiveLufs)) {
+    const drift = baseTargetLufs - prevEffectiveLufs;
+    const clampedDrift = Math.max(
+      -MATCHED_LOUDNESS_ANCHOR_DRIFT_PER_TRACK_LU,
+      Math.min(MATCHED_LOUDNESS_ANCHOR_DRIFT_PER_TRACK_LU, drift)
+    );
+    const anchored = prevEffectiveLufs + clampedDrift;
+    desiredTargetLufs = Math.max(
+      prevEffectiveLufs - MATCHED_LOUDNESS_CONTINUITY_MAX_JUMP_LU,
+      Math.min(prevEffectiveLufs + MATCHED_LOUDNESS_CONTINUITY_MAX_JUMP_LU, anchored)
+    );
+    continuityClamped = Math.abs(desiredTargetLufs - baseTargetLufs) > 1e-4;
+  }
+
+  const desiredGainDb = desiredTargetLufs - perceivedLufs;
+  let appliedDb = Math.max(
+    MATCHED_LOUDNESS_MIN_GAIN_DB,
+    Math.min(MATCHED_LOUDNESS_MAX_GAIN_DB, desiredGainDb)
+  );
+  let linearGain = Math.pow(10, appliedDb / 20);
+  let clippingPrevented = false;
+
+  if (peak !== null && peak > 0) {
+    const transientHeadroomLinear = Math.pow(10, MATCHED_LOUDNESS_TRANSIENT_HEADROOM_DB / 20);
+    const maxLinear = transientHeadroomLinear / peak;
+    if (linearGain > maxLinear) {
+      linearGain = maxLinear;
+      appliedDb = Math.max(
+        MATCHED_LOUDNESS_MIN_GAIN_DB,
+        Math.min(MATCHED_LOUDNESS_MAX_GAIN_DB, 20 * Math.log10(Math.max(linearGain, 1e-6)))
+      );
+      linearGain = Math.pow(10, appliedDb / 20);
+      clippingPrevented = true;
+    }
+  }
+
+  const effectiveLufs = perceivedLufs + appliedDb;
+  return {
+    mode,
+    appliedDb,
+    linearGain,
+    targetLufs: desiredTargetLufs,
+    perceivedLufs,
+    effectiveLufs,
+    peak,
+    loudnessRangeLu: safeLra > 0 ? safeLra : null,
+    clippingPrevented,
+    continuityClamped,
+    source,
+  };
+}
+
 export function computeAutoMixPlan(
   mode: TransitionMode,
   outgoingBpm?: number,
@@ -546,6 +1755,7 @@ export type EngineListener = (state: {
   isTransitioning: boolean;
   activeDeck: "A" | "B";
   autoMixStatus: AutoMixTelemetry | null;
+  nextMyxerPreview?: MyxerPreviewBadge | null;
   dspSnapshot?: DspTelemetrySnapshot;
 }) => void;
 
@@ -615,6 +1825,19 @@ export class DualDeckAudioEngine {
   private seekCrossfadeTimer: number | null = null;
   private seekCrossfadeActive = false;
   private audioOutputDeviceId = "";
+  private outputDeviceListeners = new Set<(deviceId: string) => void>();
+  private sweetFadeCache = new Map<string, SweetFadeEnvelope>();
+  private sweetFadeInFlight = new Set<string>();
+  private untaggedNormalizer = new UntaggedLoudnessNormalizer(48000);
+  private untaggedLoudnessGain: GainNode | null = null;
+  private loudnessOffsetDb = loadSavedLoudnessOffsetDb();
+  private lastEffectiveLufs: number | null = null;
+  private deckEffectiveLufs: Record<"A" | "B", number | null> = { A: null, B: null };
+  private loudnessProbeInFlight = new Set<string>();
+  private measuredLoudnessMem = new Map<string, MeasuredTrackLoudness>();
+  private companionLoudnessProvider:
+    | (() => { companionBase: string; headers: Record<string, string> } | null)
+    | null = null;
   private volume = 0.82;
   private playbackSpeed = 1.0;
   private currentTrack: Track | null = null;
@@ -630,8 +1853,38 @@ export class DualDeckAudioEngine {
   private audioCtx: AudioContext | null = null;
   private deckAGain: GainNode | null = null;
   private deckBGain: GainNode | null = null;
-  private deckAFilter: BiquadFilterNode | null = null;
-  private deckBFilter: BiquadFilterNode | null = null;
+  // Symmetric fixed-type HPF + LPF per deck (never mutate .type -> identical A->B & B->A response)
+  private deckAHp: BiquadFilterNode | null = null;
+  private deckALp: BiquadFilterNode | null = null;
+  private deckBHp: BiquadFilterNode | null = null;
+  private deckBLp: BiquadFilterNode | null = null;
+  // Locked per-deck loudness gain (computed once per track load/standby probe; never mutated per crossfade tick)
+  private deckLockedGain: Record<"A" | "B", number> = { A: 1.0, B: 1.0 };
+  // Gamify Myxer (AutoMix v2): per-deck 3-band isolator EQ & shared tempo-synced Echo-Out bus
+  private deckALow: BiquadFilterNode | null = null;
+  private deckAMid: BiquadFilterNode | null = null;
+  private deckAHigh: BiquadFilterNode | null = null;
+  private deckBLow: BiquadFilterNode | null = null;
+  private deckBMid: BiquadFilterNode | null = null;
+  private deckBHigh: BiquadFilterNode | null = null;
+  private deckAEchoSend: GainNode | null = null;
+  private deckBEchoSend: GainNode | null = null;
+  private echoFeedbackGain: GainNode | null = null;
+  private myxerPreset: MyxerStylePreset = loadSavedMyxerPreset();
+  private myxerTuning: MyxerTuning = loadSavedMyxerTuning();
+  private gamifyMixPlusEnabled: boolean = isGamifyMixPlusEnabled();
+  private shuffleEnabled = false;
+  private nextMyxerPlan: MyxerTransitionPlan | null = null;
+  private myxerProbeInFlight = new Set<string>();
+  private myxerOutroBuffers = new Map<string, AudioBuffer>();
+  private myxerLoopSource: AudioBufferSourceNode | null = null;
+  private myxerLoopGain: GainNode | null = null;
+  private myxerLiveTrackId: string | null = null;
+  private myxerBodyRmsDb: number | null = null;
+  private myxerBodyRmsSamples = 0;
+  private myxerRampDownSinceMs: number | null = null;
+  private myxerTimeDomainBuf: Float32Array<ArrayBuffer> | null = null;
+  private postMixTempoTimer: number | null = null;
   private vocalStage: VocalAttenuationStage | null = null;
   private preampNode: GainNode | null = null;
   private eqNodes: BiquadFilterNode[] = [];
@@ -848,16 +2101,25 @@ export class DualDeckAudioEngine {
 
       const gainA = ctx.createGain();
       const gainB = ctx.createGain();
-      const filterA = ctx.createBiquadFilter();
-      const filterB = ctx.createBiquadFilter();
-      // Keep neutral filters as transparent highpass (20Hz) / lowpass (20kHz) with Q=0.707
-      // instead of switching .type live from "allpass" (which resets IIR state and causes sub-bass thumps).
-      filterA.type = "highpass";
-      filterA.frequency.value = 20;
-      filterA.Q.value = 0.707;
-      filterB.type = "lowpass";
-      filterB.frequency.value = 20000;
-      filterB.Q.value = 0.707;
+      // Symmetric fixed-type HPF (idle 10 Hz) + LPF (idle 22 kHz) per deck.
+      // Create deckAHp [0] and deckBLp [1] first to preserve mock.biquads[0..1] test ordering.
+      const deckAHp = ctx.createBiquadFilter();
+      deckAHp.type = "highpass";
+      deckAHp.frequency.value = 10;
+      deckAHp.Q.value = 0.707;
+      const deckBLp = ctx.createBiquadFilter();
+      deckBLp.type = "lowpass";
+      deckBLp.frequency.value = 22000;
+      deckBLp.Q.value = 0.707;
+
+      const deckALp = ctx.createBiquadFilter();
+      deckALp.type = "lowpass";
+      deckALp.frequency.value = 22000;
+      deckALp.Q.value = 0.707;
+      const deckBHp = ctx.createBiquadFilter();
+      deckBHp.type = "highpass";
+      deckBHp.frequency.value = 10;
+      deckBHp.Q.value = 0.707;
 
       const preamp = ctx.createGain();
 
@@ -877,8 +2139,82 @@ export class DualDeckAudioEngine {
         preset: this.karaokeSettings.preset,
       });
 
-      sourceA.connect(filterA).connect(gainA).connect(vocalStage.input);
-      sourceB.connect(filterB).connect(gainB).connect(vocalStage.input);
+      const makeIsoBand = (type: BiquadFilterType, freq: number, q = 0.9) => {
+        const node = ctx.createBiquadFilter();
+        node.type = type;
+        node.frequency.value = freq;
+        node.Q.value = q;
+        node.gain.value = 0;
+        return node;
+      };
+      const deckALow = makeIsoBand("lowshelf", 160, 0.707);
+      const deckAMid = makeIsoBand("peaking", 1400, 0.9);
+      const deckAHigh = makeIsoBand("highshelf", 4000, 0.707);
+      const deckBLow = makeIsoBand("lowshelf", 160, 0.707);
+      const deckBMid = makeIsoBand("peaking", 1400, 0.9);
+      const deckBHigh = makeIsoBand("highshelf", 4000, 0.707);
+
+      sourceA
+        .connect(deckAHp)
+        .connect(deckALp)
+        .connect(deckALow)
+        .connect(deckAMid)
+        .connect(deckAHigh)
+        .connect(gainA)
+        .connect(vocalStage.input);
+      sourceB
+        .connect(deckBHp)
+        .connect(deckBLp)
+        .connect(deckBLow)
+        .connect(deckBMid)
+        .connect(deckBHigh)
+        .connect(gainB)
+        .connect(vocalStage.input);
+
+      // Shared tempo-synced Echo-Out delay send for Gamify Myxer (silent when sends = 0)
+      if (!IS_GAMIFY_LITE && typeof ctx.createDelay === "function") {
+        const sendA = ctx.createGain();
+        const sendB = ctx.createGain();
+        sendA.gain.value = 0;
+        sendB.gain.value = 0;
+        const delay = ctx.createDelay(1.0);
+        delay.delayTime.value = 0.25;
+        const echoHp = ctx.createBiquadFilter();
+        echoHp.type = "highpass";
+        echoHp.frequency.value = 320;
+        const fb = ctx.createGain();
+        fb.gain.value = 0;
+        const wet = ctx.createGain();
+        wet.gain.value = 0.32;
+
+        // Pre-fader send (tapped before deckAGain/deckBGain) so fading out dry deck
+        // still feeds a lush, uninterrupted tempo-synced echo tail.
+        deckAHigh.connect(sendA);
+        deckBHigh.connect(sendB);
+        sendA.connect(delay);
+        sendB.connect(delay);
+        delay.connect(echoHp);
+        echoHp.connect(fb);
+        fb.connect(delay);
+        echoHp.connect(wet);
+        wet.connect(vocalStage.input);
+
+        this.deckAEchoSend = sendA;
+        this.deckBEchoSend = sendB;
+        this.echoFeedbackGain = fb;
+      }
+
+      this.deckAHp = deckAHp;
+      this.deckALp = deckALp;
+      this.deckBHp = deckBHp;
+      this.deckBLp = deckBLp;
+      this.deckALow = deckALow;
+      this.deckAMid = deckAMid;
+      this.deckAHigh = deckAHigh;
+      this.deckBLow = deckBLow;
+      this.deckBMid = deckBMid;
+      this.deckBHigh = deckBHigh;
+
       vocalStage.output.connect(preamp);
 
       let prev: AudioNode = preamp;
@@ -948,6 +2284,28 @@ export class DualDeckAudioEngine {
         this.analyserBuffer = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
       }
 
+      if (!IS_GAMIFY_LITE) {
+        const untaggedGain = ctx.createGain();
+        untaggedGain.gain.value = 1.0;
+        prev.connect(untaggedGain);
+        prev = untaggedGain;
+        this.untaggedLoudnessGain = untaggedGain;
+
+        if (typeof ctx.createWaveShaper === "function") {
+          // 0.5x (-6 dB) pre-scale into 2x-scaled soft-knee curve:
+          // 100% bit-linear (1.000x) for |y| <= 0.98 with zero pumping,
+          // and smooth asymptotic true-peak rounding up to +6 dB (2.0x) headroom.
+          const limiterPreScale = ctx.createGain();
+          limiterPreScale.gain.value = 0.5;
+          const limiter = ctx.createWaveShaper();
+          limiter.curve = buildSoftKneeLimiterCurve(8192, 2.0);
+          limiter.oversample = "2x";
+          prev.connect(limiterPreScale);
+          limiterPreScale.connect(limiter);
+          prev = limiter;
+        }
+      }
+
       const masterGain = ctx.createGain();
       masterGain.gain.value = this.getPerceptualGain();
       const playPauseFadeGain = ctx.createGain();
@@ -958,10 +2316,9 @@ export class DualDeckAudioEngine {
       playPauseFadeGain.connect(ctx.destination);
 
       this.audioCtx = ctx;
+      this.untaggedNormalizer.setSampleRate(ctx.sampleRate || 48000);
       this.deckAGain = gainA;
       this.deckBGain = gainB;
-      this.deckAFilter = filterA;
-      this.deckBFilter = filterB;
       this.vocalStage = vocalStage;
       this.preampNode = preamp;
       this.eqNodes = filters;
@@ -1064,29 +2421,118 @@ export class DualDeckAudioEngine {
     return fb;
   }
 
-  private applyReplayGainToDecks() {
-    const rgA = computeReplayGain(this.deckATrack, this.eqSettings.replayGain);
-    const rgB = computeReplayGain(this.deckBTrack, this.eqSettings.replayGain);
+  getLoudnessOffsetDb(): number {
+    return this.loudnessOffsetDb;
+  }
 
-    if (this.deckAGain) {
-      this.deckAGain.gain.value = rgA.linearGain * this.deckAFade;
+  setLoudnessOffsetDb(db: number): void {
+    const next = saveLoudnessOffsetDb(db);
+    if (Math.abs(next - this.loudnessOffsetDb) < 1e-4) return;
+    this.loudnessOffsetDb = next;
+    this.applyReplayGainToDecks();
+    this.emitDsp();
+  }
+
+  private resolveDeckGainForPlayback(
+    track: Track | null | undefined,
+    deck: "A" | "B",
+    prevEffectiveLufs?: number | null
+  ): { appliedDb: number; linearGain: number; clippingPrevented: boolean; effectiveLufs: number | null } {
+    const mode = this.eqSettings.replayGain;
+    if (!track || mode === "off") {
+      this.deckEffectiveLufs[deck] = null;
+      return { appliedDb: 0, linearGain: 1, clippingPrevented: false, effectiveLufs: null };
     }
-    if (this.deckBGain) {
-      this.deckBGain.gain.value = rgB.linearGain * this.deckBFade;
+
+    const rawRg = computeReplayGain(track, mode);
+    if (IS_GAMIFY_LITE) {
+      const eff = rawRg.source !== "none" ? -18.0 : null;
+      this.deckEffectiveLufs[deck] = eff;
+      return {
+        appliedDb: rawRg.appliedDb,
+        linearGain: rawRg.linearGain,
+        clippingPrevented: rawRg.clippingPrevented,
+        effectiveLufs: eff,
+      };
+    }
+
+    const measured = track.id ? this.measuredLoudnessMem.get(track.id) ?? null : null;
+    const resolved = resolveMatchedDeckLoudness(
+      track,
+      prevEffectiveLufs,
+      mode,
+      { ...this.eqSettings, loudnessOffsetDb: this.loudnessOffsetDb },
+      measured
+    );
+    this.deckEffectiveLufs[deck] = resolved.effectiveLufs;
+    return {
+      appliedDb: resolved.appliedDb,
+      linearGain: resolved.linearGain,
+      clippingPrevented: resolved.clippingPrevented,
+      effectiveLufs: resolved.effectiveLufs,
+    };
+  }
+
+  private applyReplayGainToDecks(onlyStandby = false) {
+    const activeDeck = this.activeDeck;
+    const standbyDeck: "A" | "B" = activeDeck === "A" ? "B" : "A";
+    const activeTrack = activeDeck === "A" ? this.deckATrack : this.deckBTrack;
+    const standbyTrack = standbyDeck === "A" ? this.deckATrack : this.deckBTrack;
+
+    const activeRes = this.resolveDeckGainForPlayback(
+      activeTrack,
+      activeDeck,
+      this.lastEffectiveLufs
+    );
+    const standbyAnchor = activeRes.effectiveLufs ?? this.lastEffectiveLufs;
+    const standbyRes = this.resolveDeckGainForPlayback(standbyTrack, standbyDeck, standbyAnchor);
+
+    const rgA = activeDeck === "A" ? activeRes : standbyRes;
+    const rgB = activeDeck === "B" ? activeRes : standbyRes;
+    const updateA = !onlyStandby || activeDeck !== "A";
+    const updateB = !onlyStandby || activeDeck !== "B";
+
+    if (updateA) {
+      this.deckLockedGain.A = rgA.linearGain;
+    }
+    if (updateB) {
+      this.deckLockedGain.B = rgB.linearGain;
+    }
+
+    if (this.deckAGain && updateA) {
+      const targetA = this.deckLockedGain.A * this.deckAFade;
+      if (this.audioCtx && typeof this.deckAGain.gain.cancelScheduledValues === "function") {
+        try {
+          this.deckAGain.gain.cancelScheduledValues(this.audioCtx.currentTime);
+        } catch {
+          // ignore
+        }
+      }
+      this.deckAGain.gain.value = targetA;
+    }
+    if (this.deckBGain && updateB) {
+      const targetB = this.deckLockedGain.B * this.deckBFade;
+      if (this.audioCtx && typeof this.deckBGain.gain.cancelScheduledValues === "function") {
+        try {
+          this.deckBGain.gain.cancelScheduledValues(this.audioCtx.currentTime);
+        } catch {
+          // ignore
+        }
+      }
+      this.deckBGain.gain.value = targetB;
+    }
+    // Keep shared post-mix untaggedLoudnessGain fixed at unity 1.0 (zero mid-song/crossfade slewing)
+    if (this.untaggedLoudnessGain) {
+      this.untaggedLoudnessGain.gain.value = 1.0;
     }
     if (this.usingFallbackDeck && this.fallbackDeck) {
-      const activeRg = computeReplayGain(this.currentTrack, this.eqSettings.replayGain);
-      const scaledVol = this.getPerceptualGain() * Math.min(1, activeRg.linearGain);
+      const scaledVol = this.getPerceptualGain() * Math.min(1, activeRes.linearGain);
       this.fallbackDeck.volume = Math.max(0, Math.min(1, scaledVol));
     }
   }
 
   private getDeckFade(deck: "A" | "B"): number {
     return deck === "A" ? this.deckAFade : this.deckBFade;
-  }
-
-  private isDeckSilent(deck: "A" | "B"): boolean {
-    return !this.isPlaying || this.getDeckFade(deck) <= 0.001;
   }
 
   private setAudioParamSmooth(
@@ -1131,33 +2577,6 @@ export class DualDeckAudioEngine {
       return;
     }
     this.setAudioParamSmooth(filter.frequency, safeFreq, 0.015);
-  }
-
-  private configureDeckFilterSafe(
-    deck: "A" | "B",
-    filter: BiquadFilterNode | null,
-    desiredType: BiquadFilterType,
-    freqHz: number,
-    q = 0.707
-  ): void {
-    if (!filter) return;
-    const silent = this.isDeckSilent(deck);
-    if (filter.type !== desiredType && silent) {
-      filter.type = desiredType;
-      filter.Q.value = q;
-      this.setFilterFrequencySmooth(filter, freqHz, true);
-      return;
-    }
-    // Never switch BiquadFilterNode.type while audio is passing through (resets IIR state -> sub-bass thump).
-    const targetFreq =
-      filter.type === desiredType
-        ? freqHz
-        : filter.type === "highpass"
-          ? 20
-          : filter.type === "lowpass"
-            ? 20000
-            : freqHz;
-    this.setFilterFrequencySmooth(filter, targetFreq, silent);
   }
 
   private silenceNonActiveDecks(keepDeck: "A" | "B" | "fallback" | "none"): void {
@@ -1243,49 +2662,79 @@ export class DualDeckAudioEngine {
     }, 20);
   }
 
+  private latchLastEffectiveLufs(eff: number | null | undefined): void {
+    if (typeof eff !== "number" || !Number.isFinite(eff)) return;
+    const target = MATCHED_LOUDNESS_TARGET_LUFS + this.loudnessOffsetDb;
+    // Prevent a single quiet peak-capped outlier track from poisoning subsequent songs
+    this.lastEffectiveLufs = Math.max(target - 1.5, Math.min(target + 1.5, eff));
+  }
+
+  private getDeckHp(deck: "A" | "B"): BiquadFilterNode | null {
+    return deck === "A" ? this.deckAHp : this.deckBHp;
+  }
+
+  private getDeckLp(deck: "A" | "B"): BiquadFilterNode | null {
+    return deck === "A" ? this.deckALp : this.deckBLp;
+  }
+
+  private assertDeckNeutral(deck: "A" | "B", allowAllpassWhenSilent = false): void {
+    const cancelAndSet = (param: AudioParam | undefined | null, value: number) => {
+      if (!param) return;
+      if (this.audioCtx && typeof param.cancelScheduledValues === "function") {
+        try {
+          param.cancelScheduledValues(this.audioCtx.currentTime);
+        } catch {
+          // ignore
+        }
+      }
+      param.value = value;
+    };
+    const hp = this.getDeckHp(deck);
+    const lp = this.getDeckLp(deck);
+    const silent = !this.isPlaying || this.getDeckFade(deck) <= 0.001;
+    if (hp) {
+      if (allowAllpassWhenSilent && silent) {
+        hp.type = "allpass";
+        cancelAndSet(hp.frequency, 20000);
+      } else {
+        if (hp.type !== "highpass" && silent) hp.type = "highpass";
+        cancelAndSet(hp.frequency, 10);
+      }
+    }
+    if (lp) {
+      if (allowAllpassWhenSilent && silent) {
+        lp.type = "allpass";
+        cancelAndSet(lp.frequency, 20000);
+      } else {
+        if (lp.type !== "lowpass" && silent) lp.type = "lowpass";
+        cancelAndSet(lp.frequency, 22000);
+      }
+    }
+    cancelAndSet((deck === "A" ? this.deckALow : this.deckBLow)?.gain, 0);
+    cancelAndSet((deck === "A" ? this.deckAMid : this.deckBMid)?.gain, 0);
+    cancelAndSet((deck === "A" ? this.deckAHigh : this.deckBHigh)?.gain, 0);
+    cancelAndSet((deck === "A" ? this.deckAEchoSend : this.deckBEchoSend)?.gain, 0);
+  }
+
   private setDeckCrossfadeGain(deck: "A" | "B", fade: number) {
     const clamped = Math.max(0, Math.min(1, fade));
     if (deck === "A") {
       this.deckAFade = clamped;
       if (this.deckAGain) {
-        const rg = computeReplayGain(this.deckATrack, this.eqSettings.replayGain);
-        this.setAudioParamSmooth(this.deckAGain.gain, rg.linearGain * clamped, 0.006);
+        // Use locked per-deck loudness gain — never re-resolve or mutate LUFS mid-crossfade
+        this.setAudioParamSmooth(this.deckAGain.gain, this.deckLockedGain.A * clamped, 0.006);
       }
     } else {
       this.deckBFade = clamped;
       if (this.deckBGain) {
-        const rg = computeReplayGain(this.deckBTrack, this.eqSettings.replayGain);
-        this.setAudioParamSmooth(this.deckBGain.gain, rg.linearGain * clamped, 0.006);
+        this.setAudioParamSmooth(this.deckBGain.gain, this.deckLockedGain.B * clamped, 0.006);
       }
     }
   }
 
-  private resetSingleDeckFilter(
-    deck: "A" | "B",
-    filter: BiquadFilterNode | null,
-    allowAllpassWhenSilent = false
-  ) {
-    if (!filter) return;
-    const silent = this.isDeckSilent(deck);
-    if (allowAllpassWhenSilent && silent) {
-      filter.type = "allpass";
-      this.setFilterFrequencySmooth(filter, 20000, true);
-      return;
-    }
-    if (filter.type === "highpass") {
-      this.setFilterFrequencySmooth(filter, 20, silent);
-    } else if (filter.type === "lowpass") {
-      this.setFilterFrequencySmooth(filter, 20000, silent);
-    } else if (silent) {
-      filter.type = deck === this.activeDeck ? "highpass" : "lowpass";
-      filter.Q.value = 0.707;
-      this.setFilterFrequencySmooth(filter, filter.type === "highpass" ? 20 : 20000, true);
-    }
-  }
-
   private resetDeckFilters(allowAllpassWhenSilent = false) {
-    this.resetSingleDeckFilter("A", this.deckAFilter, allowAllpassWhenSilent);
-    this.resetSingleDeckFilter("B", this.deckBFilter, allowAllpassWhenSilent);
+    this.assertDeckNeutral("A", allowAllpassWhenSilent);
+    this.assertDeckNeutral("B", allowAllpassWhenSilent);
     this.deckAFade = 1.0;
     this.deckBFade = 1.0;
     this.applyReplayGainToDecks();
@@ -1351,9 +2800,10 @@ export class DualDeckAudioEngine {
       const activeDeckId = this.activeDeck;
       const gainNode = activeDeckId === "A" ? this.deckAGain : this.deckBGain;
       if (gainNode) {
-        const rg = computeReplayGain(
+        const rg = this.resolveDeckGainForPlayback(
           activeDeckId === "A" ? this.deckATrack : this.deckBTrack,
-          this.eqSettings.replayGain
+          activeDeckId,
+          this.lastEffectiveLufs
         );
         const nominalGain = rg.linearGain * (this.getDeckFade(activeDeckId) || 1.0);
         this.setAudioParamSmooth(gainNode.gain, nominalGain, 0.028);
@@ -1455,6 +2905,8 @@ export class DualDeckAudioEngine {
 
   private cancelActiveTransition(resetStandbyTime = false): boolean {
     this.clearFadeTimer();
+    this.clearPostMixTempoTimer();
+    this.resetMyxerDspState();
     this.standbyCorsFailed = false;
     const hadTransition =
       this.isTransitioning ||
@@ -1483,7 +2935,8 @@ export class DualDeckAudioEngine {
         active.volume = this.getDeckNominalVolume();
         this.setElementPlaybackRate(active, this.playbackSpeed);
         this.setDeckCrossfadeGain(activeDeckId, 1.0);
-        this.resetSingleDeckFilter(activeDeckId, this.getActiveFilter(), false);
+        this.assertDeckNeutral("A");
+        this.assertDeckNeutral("B");
       }
     } else {
       this.silenceNonActiveDecks("fallback");
@@ -1509,6 +2962,21 @@ export class DualDeckAudioEngine {
     } catch {
       // Ignore in environments where defaultPlaybackRate is read-only
     }
+    try {
+      const pitchEl = el as HTMLAudioElement & {
+        preservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+        mozPreservesPitch?: boolean;
+      };
+      if ("preservesPitch" in pitchEl && pitchEl.preservesPitch !== true) {
+        pitchEl.preservesPitch = true;
+      }
+      if ("webkitPreservesPitch" in pitchEl && pitchEl.webkitPreservesPitch !== true) {
+        pitchEl.webkitPreservesPitch = true;
+      }
+    } catch {
+      // ignore
+    }
     if (Math.abs(el.playbackRate - safeRate) > 1e-4) {
       el.playbackRate = safeRate;
     }
@@ -1530,13 +2998,28 @@ export class DualDeckAudioEngine {
 
     if (isParametric) {
       const pBands = this.eqSettings.parametricBands!;
+      const sr =
+        this.audioCtx && Number.isFinite(this.audioCtx.sampleRate) && this.audioCtx.sampleRate > 0
+          ? Math.max(8000, this.audioCtx.sampleRate)
+          : 48000;
+      const maxNyquistFreq = Math.max(20, sr * 0.49);
       this.eqNodes.forEach((node, idx) => {
         const pb = pBands[idx];
         if (active && pb && pb.enabled) {
-          node.type = pb.type;
-          node.frequency.value = Math.max(20, Math.min(20000, pb.frequency));
-          node.Q.value = Math.max(0.1, Math.min(18, pb.q));
-          node.gain.value = Math.max(-24, Math.min(24, pb.gainDb));
+          const filterType: ParametricFilterType = normalizeWebAudioBiquadType(pb.type);
+          const isGainlessFilter =
+            filterType === "highpass" || filterType === "lowpass" || filterType === "notch";
+          const safeFreq = Number.isFinite(pb.frequency)
+            ? Math.max(20, Math.min(maxNyquistFreq, pb.frequency))
+            : 1000;
+          const safeQ = Number.isFinite(pb.q) ? Math.max(0.05, Math.min(18, pb.q)) : 0.707;
+          const safeGain = Number.isFinite(pb.gainDb)
+            ? Math.max(-24, Math.min(24, pb.gainDb))
+            : 0;
+          node.type = filterType as BiquadFilterType;
+          node.frequency.value = safeFreq;
+          node.Q.value = safeQ;
+          node.gain.value = isGainlessFilter ? 0 : safeGain;
         } else {
           node.type = "peaking";
           node.gain.value = 0;
@@ -1664,12 +3147,79 @@ export class DualDeckAudioEngine {
     }
     this.applyEqToNodes();
     this.applyReplayGainToDecks();
-    this.nativeAudio.setEq(this.eqSettings);
+    this.syncUntaggedLoudnessState();
+    this.syncNativeEqSettings();
     this.nativeAudio.setSpeed(this.playbackSpeed);
+    if (!IS_GAMIFY_LITE) {
+      syncBoundOutputDspForEq(this.eqSettings);
+    }
     if (isAndroidTauriRuntime()) {
       this.syncAndroidDsp(this.currentTrack);
     }
     this.emitDsp();
+  }
+
+  /**
+   * Sends full 6-filter Parametric EQ (`peaking | lowshelf | highshelf | highpass | lowpass | notch`),
+   * 10-band Graphic EQ, Preamp, Crossfeed, Stereo Balance, Mono Downmix, and ReplayGain to Native Rust (`emify-audio`).
+   */
+  private syncNativeEqSettings(): void {
+    if (!this.nativeAudio.isAvailable()) return;
+    const api = getNativeBridge().audioEngine;
+    if (!api) return;
+
+    const pBands = Array.isArray(this.eqSettings.parametricBands)
+      ? this.eqSettings.parametricBands.slice(0, 16).map((b, idx) => ({
+          id: typeof b?.id === "string" && b.id.length > 0 ? b.id : `p-${idx + 1}`,
+          enabled: Boolean(b?.enabled),
+          type: normalizeWebAudioBiquadType(b?.type),
+          frequency:
+            typeof b?.frequency === "number" && Number.isFinite(b.frequency)
+              ? Math.max(20, Math.min(20000, b.frequency))
+              : 1000,
+          gainDb:
+            typeof b?.gainDb === "number" && Number.isFinite(b.gainDb)
+              ? Math.max(-24, Math.min(24, b.gainDb))
+              : 0,
+          q:
+            typeof b?.q === "number" && Number.isFinite(b.q)
+              ? Math.max(0.05, Math.min(18, b.q))
+              : 0.707,
+        }))
+      : [];
+
+    if (api.setEq) {
+      const payload = {
+        enabled: Boolean(this.eqSettings.enabled),
+        preampDb: Number.isFinite(this.eqSettings.preampDb)
+          ? Math.max(-24, Math.min(24, this.eqSettings.preampDb))
+          : 0,
+        bands: EQ_FREQUENCIES.map((_, idx) => {
+          const v = this.eqSettings.bands[idx];
+          return typeof v === "number" && Number.isFinite(v) ? Math.max(-24, Math.min(24, v)) : 0;
+        }),
+        preset:
+          typeof this.eqSettings.preset === "string" && this.eqSettings.preset.trim().length > 0
+            ? this.eqSettings.preset
+            : "Flat",
+        mode: this.eqSettings.mode === "parametric" ? ("parametric" as const) : ("graphic" as const),
+        parametricBands: pBands,
+        crossfeed:
+          typeof this.eqSettings.crossfeed === "number" && Number.isFinite(this.eqSettings.crossfeed)
+            ? Math.max(0, Math.min(1, this.eqSettings.crossfeed))
+            : 0,
+        stereoBalance:
+          typeof this.eqSettings.stereoBalance === "number" &&
+          Number.isFinite(this.eqSettings.stereoBalance)
+            ? Math.max(-1, Math.min(1, this.eqSettings.stereoBalance))
+            : 0,
+        monoDownmix: Boolean(this.eqSettings.monoDownmix),
+      };
+      void api.setEq(payload as Parameters<NonNullable<typeof api.setEq>>[0]).catch(() => {});
+    }
+    if (api.setReplayGainMode) {
+      void api.setReplayGainMode(this.eqSettings.replayGain).catch(() => {});
+    }
   }
 
   syncAndroidDsp(track: Track | null) {
@@ -1721,14 +3271,22 @@ export class DualDeckAudioEngine {
   setAutoMixDurationSec(sec: number) {
     if (typeof sec !== "number" || !Number.isFinite(sec)) return;
     this.autoMixDurationSec = Math.max(1, Math.min(20, Math.round(sec)));
-    this.nativeAudio.setTransition(this.transitionMode, this.autoMixDurationSec);
+    this.nativeAudio.setTransition(
+      this.transitionMode === "myxer" ? "auto_mix" : this.transitionMode,
+      this.autoMixDurationSec
+    );
+    this.refreshNextMyxerPlan();
     this.emitDsp();
   }
 
   getDspSnapshot(): DspTelemetrySnapshot {
     const activeTrack =
       this.currentTrack ?? (this.activeDeck === "A" ? this.deckATrack : this.deckBTrack);
-    const activeRg = computeReplayGain(activeTrack, this.eqSettings.replayGain);
+    const activeRg = this.resolveDeckGainForPlayback(
+      activeTrack,
+      this.activeDeck,
+      this.lastEffectiveLufs
+    );
     const vocalState = this.vocalStage?.getState();
     const karaokeBypassed = vocalState
       ? vocalState.bypassed
@@ -1836,6 +3394,8 @@ export class DualDeckAudioEngine {
       replayGainAppliedDb: activeRg.appliedDb,
       replayGainLinear: activeRg.linearGain,
       replayGainClippingPrevented: activeRg.clippingPrevented,
+      loudnessOffsetDb: this.loudnessOffsetDb,
+      effectiveTargetLufs: MATCHED_LOUDNESS_TARGET_LUFS + this.loudnessOffsetDb,
       karaokeEnabled: this.karaokeSettings.enabled,
       vocalAttenuation: this.karaokeSettings.attenuation,
       vocalPreset: this.karaokeSettings.preset,
@@ -1856,6 +3416,7 @@ export class DualDeckAudioEngine {
   private attachDeckEvents(deck: HTMLAudioElement, id: "A" | "B") {
     deck.addEventListener("timeupdate", () => {
       if (this.activeDeck !== id || this.usingFallbackDeck) return;
+      this.tickUntaggedLoudnessFallback();
       this.checkTransitionTrigger(deck);
       this.emit();
     });
@@ -1867,8 +3428,10 @@ export class DualDeckAudioEngine {
       // True Gapless handoff: promote the already-preloaded standby deck immediately
       // with zero src reload delay when in gapless mode or iOS direct `<audio>` mode.
       const iosDirect = this.isIosDirectMode();
+      const myxerGaplessAlbum =
+        this.transitionMode === "myxer" && this.nextMyxerPlan?.move === "gapless_album";
       if (
-        (this.transitionMode === "gapless" || iosDirect) &&
+        (this.transitionMode === "gapless" || myxerGaplessAlbum || iosDirect) &&
         this.repeatMode !== "one" &&
         this.nextTrack?.streamUrl
       ) {
@@ -1888,6 +3451,7 @@ export class DualDeckAudioEngine {
           this.nextTrack = null;
           this.handedOffTrackId = handedOff.id;
           this.setActiveDeckTrack(handedOff);
+          this.syncUntaggedLoudnessState(true);
           this.silenceNonActiveDecks(incomingId);
           this.setDeckCrossfadeGain(incomingId, 1.0);
           this.resetDeckFilters();
@@ -1922,7 +3486,7 @@ export class DualDeckAudioEngine {
           this.standbyCorsFailed = true;
           const active = this.getActiveDeckElement();
           active.volume = this.getDeckNominalVolume();
-          this.resetSingleDeckFilter(this.activeDeck, this.getActiveFilter(), false);
+          this.assertDeckNeutral(this.activeDeck);
         }
         return;
       }
@@ -2023,14 +3587,6 @@ export class DualDeckAudioEngine {
     return this.activeDeck === "A" ? this.deckB : this.deckA;
   }
 
-  private getActiveFilter(): BiquadFilterNode | null {
-    return this.activeDeck === "A" ? this.deckAFilter : this.deckBFilter;
-  }
-
-  private getStandbyFilter(): BiquadFilterNode | null {
-    return this.activeDeck === "A" ? this.deckBFilter : this.deckAFilter;
-  }
-
   private setActiveDeckTrack(track: Track | null) {
     if (this.activeDeck === "A") {
       this.deckATrack = track;
@@ -2066,8 +3622,229 @@ export class DualDeckAudioEngine {
   }
 
   setTransitionMode(mode: TransitionMode) {
-    this.transitionMode = mode;
-    this.nativeAudio.setTransition(mode, this.autoMixDurationSec);
+    const resolved: TransitionMode = IS_GAMIFY_LITE && mode === "myxer" ? "auto_mix" : mode;
+    this.transitionMode = resolved;
+    this.nativeAudio.setTransition(
+      resolved === "myxer" ? "auto_mix" : resolved,
+      this.autoMixDurationSec
+    );
+    this.refreshNextMyxerPlan();
+    this.emit();
+  }
+
+  getMyxerPreset(): MyxerStylePreset {
+    return this.myxerPreset;
+  }
+
+  setMyxerPreset(preset: MyxerStylePreset) {
+    this.myxerPreset = preset;
+    saveMyxerPreset(preset);
+    this.refreshNextMyxerPlan();
+    this.emit();
+  }
+
+  getMyxerTuning(): MyxerTuning {
+    return { ...this.myxerTuning };
+  }
+
+  setMyxerTuning(patch: Partial<MyxerTuning>): MyxerTuning {
+    this.myxerTuning = sanitizeMyxerTuning({ ...this.myxerTuning, ...patch });
+    saveMyxerTuning(this.myxerTuning);
+    this.refreshNextMyxerPlan();
+    this.emit();
+    return { ...this.myxerTuning };
+  }
+
+  getGamifyMixPlusEnabled(): boolean {
+    return this.gamifyMixPlusEnabled;
+  }
+
+  setGamifyMixPlusEnabled(enabled: boolean) {
+    const resolved = IS_GAMIFY_LITE ? false : Boolean(enabled);
+    if (this.gamifyMixPlusEnabled === resolved) return;
+    this.gamifyMixPlusEnabled = resolved;
+    if (this.transitionMode === "myxer") {
+      this.refreshNextMyxerPlan();
+      this.emit();
+    }
+  }
+
+  setShuffleEnabled(shuffle: boolean) {
+    const next = Boolean(shuffle);
+    if (this.shuffleEnabled === next) return;
+    this.shuffleEnabled = next;
+    this.refreshNextMyxerPlan();
+    this.emit();
+  }
+
+  getNextMyxerPreview(): MyxerPreviewBadge | null {
+    if (IS_GAMIFY_LITE || this.transitionMode !== "myxer" || !this.nextMyxerPlan) {
+      return null;
+    }
+    return {
+      move: this.nextMyxerPlan.move,
+      preset: this.nextMyxerPlan.preset,
+      label: this.nextMyxerPlan.label,
+      bpmDeltaPct: this.nextMyxerPlan.bpmDeltaPct,
+      incomingTrackId: this.nextTrack?.id,
+    };
+  }
+
+  private clearPostMixTempoTimer() {
+    if (this.postMixTempoTimer !== null) {
+      window.clearInterval(this.postMixTempoTimer);
+      this.postMixTempoTimer = null;
+    }
+  }
+
+  private stopMyxerLoopOut() {
+    if (this.myxerLoopSource) {
+      try {
+        this.myxerLoopSource.stop();
+        this.myxerLoopSource.disconnect();
+      } catch {
+        // ignore
+      }
+      this.myxerLoopSource = null;
+    }
+    if (this.myxerLoopGain) {
+      try {
+        this.myxerLoopGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.myxerLoopGain = null;
+    }
+  }
+
+  private setDeckIsoBands(deck: "A" | "B", lowDb: number, midDb: number, highDb: number, tc = 0.02) {
+    const low = deck === "A" ? this.deckALow : this.deckBLow;
+    const mid = deck === "A" ? this.deckAMid : this.deckBMid;
+    const high = deck === "A" ? this.deckAHigh : this.deckBHigh;
+    if (low) this.setAudioParamSmooth(low.gain, lowDb, tc);
+    if (mid) this.setAudioParamSmooth(mid.gain, midDb, tc);
+    if (high) this.setAudioParamSmooth(high.gain, highDb, tc);
+  }
+
+  private resetMyxerDspState() {
+    const zeroNode = (node: AudioParam | undefined | null) => {
+      if (!node) return;
+      if (this.audioCtx && typeof node.cancelScheduledValues === "function") {
+        try {
+          node.cancelScheduledValues(this.audioCtx.currentTime);
+        } catch {
+          // ignore
+        }
+      }
+      node.value = 0;
+    };
+    zeroNode(this.deckALow?.gain);
+    zeroNode(this.deckAMid?.gain);
+    zeroNode(this.deckAHigh?.gain);
+    zeroNode(this.deckBLow?.gain);
+    zeroNode(this.deckBMid?.gain);
+    zeroNode(this.deckBHigh?.gain);
+    zeroNode(this.deckAEchoSend?.gain);
+    zeroNode(this.deckBEchoSend?.gain);
+    zeroNode(this.echoFeedbackGain?.gain);
+    this.stopMyxerLoopOut();
+  }
+
+  private refreshNextMyxerPlan() {
+    if (
+      IS_GAMIFY_LITE ||
+      this.transitionMode !== "myxer" ||
+      !this.currentTrack ||
+      !this.nextTrack
+    ) {
+      this.nextMyxerPlan = null;
+      return;
+    }
+    const useMixPlus = this.gamifyMixPlusEnabled;
+    const outGamifai = useMixPlus ? getCachedGamifaiProfile(this.currentTrack.id) : null;
+    const inGamifai = useMixPlus ? getCachedGamifaiProfile(this.nextTrack.id) : null;
+    const outAnalysis = outGamifai
+      ? gamifaiProfileToMyxerAnalysis(outGamifai)
+      : getCachedMyxerAnalysis(this.currentTrack.id, this.currentTrack.durationSecs || 0);
+    const inAnalysis = inGamifai
+      ? gamifaiProfileToMyxerAnalysis(inGamifai)
+      : getCachedMyxerAnalysis(this.nextTrack.id, this.nextTrack.durationSecs || 0);
+    this.nextMyxerPlan = computeMyxerPlan({
+      outgoing: this.currentTrack,
+      incoming: this.nextTrack,
+      outgoingAnalysis: outAnalysis,
+      incomingAnalysis: inAnalysis,
+      preset: this.myxerPreset,
+      shuffleEnabled: this.shuffleEnabled,
+      baseDurationSec: this.autoMixDurationSec,
+      mixPlusEnabled: useMixPlus,
+      tuning: this.myxerTuning,
+    });
+  }
+
+  private async probeTrackMyxerAnalysis(track: Track): Promise<void> {
+    if (IS_GAMIFY_LITE || !track.id || !track.streamUrl) return;
+    if (this.myxerProbeInFlight.has(track.id)) return;
+    // Gamify Mix+: skip full-file HTTP decode when server GamifAI profile is already cached
+    if (this.transitionMode === "myxer" && this.gamifyMixPlusEnabled) {
+      const gamifai = getCachedGamifaiProfile(track.id);
+      if (gamifai) {
+        if (this.currentTrack?.id === track.id || this.nextTrack?.id === track.id) {
+          this.refreshNextMyxerPlan();
+          this.emit();
+        }
+        return;
+      }
+    }
+    const cached = getCachedMyxerAnalysis(track.id, track.durationSecs || 0);
+    if (cached && (!cached.abruptEnding || this.myxerOutroBuffers.has(track.id))) {
+      return;
+    }
+    const isBlobOrData =
+      track.streamUrl.startsWith("blob:") || track.streamUrl.startsWith("data:");
+    if (!isBlobOrData && LOSSLESS_LARGE_STREAM_SUFFIXES.has((track.suffix ?? "").toLowerCase())) {
+      return;
+    }
+
+    this.myxerProbeInFlight.add(track.id);
+    try {
+      const resp = await fetch(track.streamUrl);
+      if (!resp.ok) return;
+      const contentLen = Number(resp.headers.get("content-length") ?? "0");
+      const maxBytes = isBlobOrData
+        ? SWEET_FADE_MAX_BLOB_DECODE_BYTES
+        : SWEET_FADE_MAX_HTTP_DECODE_BYTES;
+      if (contentLen > maxBytes) return;
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength === 0 || buf.byteLength > maxBytes) return;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = this.audioCtx ?? new AudioCtx();
+      const decoded = await ctx.decodeAudioData(buf.slice(0));
+      const ch0 = decoded.getChannelData(0);
+      const analysis = analyzeTrackPcmForMyxer(track, ch0, decoded.sampleRate);
+      saveCachedMyxerAnalysis(analysis);
+
+      if (analysis.abruptEnding) {
+        this.myxerOutroBuffers.set(track.id, decoded);
+        if (this.myxerOutroBuffers.size > 6) {
+          const oldestKey = this.myxerOutroBuffers.keys().next().value;
+          if (oldestKey) this.myxerOutroBuffers.delete(oldestKey);
+        }
+      }
+
+      if (this.currentTrack?.id === track.id || this.nextTrack?.id === track.id) {
+        this.refreshNextMyxerPlan();
+        this.emit();
+      }
+    } catch {
+      // ignore decode/CORS errors — heuristic Myxer plan still works seamlessly
+    } finally {
+      this.myxerProbeInFlight.delete(track.id);
+    }
   }
 
   setPlayPauseFade(enabled: boolean, durationMs?: number) {
@@ -2208,10 +3985,491 @@ export class DualDeckAudioEngine {
 
   async setAudioOutputDevice(deviceId: string): Promise<{ ok: boolean; error?: string }> {
     this.audioOutputDeviceId = deviceId || "";
+    this.outputDeviceListeners.forEach((cb) => {
+      try {
+        cb(this.audioOutputDeviceId);
+      } catch {
+        // ignore listener errors
+      }
+    });
     if (this.nativeAudio.isActive()) {
       return this.nativeAudio.setOutputDevice(this.audioOutputDeviceId || null);
     }
     return this.applySinkIdToTargets(this.audioOutputDeviceId);
+  }
+
+  subscribeOutputDevice(listener: (deviceId: string) => void): () => void {
+    this.outputDeviceListeners.add(listener);
+    return () => {
+      this.outputDeviceListeners.delete(listener);
+    };
+  }
+
+  setTrackSweetFadeEnvelope(trackId: string, envelope: SweetFadeEnvelope): void {
+    if (IS_GAMIFY_LITE || !trackId) return;
+    if (this.sweetFadeCache.size > 256) {
+      const firstKey = this.sweetFadeCache.keys().next().value;
+      if (firstKey !== undefined) this.sweetFadeCache.delete(firstKey);
+    }
+    this.sweetFadeCache.set(trackId, envelope);
+  }
+
+  getTrackSweetFadeEnvelope(trackId: string | null | undefined): SweetFadeEnvelope | null {
+    if (IS_GAMIFY_LITE || !trackId) return null;
+    return this.sweetFadeCache.get(trackId) ?? null;
+  }
+
+  /**
+   * Non-blocking, byte-bounded background Sweet Fades envelope scanner.
+   * - NEVER blocks track start on the main thread (runs asynchronously with deduplicated cache).
+   * - NEVER re-downloads 50–150 MB remote FLAC/WAV/DSD files over HTTP (rejects large/lossless HTTP
+   *   streams upfront and enforces a strict streaming byte cap with `AbortController`).
+   * - Gracefully falls back (returns `null` without throwing) on CORS, missing decode context, or oversize streams.
+   */
+  async probeTrackSweetFade(
+    track: Track | null | undefined,
+    options?: {
+      allowHttpFetch?: boolean;
+      decodeAudioData?: (arrayBuffer: ArrayBuffer) => Promise<AudioBuffer>;
+      fetchImpl?: typeof fetch;
+    }
+  ): Promise<SweetFadeEnvelope | null> {
+    if (IS_GAMIFY_LITE || !track?.id || !track.streamUrl) return null;
+    const cached = this.sweetFadeCache.get(track.id);
+    if (cached) return cached;
+    if (this.sweetFadeInFlight.has(track.id)) return null;
+
+    const url = track.streamUrl.trim();
+    if (!url) return null;
+
+    const isBlobOrData = url.startsWith("blob:") || url.startsWith("data:");
+    const isHttp = url.startsWith("http://") || url.startsWith("https://") || url.startsWith("/");
+
+    if (!isBlobOrData && !isHttp) return null;
+    if (!isBlobOrData && options?.allowHttpFetch === false) return null;
+
+    const corsOrigin = getCrossOriginKey(url);
+    if (corsOrigin && this.corsBlockedOrigins.has(corsOrigin)) {
+      return null;
+    }
+
+    const maxBytes = isBlobOrData
+      ? SWEET_FADE_MAX_BLOB_DECODE_BYTES
+      : SWEET_FADE_MAX_HTTP_DECODE_BYTES;
+
+    // 1. Metadata byte-size & lossless Hi-Res guard: NEVER fetch a 50–150 MB remote FLAC over HTTP!
+    if (typeof track.sizeBytes === "number" && Number.isFinite(track.sizeBytes)) {
+      if (track.sizeBytes > maxBytes) {
+        return null;
+      }
+    } else if (!isBlobOrData) {
+      const extFromUrl = url
+        .split("?")[0]
+        .split(".")
+        .pop()
+        ?.toLowerCase();
+      const suffix = (track.suffix || extFromUrl || "").trim().toLowerCase();
+      if (LOSSLESS_LARGE_STREAM_SUFFIXES.has(suffix) || (track.durationSecs ?? 0) > 420) {
+        return null;
+      }
+    }
+
+    const decodeFn =
+      options?.decodeAudioData ??
+      (this.audioCtx && typeof this.audioCtx.decodeAudioData === "function"
+        ? (ab: ArrayBuffer) => this.audioCtx!.decodeAudioData(ab)
+        : null);
+    if (!decodeFn) return null;
+
+    const fetcher =
+      options?.fetchImpl ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
+    if (!fetcher) return null;
+
+    this.sweetFadeInFlight.add(track.id);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    try {
+      const resp = await fetcher(url, controller ? { signal: controller.signal } : undefined);
+      if (!resp || !resp.ok) {
+        controller?.abort();
+        return null;
+      }
+
+      const contentLenHeader = resp.headers?.get?.("content-length");
+      if (contentLenHeader !== null && contentLenHeader !== undefined && contentLenHeader !== "") {
+        const contentLen = Number(contentLenHeader);
+        if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+          controller?.abort();
+          return null;
+        }
+      } else if (!isBlobOrData && typeof track.sizeBytes !== "number") {
+        const ct = (resp.headers?.get?.("content-type") || "").toLowerCase();
+        if (
+          ct.includes("flac") ||
+          ct.includes("wav") ||
+          ct.includes("wave") ||
+          ct.includes("aiff")
+        ) {
+          controller?.abort();
+          return null;
+        }
+      }
+
+      let arrayBuf: ArrayBuffer;
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              controller?.abort();
+              try {
+                await reader.cancel();
+              } catch {
+                // ignore reader cancel error
+              }
+              return null;
+            }
+            chunks.push(value);
+          }
+        }
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.byteLength;
+        }
+        arrayBuf = merged.buffer;
+      } else {
+        arrayBuf = await resp.arrayBuffer();
+        if (arrayBuf.byteLength > maxBytes) {
+          return null;
+        }
+      }
+
+      if (arrayBuf.byteLength === 0) return null;
+      const decoded = await decodeFn(arrayBuf);
+      const envelope = scanSweetFadeEnvelopeFromAudioBuffer(decoded);
+      this.setTrackSweetFadeEnvelope(track.id, envelope);
+      const probedLoudness = measureAudioBufferLoudnessBs1770(decoded);
+      if (probedLoudness) {
+        this.measuredLoudnessMem.set(track.id, { ...probedLoudness, source: "probe" });
+        setCachedMeasuredTrackLoudness(track.id, { ...probedLoudness, source: "probe" });
+        const activeAudible =
+          this.isPlaying && this.getActiveDeckElement().currentTime > 0.35;
+        this.applyReplayGainToDecks(activeAudible);
+      }
+      return envelope;
+    } catch {
+      return null;
+    } finally {
+      this.sweetFadeInFlight.delete(track.id);
+    }
+  }
+
+  setCompanionLoudnessProvider(
+    provider: (() => { companionBase: string; headers: Record<string, string> } | null) | null
+  ): void {
+    this.companionLoudnessProvider = provider;
+  }
+
+  /**
+   * Batch pre-warms Companion SQLite ebur128 loudness for up to 5 upcoming untagged tracks
+   * in a single HTTP request so every track enters standby with exact LUFS locked before frame 0.
+   */
+  async prewarmQueueLoudness(
+    tracks: Track[],
+    options?: {
+      companionBaseUrl?: string | null;
+      companionHeaders?: Record<string, string>;
+      fetchImpl?: typeof fetch;
+    }
+  ): Promise<number> {
+    if (IS_GAMIFY_LITE || this.eqSettings.replayGain === "off" || !Array.isArray(tracks) || tracks.length === 0) {
+      return 0;
+    }
+    const fetcher =
+      options?.fetchImpl ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
+    if (!fetcher) return 0;
+
+    const providerCtx = this.companionLoudnessProvider?.() ?? null;
+    const rawBase = options?.companionBaseUrl ?? providerCtx?.companionBase ?? null;
+    const base = typeof rawBase === "string" ? rawBase.trim().replace(/\/+$/, "") : "";
+    if (!base) return 0;
+
+    const pending: Array<{ trackId: string; path: string }> = [];
+    for (const tr of tracks.slice(0, 5)) {
+      if (!tr?.id || !tr.path || tr.source === "local_private") continue;
+      if (!this.isUntaggedLoudnessFallbackActive(tr)) continue;
+      if (this.measuredLoudnessMem.has(tr.id) || this.loudnessProbeInFlight.has(tr.id)) continue;
+      const localHit = getCachedUntaggedTrackGain(tr.id);
+      if (localHit && (localHit.source === "companion" || localHit.source === "probe")) {
+        this.measuredLoudnessMem.set(tr.id, {
+          integratedLufs: localHit.estimatedLufs,
+          loudnessRangeLu: localHit.loudnessRangeLu ?? 0,
+          truePeakLinear: localHit.truePeakLinear ?? 1.0,
+          source: localHit.source,
+        });
+        continue;
+      }
+      pending.push({ trackId: tr.id, path: tr.path });
+    }
+    if (pending.length === 0) return 0;
+
+    for (const item of pending) this.loudnessProbeInFlight.add(item.trackId);
+    try {
+      const resp = await fetcher(`${base}/api/v1/library/loudness`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(providerCtx?.headers ?? {}),
+          ...(options?.companionHeaders ?? {}),
+        },
+        body: JSON.stringify({ tracks: pending }),
+      });
+      if (!resp || !resp.ok) return 0;
+      const items = (await resp.json()) as Array<{
+        trackId?: string;
+        integratedLufs?: number | null;
+        loudnessRangeLu?: number | null;
+        truePeakLinear?: number | null;
+      }>;
+      if (!Array.isArray(items)) return 0;
+
+      let cachedCount = 0;
+      let standbyMatched = false;
+      const pendingIds = new Set(pending.map((p) => p.trackId));
+      const standbyTrack = this.activeDeck === "A" ? this.deckBTrack : this.deckATrack;
+      for (const it of items) {
+        if (
+          it?.trackId &&
+          pendingIds.has(it.trackId) &&
+          typeof it.integratedLufs === "number" &&
+          Number.isFinite(it.integratedLufs) &&
+          it.integratedLufs > -70 &&
+          it.integratedLufs < 10
+        ) {
+          const measured: MeasuredTrackLoudness = {
+            integratedLufs: it.integratedLufs,
+            loudnessRangeLu:
+              typeof it.loudnessRangeLu === "number" && Number.isFinite(it.loudnessRangeLu)
+                ? it.loudnessRangeLu
+                : 0,
+            truePeakLinear:
+              typeof it.truePeakLinear === "number" &&
+              Number.isFinite(it.truePeakLinear) &&
+              it.truePeakLinear > 0
+                ? it.truePeakLinear
+                : 1.0,
+            source: "companion",
+          };
+          this.measuredLoudnessMem.set(it.trackId, measured);
+          setCachedMeasuredTrackLoudness(it.trackId, { ...measured, source: "companion" });
+          cachedCount++;
+          if (standbyTrack?.id === it.trackId) {
+            standbyMatched = true;
+          }
+        }
+      }
+      if (standbyMatched) {
+        this.applyReplayGainToDecks(true);
+      }
+      return cachedCount;
+    } catch {
+      return 0;
+    } finally {
+      for (const item of pending) this.loudnessProbeInFlight.delete(item.trackId);
+    }
+  }
+
+  /**
+   * Non-blocking pre-transition loudness probe for untagged tracks:
+   * 1. Instant hit from in-memory or `emify_untagged_lufs_cache_v1`.
+   * 2. Queries Companion `POST /api/v1/library/loudness` when configured & track has a server path.
+   * 3. Falls back to fast offline client-side K-weighted BS.1770 PCM pre-probe so quiet/loud
+   *    untagged tracks lock their matched per-deck gain BEFORE frame 0.
+   */
+  async probeTrackLoudness(
+    track: Track | null | undefined,
+    options?: {
+      companionBaseUrl?: string | null;
+      companionHeaders?: Record<string, string>;
+      allowHttpPcmFallback?: boolean;
+      fetchImpl?: typeof fetch;
+      decodeAudioData?: (arrayBuffer: ArrayBuffer) => Promise<AudioBuffer>;
+    }
+  ): Promise<MeasuredTrackLoudness | null> {
+    if (IS_GAMIFY_LITE || !track?.id) return null;
+
+    const memHit = this.measuredLoudnessMem.get(track.id);
+    if (memHit) return memHit;
+
+    const localHit = getCachedUntaggedTrackGain(track.id);
+    if (
+      localHit &&
+      Number.isFinite(localHit.estimatedLufs) &&
+      localHit.estimatedLufs > -70 &&
+      localHit.estimatedLufs < 10 &&
+      (localHit.source === "companion" || localHit.source === "probe")
+    ) {
+      const m: MeasuredTrackLoudness = {
+        integratedLufs: localHit.estimatedLufs,
+        loudnessRangeLu: localHit.loudnessRangeLu ?? 0,
+        truePeakLinear: localHit.truePeakLinear ?? 1.0,
+        source: localHit.source,
+      };
+      this.measuredLoudnessMem.set(track.id, m);
+      return m;
+    }
+
+    const hasExplicitOverrides = Boolean(
+      options?.companionBaseUrl || options?.fetchImpl || options?.decodeAudioData
+    );
+    if (!hasExplicitOverrides && this.loudnessProbeInFlight.has(track.id)) return null;
+    this.loudnessProbeInFlight.add(track.id);
+
+    const fetcher =
+      options?.fetchImpl ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
+
+    try {
+      // 1. Try Companion SQLite ebur128 cache / endpoint (prefer live authenticated provider)
+      const providerCtx = this.companionLoudnessProvider?.() ?? null;
+      const rawBase =
+        options?.companionBaseUrl ??
+        providerCtx?.companionBase ??
+        (typeof localStorage !== "undefined"
+          ? (() => {
+              try {
+                const rawCfg = localStorage.getItem("emify_server_config_v1");
+                if (!rawCfg) return null;
+                const parsed = JSON.parse(rawCfg) as { companionUrl?: string };
+                return parsed?.companionUrl ?? null;
+              } catch {
+                return null;
+              }
+            })()
+          : null);
+      const base = typeof rawBase === "string" ? rawBase.trim().replace(/\/+$/, "") : "";
+      const authHeaders = {
+        ...(providerCtx?.headers ?? {}),
+        ...(options?.companionHeaders ?? {}),
+      };
+
+      if (fetcher && base && track.path && track.source !== "local_private") {
+        try {
+          const resp = await fetcher(`${base}/api/v1/library/loudness`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...authHeaders,
+            },
+            body: JSON.stringify({
+              tracks: [{ trackId: track.id, path: track.path }],
+            }),
+          });
+          if (resp && resp.ok) {
+            const items = (await resp.json()) as Array<{
+              trackId?: string;
+              integratedLufs?: number | null;
+              loudnessRangeLu?: number | null;
+              truePeakLinear?: number | null;
+            }>;
+            const match = Array.isArray(items)
+              ? items.find((it) => it?.trackId === track.id) ?? items[0]
+              : null;
+            if (
+              match &&
+              typeof match.integratedLufs === "number" &&
+              Number.isFinite(match.integratedLufs) &&
+              match.integratedLufs > -70 &&
+              match.integratedLufs < 10
+            ) {
+              const measured: MeasuredTrackLoudness = {
+                integratedLufs: match.integratedLufs,
+                loudnessRangeLu:
+                  typeof match.loudnessRangeLu === "number" && Number.isFinite(match.loudnessRangeLu)
+                    ? match.loudnessRangeLu
+                    : 0,
+                truePeakLinear:
+                  typeof match.truePeakLinear === "number" &&
+                  Number.isFinite(match.truePeakLinear) &&
+                  match.truePeakLinear > 0
+                    ? match.truePeakLinear
+                    : 1.0,
+                source: "companion",
+              };
+              this.measuredLoudnessMem.set(track.id, measured);
+              setCachedMeasuredTrackLoudness(track.id, { ...measured, source: "companion" });
+              // Never jump volume mid-song on the currently playing active deck;
+              // update standby deck immediately (pre-frame-0) and cache for future plays.
+              const activeAudible =
+                this.isPlaying && this.getActiveDeckElement().currentTime > 0.35;
+              this.applyReplayGainToDecks(activeAudible);
+              return measured;
+            }
+          }
+        } catch {
+          // Offline or Companion unreachable — fall through to client-side BS.1770 PCM pre-probe
+        }
+      }
+
+      // 2. Offline / Companion-less fast BS.1770 PCM pre-probe (reuses safe Sweet-Fade byte-cap guard)
+      if (track.streamUrl) {
+        const allowHttp =
+          options?.allowHttpPcmFallback ??
+          (track.streamUrl.startsWith("blob:") || track.streamUrl.startsWith("data:"));
+        await this.probeTrackSweetFade(track, {
+          allowHttpFetch: allowHttp,
+          fetchImpl: options?.fetchImpl,
+          decodeAudioData: options?.decodeAudioData,
+        });
+        const fromProbe = this.measuredLoudnessMem.get(track.id);
+        if (fromProbe) return fromProbe;
+      }
+
+      return null;
+    } finally {
+      this.loudnessProbeInFlight.delete(track.id);
+    }
+  }
+
+  private syncUntaggedLoudnessState(resetForNewTrack = false): void {
+    if (IS_GAMIFY_LITE) return;
+
+    // Fix shared post-mix untaggedLoudnessGain strictly at unity 1.0 (zero mid-song/crossfade slewing).
+    // All per-deck loudness matching happens statically on deckAGain & deckBGain from frame 0.
+    if (this.untaggedLoudnessGain) {
+      this.untaggedLoudnessGain.gain.value = 1.0;
+    }
+
+    if (resetForNewTrack) {
+      const prevEff = this.deckEffectiveLufs[this.activeDeck];
+      this.latchLastEffectiveLufs(prevEff);
+      this.untaggedNormalizer.reset();
+      this.applyReplayGainToDecks();
+      if (
+        this.currentTrack &&
+        this.isUntaggedLoudnessFallbackActive(this.currentTrack)
+      ) {
+        void this.probeTrackLoudness(this.currentTrack);
+      }
+    }
+  }
+
+  isUntaggedLoudnessFallbackActive(track: Track | null | undefined = this.currentTrack): boolean {
+    if (IS_GAMIFY_LITE || !track || this.eqSettings.replayGain === "off") return false;
+    return computeReplayGain(track, this.eqSettings.replayGain).source === "none";
+  }
+
+  tickUntaggedLoudnessFallback(): void {
+    // Shared post-mix untaggedLoudnessGain stays strictly at unity 1.0 (no post-mix AGC slewing).
+    if (IS_GAMIFY_LITE || !this.untaggedLoudnessGain) return;
+    if (Math.abs(this.untaggedLoudnessGain.gain.value - 1.0) > 1e-4) {
+      this.untaggedLoudnessGain.gain.value = 1.0;
+    }
   }
 
   setSmartSkipEnabled(enabled: boolean) {
@@ -2395,7 +4653,39 @@ export class DualDeckAudioEngine {
       standby.currentTime = 0;
       this.setElementPlaybackRate(standby, this.playbackSpeed);
       standby.load();
+      // Pre-cue standby during preload when Smart Skip / AutoMix / Myxer expects a cue-in offset
+      // so the browser buffers from the exact entry point ahead of time (zero transition-start seek stall).
+      if (
+        (this.transitionMode === "auto_mix" || this.transitionMode === "myxer") &&
+        this.currentTrack &&
+        this.smartSkipEnabled
+      ) {
+        const preCuePlan = computeSmartCueInPlan(
+          this.currentTrack,
+          track,
+          this.smartSkipEnabled,
+          false,
+          this.getTrackSweetFadeEnvelope(track.id)
+        );
+        if (preCuePlan.cueInSec > 0.35) {
+          this.applyCueInWhenReady(standby, preCuePlan.cueInSec);
+        }
+      }
+      if (track.streamUrl.startsWith("blob:") || track.streamUrl.startsWith("data:")) {
+        void this.probeTrackSweetFade(track, { allowHttpFetch: false });
+      }
+      if (!IS_GAMIFY_LITE && this.isUntaggedLoudnessFallbackActive(track)) {
+        void this.probeTrackLoudness(track);
+      }
+      if (!IS_GAMIFY_LITE && this.transitionMode === "myxer") {
+        void this.probeTrackMyxerAnalysis(track);
+        if (this.currentTrack) {
+          void this.probeTrackMyxerAnalysis(this.currentTrack);
+        }
+      }
     }
+    this.refreshNextMyxerPlan();
+    this.emit();
   }
 
   private applyCueInWhenReady(el: HTMLAudioElement, cueInSec: number): void {
@@ -2412,7 +4702,7 @@ export class DualDeckAudioEngine {
       try {
         const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
         const safeCue = dur !== null ? Math.min(cueInSec, dur * 0.15) : cueInSec;
-        if (safeCue > 0.1) {
+        if (safeCue > 0.1 && Math.abs(el.currentTime - safeCue) > 0.4) {
           el.currentTime = safeCue;
         }
       } catch {
@@ -2473,9 +4763,12 @@ export class DualDeckAudioEngine {
       }
 
       this.nativeAudio.setVolume(this.getPerceptualGain());
-      this.nativeAudio.setEq(this.eqSettings);
+      this.syncNativeEqSettings();
       this.nativeAudio.setKaraoke(this.karaokeSettings.enabled, this.karaokeSettings.attenuation);
-      this.nativeAudio.setTransition(this.transitionMode, this.autoMixDurationSec);
+      this.nativeAudio.setTransition(
+        this.transitionMode === "myxer" ? "auto_mix" : this.transitionMode,
+        this.autoMixDurationSec
+      );
       this.nativeAudio.setSpeed(this.playbackSpeed);
 
       const safeStart = Number.isFinite(startPositionSec) && startPositionSec > 0 ? startPositionSec : undefined;
@@ -2515,6 +4808,7 @@ export class DualDeckAudioEngine {
       this.autoMixStatus = null;
       this.currentTrack = track;
       this.setActiveDeckTrack(track);
+      this.syncUntaggedLoudnessState(true);
       this.demoCurrentTime = 0;
       this.silenceNonActiveDecks(this.activeDeck);
       this.applyReplayGainToDecks();
@@ -2563,6 +4857,7 @@ export class DualDeckAudioEngine {
     this.autoMixStatus = null;
     this.currentTrack = track;
     this.setActiveDeckTrack(track);
+    this.syncUntaggedLoudnessState(true);
     this.demoCurrentTime = 0;
 
     const active = this.getActiveDeckElement();
@@ -2592,6 +4887,9 @@ export class DualDeckAudioEngine {
       }
 
       active.src = track.streamUrl;
+      if (track.streamUrl.startsWith("blob:") || track.streamUrl.startsWith("data:")) {
+        void this.probeTrackSweetFade(track, { allowHttpFetch: false });
+      }
       try {
         active.volume = iosDirect
           ? Math.max(
@@ -2677,7 +4975,9 @@ export class DualDeckAudioEngine {
       !this.usingNativeRust &&
       !this.usingFallbackDeck &&
       !this.isIosDirectMode() &&
-      (this.transitionMode === "auto_mix" || this.transitionMode === "smart_crossfade") &&
+      (this.transitionMode === "auto_mix" ||
+        this.transitionMode === "myxer" ||
+        this.transitionMode === "smart_crossfade") &&
       Boolean(this.currentTrack?.streamUrl) &&
       Boolean(track.streamUrl) &&
       track.id !== this.currentTrack?.id;
@@ -2691,7 +4991,13 @@ export class DualDeckAudioEngine {
         typeof overrideCueInSec === "number" && Number.isFinite(overrideCueInSec)
           ? Math.max(0, overrideCueInSec)
           : autoPlay && this.smartSkipEnabled && track.id !== this.currentTrack?.id
-            ? computeSmartCueInPlan(this.currentTrack, track, true, wasMidMix).cueInSec
+            ? computeSmartCueInPlan(
+                this.currentTrack,
+                track,
+                true,
+                wasMidMix,
+                this.getTrackSweetFadeEnvelope(track.id)
+              ).cueInSec
             : 0;
       await this.loadAndPlay(track, autoPlay, false, fallbackCue);
       return;
@@ -2716,8 +5022,6 @@ export class DualDeckAudioEngine {
     const incomingDeckId: "A" | "B" = this.activeDeck === "A" ? "B" : "A";
     const outgoing = this.getActiveDeckElement();
     const incoming = this.getStandbyElement();
-    const outFilter = this.getActiveFilter();
-    const inFilter = this.getStandbyFilter();
 
     this.clearDeckPauseTimer(outgoingDeckId);
     this.clearDeckPauseTimer(incomingDeckId);
@@ -2732,6 +5036,9 @@ export class DualDeckAudioEngine {
 
     // Keep this.activeDeck on outgoingDeckId while awaiting incoming.play() so any rapid
     // second skip or cancellation knows which deck is ACTUALLY audible.
+    // Do NOT reset untaggedLoudnessGain here while the outgoing deck is still audible —
+    // resetting it mid-crossfade would snap an attenuated hot track back to 0 dB (sudden volume spike!).
+    // syncUntaggedLoudnessState(true) runs cleanly once the crossfade hands off to incomingDeckId.
     this.currentTrack = track;
     this.setStandbyDeckTrack(track);
     this.demoCurrentTime = 0;
@@ -2743,7 +5050,13 @@ export class DualDeckAudioEngine {
     this.setDeckCrossfadeGain(outgoingDeckId, 1.0);
     this.setDeckCrossfadeGain(incomingDeckId, 0.0);
 
-    const rawCuePlan = computeSmartCueInPlan(outgoingTrack, track, this.smartSkipEnabled, wasMidMix);
+    const rawCuePlan = computeSmartCueInPlan(
+      outgoingTrack,
+      track,
+      this.smartSkipEnabled,
+      wasMidMix,
+      this.getTrackSweetFadeEnvelope(track.id)
+    );
     const effectiveCueInSec =
       typeof overrideCueInSec === "number" && Number.isFinite(overrideCueInSec)
         ? Math.max(0, overrideCueInSec)
@@ -2751,7 +5064,7 @@ export class DualDeckAudioEngine {
           ? rawCuePlan.cueInSec
           : 0;
     const cuePlan = { ...rawCuePlan, cueInSec: effectiveCueInSec };
-    const eqSweep = this.transitionMode === "auto_mix";
+    const eqSweep = this.transitionMode === "auto_mix" || this.transitionMode === "myxer";
     // Snappier DJ-tight manual skip cap (default 1.6s, max 2.5s); natural end-of-track AutoMix keeps 4-8s blends.
     const MANUAL_SKIP_MAX_CROSSFADE_SEC = 2.5;
     const baseCrossfadeSecs = Math.max(
@@ -2762,10 +5075,13 @@ export class DualDeckAudioEngine {
     const crossfadeSecs = wasMidMix ? Math.min(baseCrossfadeSecs, 1.2) : baseCrossfadeSecs;
     const nominalVol = this.getDeckNominalVolume();
 
-    if (eqSweep && outFilter && inFilter) {
-      // Never switch filter .type on the audible outgoing deck; incoming deck is silent (fade = 0).
-      this.configureDeckFilterSafe(outgoingDeckId, outFilter, "highpass", 20, 0.707);
-      this.configureDeckFilterSafe(incomingDeckId, inFilter, "lowpass", 900, 0.707);
+    const outgoingHp = this.getDeckHp(outgoingDeckId);
+    const incomingLp = this.getDeckLp(incomingDeckId);
+    this.assertDeckNeutral(outgoingDeckId);
+    this.assertDeckNeutral(incomingDeckId);
+    if (eqSweep && outgoingHp && incomingLp) {
+      this.setFilterFrequencySmooth(outgoingHp, 10, true);
+      this.setFilterFrequencySmooth(incomingLp, 1100, true);
     }
 
     if (!matchesIncomingSrc) {
@@ -2923,25 +5239,20 @@ export class DualDeckAudioEngine {
       const p = Math.min(1, step / steps);
       const outCurve = Math.cos(p * Math.PI * 0.5);
       const inCurve = Math.sin(p * Math.PI * 0.5);
-      // Blend loudness-matched entry gain smoothly back to unity (1.0) over the crossfade
-      const loudnessBlend = 1 + (cuePlan.loudnessMatchGain - 1) * (1 - p);
+      // Disable double loudnessBlend when ReplayGain / Matched Loudness already matches both decks
+      const loudnessBlend =
+        this.eqSettings.replayGain !== "off"
+          ? 1.0
+          : 1 + (cuePlan.loudnessMatchGain - 1) * (1 - p);
 
       outgoing.volume = outCurve * nominalVol;
       incoming.volume = Math.min(1, inCurve * nominalVol * loudnessBlend);
       this.setDeckCrossfadeGain(outgoingDeckId, outCurve);
-      this.setDeckCrossfadeGain(incomingDeckId, Math.min(1.35, inCurve * loudnessBlend));
+      this.setDeckCrossfadeGain(incomingDeckId, Math.min(1.0, inCurve * loudnessBlend));
 
-      if (eqSweep && outFilter && inFilter) {
-        if (outFilter.type === "highpass") {
-          this.setFilterFrequencySmooth(outFilter, 20 + p * 400);
-        } else if (outFilter.type === "lowpass") {
-          this.setFilterFrequencySmooth(outFilter, 20000 - Math.pow(p, 0.7) * 18800);
-        }
-        if (inFilter.type === "lowpass") {
-          this.setFilterFrequencySmooth(inFilter, 900 + Math.pow(p, 1.6) * 19100);
-        } else if (inFilter.type === "highpass") {
-          this.setFilterFrequencySmooth(inFilter, 420 - p * 400);
-        }
+      if (eqSweep && outgoingHp && incomingLp) {
+        this.setFilterFrequencySmooth(outgoingHp, 10 + p * 270); // 10Hz -> 280Hz
+        this.setFilterFrequencySmooth(incomingLp, 1100 + Math.pow(p, 1.5) * 20900); // 1.1kHz -> 22kHz
       }
 
       this.autoMixStatus = {
@@ -2964,11 +5275,11 @@ export class DualDeckAudioEngine {
         this.transitioningIntoTrackId = null;
         this.autoMixStatus = null;
         this.setDeckCrossfadeGain(incomingDeckId, 1.0);
-        this.resetSingleDeckFilter(incomingDeckId, inFilter, false);
+        this.assertDeckNeutral(incomingDeckId);
         const deferredNext = this.pendingPreloadAfterTransition;
         this.pendingPreloadAfterTransition = null;
         this.silenceNonActiveDecks(incomingDeckId);
-        this.resetSingleDeckFilter(outgoingDeckId, outFilter, false);
+        this.assertDeckNeutral(outgoingDeckId);
         if (deferredNext) {
           this.preloadNext(deferredNext);
         }
@@ -3221,6 +5532,7 @@ export class DualDeckAudioEngine {
     this.deckBTrack = null;
     this.demoCurrentTime = 0;
     this.usingFallbackDeck = false;
+    this.syncUntaggedLoudnessState(true);
     if (this.usingNativeRust) {
       this.usingNativeRust = false;
       void this.nativeAudio.stop();
@@ -3305,11 +5617,14 @@ export class DualDeckAudioEngine {
       }
       const gainNode = activeDeckId === "A" ? this.deckAGain : this.deckBGain;
       if (!gainNode) return;
-      const rg = computeReplayGain(
-        activeDeckId === "A" ? this.deckATrack : this.deckBTrack,
-        this.eqSettings.replayGain
-      );
-      const nominalGain = rg.linearGain * (this.getDeckFade(activeDeckId) || 1.0);
+      const lockedGain =
+        Number.isFinite(this.deckLockedGain[activeDeckId]) && this.deckLockedGain[activeDeckId] > 0
+          ? this.deckLockedGain[activeDeckId]
+          : computeReplayGain(
+              activeDeckId === "A" ? this.deckATrack : this.deckBTrack,
+              this.eqSettings.replayGain
+            ).linearGain;
+      const nominalGain = lockedGain * (this.getDeckFade(activeDeckId) || 1.0);
       if (
         this.audioCtx &&
         this.audioCtx.state === "running" &&
@@ -3379,14 +5694,27 @@ export class DualDeckAudioEngine {
     const STEPS = 14;
     const intervalMs = Math.round(CROSSFADE_MS / STEPS); // 20ms per step
     const nominalVol = this.getDeckNominalVolume();
+    const seekWebAudioActive = Boolean(
+      this.audioCtx?.state === "running" && this.deckAGain && this.deckBGain && !this.usingFallbackDeck
+    );
+
+    // Copy outgoing deck's exact locked ReplayGain/LUFS attenuation onto incoming deck
+    // so seeking within the same track NEVER jumps from normalized gain to 1.0 (0 dBFS)!
+    this.deckLockedGain[incomingDeckId] = this.deckLockedGain[outgoingDeckId];
+    this.deckEffectiveLufs[incomingDeckId] = this.deckEffectiveLufs[outgoingDeckId];
 
     this.seekCrossfadeActive = true;
     this.activeDeck = incomingDeckId;
     this.setActiveDeckTrack(track);
     this.setStandbyDeckTrack(track);
 
-    outgoing.volume = nominalVol;
-    incoming.volume = 0;
+    if (seekWebAudioActive) {
+      outgoing.volume = 1;
+      incoming.volume = 1;
+    } else {
+      outgoing.volume = nominalVol;
+      incoming.volume = 0;
+    }
     this.setDeckCrossfadeGain(outgoingDeckId, 1.0);
     this.setDeckCrossfadeGain(incomingDeckId, 0.0);
     this.emit();
@@ -3411,8 +5739,13 @@ export class DualDeckAudioEngine {
       const outCurve = Math.cos(p * Math.PI * 0.5);
       const inCurve = Math.sin(p * Math.PI * 0.5);
 
-      outgoing.volume = outCurve * nominalVol;
-      incoming.volume = inCurve * nominalVol;
+      if (seekWebAudioActive) {
+        outgoing.volume = 1;
+        incoming.volume = 1;
+      } else {
+        outgoing.volume = outCurve * nominalVol;
+        incoming.volume = inCurve * nominalVol;
+      }
       this.setDeckCrossfadeGain(outgoingDeckId, outCurve);
       this.setDeckCrossfadeGain(incomingDeckId, inCurve);
 
@@ -3424,6 +5757,7 @@ export class DualDeckAudioEngine {
         this.seekCrossfadeActive = false;
         incoming.volume = this.getDeckNominalVolume();
         this.setDeckCrossfadeGain(incomingDeckId, 1.0);
+        this.applyReplayGainToDecks();
         this.silenceNonActiveDecks(incomingDeckId);
         if (opId === this.seekOpId && playbackOp === this.playbackOpId) {
           this.retriggerPreloadAfterDualDeckSeek(outgoingDeckId);
@@ -3444,14 +5778,27 @@ export class DualDeckAudioEngine {
     const incomingDeckId: "A" | "B" = outgoingDeckId === "A" ? "B" : "A";
     const outgoing = outgoingDeckId === "A" ? this.deckA : this.deckB;
     const incoming = incomingDeckId === "A" ? this.deckA : this.deckB;
-    const incomingFilter = incomingDeckId === "A" ? this.deckAFilter : this.deckBFilter;
 
     // Keep outgoing deck playing uninterrupted at full volume while staging standby at targetSec.
     this.clearDeckPauseTimer(incomingDeckId);
     incoming.pause();
     this.setStandbyDeckTrack(track);
-    this.resetSingleDeckFilter(incomingDeckId, incomingFilter, false);
-    incoming.volume = 0;
+    this.deckLockedGain[incomingDeckId] = this.deckLockedGain[outgoingDeckId];
+    this.deckEffectiveLufs[incomingDeckId] = this.deckEffectiveLufs[outgoingDeckId];
+    this.assertDeckNeutral(incomingDeckId);
+    const inGainNode = incomingDeckId === "A" ? this.deckAGain : this.deckBGain;
+    if (inGainNode && this.audioCtx) {
+      try {
+        inGainNode.gain.cancelScheduledValues(this.audioCtx.currentTime);
+      } catch {
+        // ignore
+      }
+      inGainNode.gain.value = 0;
+    }
+    incoming.volume =
+      this.audioCtx?.state === "running" && this.deckAGain && this.deckBGain && !this.usingFallbackDeck
+        ? 1
+        : 0;
     this.setDeckCrossfadeGain(incomingDeckId, 0.0);
     this.setElementPlaybackRate(incoming, this.playbackSpeed);
 
@@ -3614,7 +5961,18 @@ export class DualDeckAudioEngine {
 
   seek(timeSec: number) {
     if (!this.currentTrack || !Number.isFinite(timeSec)) return;
-    const clamped = Math.max(0, Math.min(this.currentTrack.durationSecs || 0, timeSec));
+    const elDur = this.currentTrack.streamUrl
+      ? (() => {
+          const d = this.getActiveElement().duration;
+          return Number.isFinite(d) && d > 0 ? d : 0;
+        })()
+      : 0;
+    const maxDur = Math.max(
+      this.usingNativeRust ? this.nativeDurationSec || 0 : 0,
+      elDur,
+      this.currentTrack.durationSecs || 0
+    );
+    const clamped = maxDur > 0 ? Math.max(0, Math.min(maxDur, timeSec)) : Math.max(0, timeSec);
     const wasTransitioning =
       this.isTransitioning ||
       this.autoMixStatus !== null ||
@@ -3670,7 +6028,7 @@ export class DualDeckAudioEngine {
     this.emit();
   }
 
-  /** Jump to crossfade window before track end so user can immediately preview AutoMix! */
+  /** Jump to crossfade window before track end so user can immediately preview AutoMix / Myxer! */
   previewAutoMixNow() {
     if (!this.currentTrack) return;
     const dur = this.usingNativeRust
@@ -3678,11 +6036,104 @@ export class DualDeckAudioEngine {
       : this.currentTrack.streamUrl && Number.isFinite(this.getActiveElement().duration)
         ? this.getActiveElement().duration
         : this.currentTrack.durationSecs || 180;
-    const target = Math.max(0, dur - 9);
+    let target = Math.max(0, dur - 9);
+    if (this.transitionMode === "myxer" && !IS_GAMIFY_LITE) {
+      if (!this.nextMyxerPlan) {
+        this.refreshNextMyxerPlan();
+      }
+      if (this.nextMyxerPlan && this.nextMyxerPlan.move !== "gapless_album") {
+        target = Math.max(0, Math.min(dur - 3, this.nextMyxerPlan.mixOutSec - 2.5));
+      }
+    }
     this.seek(target);
     if (!this.isPlaying) {
       void this.togglePlay();
     }
+  }
+
+  /**
+   * Zero-cost live active-deck RMS watchdog for Myxer v3:
+   * learns the track's body RMS (20%..72%) and detects sustained ramp-down knees
+   * (<= bodyRmsDb - 4.5 dB for >= 900ms) inside the final 28s so even v1/unindexed
+   * tracks trigger Track B early when they start dying down.
+   */
+  private sampleLiveMyxerRampDown(
+    trackId: string,
+    currentTime: number,
+    duration: number
+  ): boolean {
+    if (this.myxerLiveTrackId !== trackId) {
+      this.myxerLiveTrackId = trackId;
+      this.myxerBodyRmsDb = null;
+      this.myxerBodyRmsSamples = 0;
+      this.myxerRampDownSinceMs = null;
+    }
+    if (!this.analyserNode || !this.isPlaying || this.isTransitioning) {
+      return false;
+    }
+    const fftLen = this.analyserNode.fftSize || 128;
+    if (!this.myxerTimeDomainBuf || this.myxerTimeDomainBuf.length !== fftLen) {
+      this.myxerTimeDomainBuf = new Float32Array(new ArrayBuffer(fftLen * 4));
+    }
+    let sumSq = 0;
+    if (typeof this.analyserNode.getFloatTimeDomainData === "function") {
+      this.analyserNode.getFloatTimeDomainData(this.myxerTimeDomainBuf);
+      for (let i = 0; i < this.myxerTimeDomainBuf.length; i++) {
+        const s = this.myxerTimeDomainBuf[i];
+        sumSq += s * s;
+      }
+    } else if (typeof this.analyserNode.getByteTimeDomainData === "function" && this.analyserBuffer) {
+      this.analyserNode.getByteTimeDomainData(this.analyserBuffer);
+      for (let i = 0; i < this.analyserBuffer.length; i++) {
+        const s = (this.analyserBuffer[i] - 128) / 128;
+        sumSq += s * s;
+      }
+    } else {
+      return false;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, this.myxerTimeDomainBuf.length));
+    const db = 20 * Math.log10(Math.max(1e-5, rms));
+
+    const frac = duration > 0 ? currentTime / duration : 0;
+    // Learn steady body loudness between 20% and 72% of the song
+    if (frac >= 0.2 && frac <= 0.72 && db > -40) {
+      this.myxerBodyRmsDb =
+        this.myxerBodyRmsDb === null ? db : this.myxerBodyRmsDb * 0.88 + db * 0.12;
+      this.myxerBodyRmsSamples++;
+      this.myxerRampDownSinceMs = null;
+      return false;
+    }
+
+    // Monitor for sustained ramp-down knee inside user's earlyMixWindowSec (disabled if 0s)
+    const earlyWindow = this.myxerTuning.earlyMixWindowSec;
+    if (earlyWindow <= 0) {
+      this.myxerRampDownSinceMs = null;
+      return false;
+    }
+    // Calm-track guard: naturally quiet/acoustic tracks (bodyRmsDb < -22 dB) must NEVER be cut early by RMS dips
+    if (this.myxerBodyRmsDb !== null && this.myxerBodyRmsDb < -22) {
+      this.myxerRampDownSinceMs = null;
+      return false;
+    }
+    const minWatchSec = Math.max(duration * 0.8, duration - Math.min(earlyWindow, 14));
+    if (
+      currentTime >= minWatchSec &&
+      this.myxerBodyRmsDb !== null &&
+      this.myxerBodyRmsSamples >= 6
+    ) {
+      // Require an unmistakable -10.5 dB true fade-out sustained >= 2.4s so 1-2s musical breaks never end a song early
+      const dropThresh = Math.max(-48, this.myxerBodyRmsDb - 10.5);
+      if (db <= dropThresh && db > -54) {
+        const now = Date.now();
+        if (this.myxerRampDownSinceMs === null) {
+          this.myxerRampDownSinceMs = now;
+        }
+        return now - this.myxerRampDownSinceMs >= 2400;
+      } else if (db > dropThresh + 2.0) {
+        this.myxerRampDownSinceMs = null;
+      }
+    }
+    return false;
   }
 
   private checkTransitionTrigger(deck: HTMLAudioElement) {
@@ -3699,6 +6150,60 @@ export class DualDeckAudioEngine {
     const corsOrigin = getCrossOriginKey(this.nextTrack.streamUrl);
     if (corsOrigin && this.corsBlockedOrigins.has(corsOrigin)) return;
 
+    if (this.transitionMode === "myxer" && !IS_GAMIFY_LITE && this.currentTrack) {
+      if (!this.nextMyxerPlan) {
+        this.refreshNextMyxerPlan();
+      }
+      const myxerPlan = this.nextMyxerPlan;
+      if (!myxerPlan || myxerPlan.move === "gapless_album") {
+        // Respect consecutive album tracks with clean gapless handoff
+        return;
+      }
+      const duration = deck.duration;
+      if (!Number.isFinite(duration) || duration <= 12) return;
+      const outgoingEnv = this.getTrackSweetFadeEnvelope(this.currentTrack?.id);
+      const outGamifai = this.gamifyMixPlusEnabled
+        ? getCachedGamifaiProfile(this.currentTrack.id)
+        : null;
+      const isCalmTrack = Boolean(outGamifai && outGamifai.bodyEnergy < 52);
+      const maxSweetFadeTrim = isCalmTrack ? 4.5 : SWEET_FADE_TAIL_SCAN_SEC;
+      const effectiveEndSec =
+        outgoingEnv &&
+        outgoingEnv.outroDecaySec > 0 &&
+        outgoingEnv.outroDecaySec < duration - 0.5
+          ? Math.min(duration, Math.max(duration - maxSweetFadeTrim, outgoingEnv.outroDecaySec))
+          : duration;
+
+      // 1. Honor Myxer v3's beat-quantized ramp-down / vocal-relay mixOutSec bounded by earlyMixWindowSec
+      const earlyWindow = isCalmTrack ? 0 : this.myxerTuning.earlyMixWindowSec;
+      const fallbackMixOut = Math.max(0, effectiveEndSec - myxerPlan.crossfadeSecs);
+      const minProtectedSec =
+        earlyWindow <= 0
+          ? fallbackMixOut
+          : Math.max(duration * 0.78, effectiveEndSec - Math.max(myxerPlan.crossfadeSecs + 2.5, earlyWindow));
+      const plannedMixOut =
+        Number.isFinite(myxerPlan.mixOutSec) && myxerPlan.mixOutSec > 0
+          ? Math.max(minProtectedSec, Math.min(effectiveEndSec - 1.5, myxerPlan.mixOutSec))
+          : fallbackMixOut;
+      const effectiveMixOutSec = Math.min(plannedMixOut, fallbackMixOut);
+
+      if (deck.currentTime >= effectiveMixOutSec && deck.currentTime < duration - 0.25) {
+        this.triggerDualDeckMyxer(myxerPlan);
+        return;
+      }
+
+      // 2. Live active-deck ramp-down watchdog (catches early fade-outs on v1 / unindexed tracks)
+      const liveRampDown = this.sampleLiveMyxerRampDown(
+        this.currentTrack.id,
+        deck.currentTime,
+        duration
+      );
+      if (liveRampDown && deck.currentTime >= minProtectedSec && deck.currentTime < duration - 1.2) {
+        this.triggerDualDeckMyxer(myxerPlan);
+      }
+      return;
+    }
+
     const plan = computeAutoMixPlan(
       this.transitionMode,
       this.currentTrack?.bpm,
@@ -3710,7 +6215,16 @@ export class DualDeckAudioEngine {
     const duration = deck.duration;
     if (!Number.isFinite(duration) || duration <= 12) return;
 
-    const remaining = duration - deck.currentTime;
+    const outgoingEnv = this.getTrackSweetFadeEnvelope(this.currentTrack?.id);
+    const effectiveEndSec =
+      !IS_GAMIFY_LITE &&
+      outgoingEnv &&
+      outgoingEnv.outroDecaySec > 0 &&
+      outgoingEnv.outroDecaySec < duration - 0.5
+        ? Math.min(duration, Math.max(duration - SWEET_FADE_TAIL_SCAN_SEC, outgoingEnv.outroDecaySec))
+        : duration;
+
+    const remaining = effectiveEndSec - deck.currentTime;
     if (remaining > 0 && remaining <= plan.crossfadeSecs) {
       this.triggerDualDeckAutoMix(plan);
     }
@@ -3732,26 +6246,30 @@ export class DualDeckAudioEngine {
     const incomingDeckId: "A" | "B" = this.activeDeck === "A" ? "B" : "A";
     const outgoing = this.getActiveDeckElement();
     const incoming = this.getStandbyElement();
-    const outFilter = this.getActiveFilter();
-    const inFilter = this.getStandbyFilter();
+    const outgoingHp = this.getDeckHp(outgoingDeckId);
+    const incomingLp = this.getDeckLp(incomingDeckId);
     const incomingCorsOrigin = getCrossOriginKey(incomingTrack.streamUrl);
 
     this.clearDeckPauseTimer(outgoingDeckId);
     this.clearDeckPauseTimer(incomingDeckId);
     this.setStandbyDeckTrack(incomingTrack);
+    this.applyReplayGainToDecks(true);
+    this.assertDeckNeutral(outgoingDeckId);
+    this.assertDeckNeutral(incomingDeckId);
     this.setDeckCrossfadeGain(outgoingDeckId, 1.0);
     this.setDeckCrossfadeGain(incomingDeckId, 0.0);
 
-    if (plan.eqSweep && outFilter && inFilter) {
-      // Never switch filter .type on the audible outgoing deck; incoming deck is silent (fade = 0).
-      this.configureDeckFilterSafe(outgoingDeckId, outFilter, "highpass", 20, 0.707);
-      this.configureDeckFilterSafe(incomingDeckId, inFilter, "lowpass", 900, 0.707);
+    if (plan.eqSweep && outgoingHp && incomingLp) {
+      this.setFilterFrequencySmooth(outgoingHp, 10, true);
+      this.setFilterFrequencySmooth(incomingLp, 1100, true);
     }
 
     const cuePlan = computeSmartCueInPlan(
       this.currentTrack,
       incomingTrack,
-      this.smartSkipEnabled
+      this.smartSkipEnabled,
+      false,
+      this.getTrackSweetFadeEnvelope(incomingTrack.id)
     );
 
     const matchesIncomingSrc =
@@ -3760,17 +6278,34 @@ export class DualDeckAudioEngine {
     if (!matchesIncomingSrc) {
       incoming.src = incomingTrack.streamUrl;
     }
-    incoming.volume = 0;
+    const autoMixWebAudioActive = Boolean(
+      this.audioCtx?.state === "running" && this.deckAGain && this.deckBGain && !this.usingFallbackDeck
+    );
+    if (this.audioCtx) {
+      const inGain = incomingDeckId === "A" ? this.deckAGain : this.deckBGain;
+      if (inGain) {
+        try {
+          inGain.gain.cancelScheduledValues(this.audioCtx.currentTime);
+        } catch {
+          // ignore
+        }
+        inGain.gain.value = 0;
+      }
+    }
+    incoming.volume = autoMixWebAudioActive ? 1 : 0;
     this.applyCueInWhenReady(incoming, cuePlan.cueInSec);
     const isWebKitGtk =
       typeof document !== "undefined" &&
       document.documentElement.dataset.webkitGtk === "true";
-    // Apply BPM-matched entry tempo on Chromium/Web (skipping live rate changes on WebKitGTK/GStreamer)
-    const entryRate =
-      this.smartSkipEnabled && !isWebKitGtk
-        ? this.playbackSpeed * cuePlan.stretchRatio
-        : this.playbackSpeed;
+    // Skip micro-stretches (< 1.2%) to avoid browser WSOLA artifacts; return smoothly inside the fade.
+    const needsTempoMatch =
+      this.smartSkipEnabled && !isWebKitGtk && Math.abs(cuePlan.stretchRatio - 1.0) >= 0.012;
+    const entryRate = needsTempoMatch
+      ? this.playbackSpeed * cuePlan.stretchRatio
+      : this.playbackSpeed;
     this.setElementPlaybackRate(incoming, entryRate);
+    let incomingPlayResolved = false;
+    const transitionStartedAt = Date.now();
     const silenceIfStaleIncoming = () => {
       const reusedByCurrentOp =
         this.wantsPlay &&
@@ -3790,6 +6325,7 @@ export class DualDeckAudioEngine {
     };
     Promise.resolve(incoming.play())
       .then(() => {
+        incomingPlayResolved = true;
         if (opId !== this.playbackOpId || !this.isTransitioning) {
           silenceIfStaleIncoming();
         }
@@ -3805,7 +6341,7 @@ export class DualDeckAudioEngine {
           if (this.isTransitioning && this.nextTrack?.id === incomingTrack.id) {
             this.standbyCorsFailed = true;
             outgoing.volume = this.getDeckNominalVolume();
-            this.resetSingleDeckFilter(outgoingDeckId, outFilter, false);
+            this.assertDeckNeutral(outgoingDeckId);
           }
         }
       });
@@ -3823,6 +6359,20 @@ export class DualDeckAudioEngine {
         }
         return;
       }
+
+      // Zero Dead-Air Gate: hold outgoing deck at 100% until incoming.play() resolves
+      // (or 1200ms watchdog elapses / outgoing has < 1.2s remaining).
+      if (!this.standbyCorsFailed && step === 0) {
+        const waitedMs = Date.now() - transitionStartedAt;
+        const outRemaining =
+          Number.isFinite(outgoing.duration) && outgoing.duration > 0
+            ? outgoing.duration - outgoing.currentTime
+            : 10;
+        if (!incomingPlayResolved && waitedMs < 1200 && outRemaining > 1.2) {
+          return;
+        }
+      }
+
       step++;
       const p = Math.min(1, step / steps);
 
@@ -3832,29 +6382,38 @@ export class DualDeckAudioEngine {
         incoming.volume = 0;
         this.setDeckCrossfadeGain(outgoingDeckId, 1.0);
         this.setDeckCrossfadeGain(incomingDeckId, 0.0);
-        this.resetSingleDeckFilter(outgoingDeckId, outFilter, false);
+        this.assertDeckNeutral(outgoingDeckId);
       } else {
-        // Equal-power crossfade + loudness-matched entry gain blending smoothly to unity
         const outCurve = Math.cos(p * Math.PI * 0.5);
         const inCurve = Math.sin(p * Math.PI * 0.5);
-        const loudnessBlend = 1 + (cuePlan.loudnessMatchGain - 1) * (1 - p);
-        outgoing.volume = outCurve * nominalVol;
-        incoming.volume = Math.min(1, inCurve * nominalVol * loudnessBlend);
-        this.setDeckCrossfadeGain(outgoingDeckId, outCurve);
-        this.setDeckCrossfadeGain(incomingDeckId, Math.min(1.35, inCurve * loudnessBlend));
+        // Never apply double loudnessBlend when ReplayGain / Matched Loudness already matches decks
+        const loudnessBlend =
+          this.eqSettings.replayGain !== "off"
+            ? 1.0
+            : 1 + (cuePlan.loudnessMatchGain - 1) * (1 - p);
 
-        // Sweeping EQ filters smoothly via setTargetAtTime so basslines never clash or pop
-        if (plan.eqSweep && outFilter && inFilter) {
-          if (outFilter.type === "highpass") {
-            this.setFilterFrequencySmooth(outFilter, 20 + p * 400); // 20Hz -> 420Hz
-          } else if (outFilter.type === "lowpass") {
-            this.setFilterFrequencySmooth(outFilter, 20000 - Math.pow(p, 0.7) * 18800); // 20kHz -> 1200Hz
-          }
-          if (inFilter.type === "lowpass") {
-            this.setFilterFrequencySmooth(inFilter, 900 + Math.pow(p, 1.6) * 19100); // 900Hz -> 20kHz
-          } else if (inFilter.type === "highpass") {
-            this.setFilterFrequencySmooth(inFilter, 420 - p * 400); // 420Hz -> 20Hz
-          }
+        if (autoMixWebAudioActive) {
+          outgoing.volume = 1;
+          incoming.volume = 1;
+        } else {
+          outgoing.volume = outCurve * nominalVol;
+          incoming.volume = Math.min(1, inCurve * nominalVol * loudnessBlend);
+        }
+        this.setDeckCrossfadeGain(outgoingDeckId, outCurve);
+        this.setDeckCrossfadeGain(incomingDeckId, Math.min(1.0, inCurve * loudnessBlend));
+
+        // Symmetric gentle HPF-out / LPF-in (identical on A->B and B->A)
+        if (plan.eqSweep && outgoingHp && incomingLp) {
+          this.setFilterFrequencySmooth(outgoingHp, 10 + p * 270); // 10Hz -> 280Hz
+          this.setFilterFrequencySmooth(incomingLp, 1100 + Math.pow(p, 1.5) * 20900); // 1.1kHz -> 22kHz
+        }
+
+        // Glide playbackRate smoothly back to native 1.0x during p = 0.55..1.0 so solo playback
+        // is 100% native 1.0x PCM with zero mid-verse WSOLA vocal/treble snap!
+        if (needsTempoMatch && p >= 0.55) {
+          const rp = Math.min(1, (p - 0.55) / 0.45);
+          const curRate = entryRate + (this.playbackSpeed - entryRate) * rp;
+          this.setElementPlaybackRate(incoming, curRate);
         }
       }
 
@@ -3884,14 +6443,346 @@ export class DualDeckAudioEngine {
             (handedOffCorsOrigin && this.corsBlockedOrigins.has(handedOffCorsOrigin))
         );
 
+        this.latchLastEffectiveLufs(this.deckEffectiveLufs[outgoingDeckId]);
         this.standbyCorsFailed = false;
         this.activeDeck = incomingDeckId;
         this.currentTrack = handedOff;
         this.nextTrack = null;
+        this.syncUntaggedLoudnessState(true);
         this.setDeckCrossfadeGain(incomingDeckId, 1.0);
-        this.resetSingleDeckFilter(incomingDeckId, inFilter, false);
+        this.applyReplayGainToDecks();
+        this.assertDeckNeutral(incomingDeckId);
         this.silenceNonActiveDecks(incomingDeckId);
-        this.resetSingleDeckFilter(outgoingDeckId, outFilter, false);
+        this.assertDeckNeutral(outgoingDeckId);
+        this.isTransitioning = false;
+        this.autoMixStatus = null;
+
+        if (needsCorsFallback && handedOff) {
+          incoming.pause();
+          this.handedOffTrackId = null;
+          const opIdBeforeCallback = this.playbackOpId;
+          try {
+            this.onTrackEndedCallback?.();
+          } finally {
+            this.handedOffTrackId = null;
+          }
+          if (this.playbackOpId === opIdBeforeCallback && this.currentTrack?.id === handedOff.id) {
+            void this.playViaFallbackDeck(
+              handedOff,
+              ++this.playbackOpId,
+              this.wantsPlay || this.isPlaying,
+              0
+            );
+          }
+        } else {
+          this.handedOffTrackId = handedOff?.id ?? null;
+          try {
+            this.onTrackEndedCallback?.();
+          } finally {
+            this.handedOffTrackId = null;
+          }
+        }
+      }
+    }, intervalMs);
+  }
+
+  /**
+   * Gamify Myxer (AutoMix v2): executes beatgrid-aligned, phrase-aware DJ moves
+   * (3-band downbeat bass swap, vocal mid-band ducking, tempo-synced Echo-Out,
+   * resonant Filter Sweep, Downbeat Hard Cut, 4-beat Loop-Out Extend, and
+   * 8-bar key-locked post-mix tempo return).
+   */
+  private triggerDualDeckMyxer(plan: MyxerTransitionPlan) {
+    const incomingTrack = this.nextTrack;
+    const outgoingTrack = this.currentTrack;
+    if (this.repeatMode === "one" || !incomingTrack?.streamUrl) return;
+
+    const opId = this.playbackOpId;
+    this.isTransitioning = true;
+    this.standbyCorsFailed = false;
+    this.clearPostMixTempoTimer();
+    this.stopMyxerLoopOut();
+
+    const outgoingDeckId: "A" | "B" = this.activeDeck;
+    const incomingDeckId: "A" | "B" = this.activeDeck === "A" ? "B" : "A";
+    const outgoing = this.getActiveDeckElement();
+    const incoming = this.getStandbyElement();
+    const outgoingHp = this.getDeckHp(outgoingDeckId);
+    const incomingCorsOrigin = getCrossOriginKey(incomingTrack.streamUrl);
+
+    this.clearDeckPauseTimer(outgoingDeckId);
+    this.clearDeckPauseTimer(incomingDeckId);
+    this.setStandbyDeckTrack(incomingTrack);
+    this.applyReplayGainToDecks(true);
+    this.assertDeckNeutral(outgoingDeckId);
+    this.assertDeckNeutral(incomingDeckId);
+    this.setDeckCrossfadeGain(outgoingDeckId, 1.0);
+    this.setDeckCrossfadeGain(incomingDeckId, 0.0);
+
+    // Prepare initial clean deck EQ state (zero echo, zero muffled LPF/HPF; <160 Hz sub-bass handoff only)
+    this.resetMyxerDspState();
+    const safeVocalDuckDb = plan.vocalDuckDb < 0 ? Math.max(-2.5, plan.vocalDuckDb) : 0;
+    if (
+      plan.move === "harmonic_blend" ||
+      plan.move === "vocal_relay" ||
+      plan.move === "energy_glide" ||
+      plan.move === "loop_out_extend" ||
+      plan.move === "hard_cut"
+    ) {
+      // Gentle incoming sub-bass tuck (-9 dB at 160 Hz) while keeping vocals & highs 100% open (0 dB)
+      this.setDeckIsoBands(incomingDeckId, -9, 0, 0, 0.015);
+      this.setDeckIsoBands(outgoingDeckId, 0, 0, 0, 0.015);
+    }
+
+    // Optional 4-beat Loop-Out Extend buffer source when outgoing track has an abrupt ending
+    if (
+      plan.move === "loop_out_extend" &&
+      outgoingTrack?.id &&
+      this.audioCtx &&
+      this.vocalStage
+    ) {
+      const outroBuf = this.myxerOutroBuffers.get(outgoingTrack.id);
+      if (outroBuf && outroBuf.duration > 3) {
+        try {
+          const bpm = plan.outgoingBpm ?? 120;
+          const loopLen = Math.min(4.0, Math.max(1.2, (60 / bpm) * plan.loopBeatCount));
+          const loopEnd = Math.max(loopLen + 0.1, outroBuf.duration - 0.15);
+          const loopStart = Math.max(0, loopEnd - loopLen);
+          const src = this.audioCtx.createBufferSource();
+          src.buffer = outroBuf;
+          src.loop = true;
+          src.loopStart = loopStart;
+          src.loopEnd = loopEnd;
+          const loopGain = this.audioCtx.createGain();
+          loopGain.gain.value = 0.0;
+          src.connect(loopGain);
+          if (outgoingHp) {
+            loopGain.connect(outgoingHp);
+          } else {
+            loopGain.connect(this.vocalStage.input);
+          }
+          src.start(0, loopStart);
+          this.setAudioParamSmooth(loopGain.gain, 0.55, 0.08);
+          this.myxerLoopSource = src;
+          this.myxerLoopGain = loopGain;
+        } catch {
+          this.stopMyxerLoopOut();
+        }
+      }
+    }
+
+    const fallbackCuePlan = computeSmartCueInPlan(
+      outgoingTrack,
+      incomingTrack,
+      this.smartSkipEnabled,
+      false,
+      this.getTrackSweetFadeEnvelope(incomingTrack.id)
+    );
+    const effectiveCueInSec = plan.cueInSec > 0.1 ? plan.cueInSec : fallbackCuePlan.cueInSec;
+
+    const matchesIncomingSrc =
+      isSameTrackStreamUrl(incoming.src, incomingTrack.streamUrl) ||
+      isSameTrackStreamUrl(incoming.getAttribute("src"), incomingTrack.streamUrl);
+    if (!matchesIncomingSrc) {
+      incoming.src = incomingTrack.streamUrl;
+    }
+    const myxerWebAudioActive = Boolean(
+      this.audioCtx?.state === "running" && this.deckAGain && this.deckBGain && !this.usingFallbackDeck
+    );
+    // Ensure incoming deck gain is immediately 0 before play() so there is zero entry pop
+    if (this.audioCtx) {
+      const inGain = incomingDeckId === "A" ? this.deckAGain : this.deckBGain;
+      if (inGain) {
+        try {
+          inGain.gain.cancelScheduledValues(this.audioCtx.currentTime);
+        } catch {
+          // ignore
+        }
+        inGain.gain.value = 0;
+      }
+    }
+    incoming.volume = myxerWebAudioActive ? 1 : 0;
+    this.applyCueInWhenReady(incoming, effectiveCueInSec);
+
+    const isWebKitGtk =
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.webkitGtk === "true";
+    // Skip micro-stretches (< 1.2%) so Chromium doesn't engage WSOLA unnecessarily
+    const needsMyxerTempo =
+      !isWebKitGtk && Math.abs(plan.initialPlaybackRate - 1.0) >= 0.012;
+    const entryRate = needsMyxerTempo
+      ? this.playbackSpeed * plan.initialPlaybackRate
+      : this.playbackSpeed;
+    this.setElementPlaybackRate(incoming, entryRate);
+    let incomingPlayResolved = false;
+    const transitionStartedAt = Date.now();
+
+    const silenceIfStaleIncoming = () => {
+      const reusedByCurrentOp =
+        this.wantsPlay &&
+        this.currentTrack?.id !== incomingTrack.id &&
+        (this.activeDeck === incomingDeckId ||
+          this.transitioningIntoTrackId === this.currentTrack?.id) &&
+        isSameTrackStreamUrl(incoming.src, this.currentTrack?.streamUrl);
+      if (!reusedByCurrentOp) {
+        incoming.pause();
+        try {
+          incoming.volume = 0;
+        } catch {
+          // ignore
+        }
+        this.setDeckCrossfadeGain(incomingDeckId, 0);
+      }
+    };
+
+    Promise.resolve(incoming.play())
+      .then(() => {
+        incomingPlayResolved = true;
+        if (opId !== this.playbackOpId || !this.isTransitioning) {
+          silenceIfStaleIncoming();
+        }
+      })
+      .catch((err) => {
+        if (opId !== this.playbackOpId) {
+          silenceIfStaleIncoming();
+          return;
+        }
+        const errName = err instanceof Error ? err.name : "";
+        if (errName !== "NotAllowedError" && errName !== "AbortError" && incomingCorsOrigin) {
+          this.corsBlockedOrigins.add(incomingCorsOrigin);
+          if (this.isTransitioning && this.nextTrack?.id === incomingTrack.id) {
+            this.standbyCorsFailed = true;
+            outgoing.volume = this.getDeckNominalVolume();
+            this.resetMyxerDspState();
+            this.assertDeckNeutral(outgoingDeckId);
+          }
+        }
+      });
+
+    const fadeSec = Math.max(1.2, plan.crossfadeSecs);
+    const steps = plan.move === "hard_cut" ? 24 : 40;
+    const intervalMs = (fadeSec * 1000) / steps;
+    let step = 0;
+    let bassSwapped = false;
+
+    this.clearFadeTimer();
+    this.fadeTimer = window.setInterval(() => {
+      if (!this.isTransitioning || opId !== this.playbackOpId) {
+        this.clearFadeTimer();
+        if (opId !== this.playbackOpId) {
+          silenceIfStaleIncoming();
+        }
+        return;
+      }
+
+      // Zero Dead-Air Gate: hold outgoing deck at full 100% until incoming.play() resolves
+      // (or 1200ms watchdog elapses / outgoing has < 1.2s remaining).
+      if (!this.standbyCorsFailed && step === 0) {
+        const waitedMs = Date.now() - transitionStartedAt;
+        const outRemaining =
+          Number.isFinite(outgoing.duration) && outgoing.duration > 0
+            ? outgoing.duration - outgoing.currentTime
+            : 10;
+        if (!incomingPlayResolved && waitedMs < 1200 && outRemaining > 1.2) {
+          return;
+        }
+      }
+
+      step++;
+      const p = Math.min(1, step / steps);
+      const nominalVol = this.getDeckNominalVolume();
+
+      if (this.standbyCorsFailed) {
+        outgoing.volume = nominalVol;
+        incoming.volume = 0;
+        this.setDeckCrossfadeGain(outgoingDeckId, 1.0);
+        this.setDeckCrossfadeGain(incomingDeckId, 0.0);
+        this.resetMyxerDspState();
+      } else {
+        // Compute silky zero-echo S-curve equal-power crossfade across all blend moves
+        const s = 0.5 - 0.5 * Math.cos(Math.PI * p);
+        let outCurve = Math.cos(s * Math.PI * 0.5);
+        let inCurve = Math.sin(s * Math.PI * 0.5);
+
+        if (plan.move === "hard_cut") {
+          // Crisp overlapping Power Drop switch (zero silent gap, smooth decisive handoff)
+          outCurve = Math.cos(Math.min(1, p * 1.05) * Math.PI * 0.5);
+          inCurve = Math.sin(Math.min(1, p * 1.1) * Math.PI * 0.5);
+        }
+
+        if (myxerWebAudioActive) {
+          outgoing.volume = 1;
+          incoming.volume = 1;
+        } else {
+          outgoing.volume = outCurve * nominalVol;
+          incoming.volume = inCurve * nominalVol;
+        }
+        this.setDeckCrossfadeGain(outgoingDeckId, outCurve);
+        this.setDeckCrossfadeGain(incomingDeckId, inCurve);
+
+        if (this.myxerLoopGain) {
+          this.setAudioParamSmooth(this.myxerLoopGain.gain, Math.max(0, 0.55 * (1 - p)), 0.04);
+        }
+
+        // Smooth <160 Hz Sub-Bass Glide (180ms time constant, -9 dB — silky handoff with zero thump)
+        if (!bassSwapped && p >= plan.bassSwapAtFraction) {
+          bassSwapped = true;
+          this.setDeckIsoBands(outgoingDeckId, -9, safeVocalDuckDb, 0, 0.18);
+          this.setDeckIsoBands(incomingDeckId, 0, 0, 0, 0.18);
+        } else if (!bassSwapped && safeVocalDuckDb < 0 && p >= 0.25) {
+          this.setDeckIsoBands(outgoingDeckId, 0, safeVocalDuckDb, 0, 0.12);
+        }
+
+        // Glide playbackRate smoothly back to native 1.0x across p = 0.55..1.0 INSIDE the fade
+        // so solo playback is 100% native 1.0x PCM with zero mid-verse WSOLA brightness snap!
+        if (needsMyxerTempo && p >= 0.55) {
+          const rp = Math.min(1, (p - 0.55) / 0.45);
+          const curRate = entryRate + (this.playbackSpeed - entryRate) * rp;
+          this.setElementPlaybackRate(incoming, curRate);
+        }
+      }
+
+      this.autoMixStatus = {
+        outgoingBpm: plan.outgoingBpm ?? undefined,
+        incomingBpm: plan.incomingBpm ?? undefined,
+        stretchRatio: plan.initialPlaybackRate,
+        progressPct: Math.round(p * 100),
+        eqSweep: plan.move !== "hard_cut",
+        compatibilityScore: plan.compatibilityScore,
+        cueInSec: plan.cueInSec,
+        myxerMove: plan.move,
+        myxerLabel: plan.label,
+        preset: plan.preset,
+      };
+      this.emit();
+
+      if (step >= steps) {
+        this.clearFadeTimer();
+        this.setElementPlaybackRate(incoming, this.playbackSpeed);
+        incoming.volume = this.getDeckNominalVolume();
+
+        const handedOff = this.nextTrack;
+        const handedOffCorsOrigin = handedOff?.streamUrl
+          ? getCrossOriginKey(handedOff.streamUrl)
+          : null;
+        const needsCorsFallback = Boolean(
+          this.standbyCorsFailed ||
+            (handedOffCorsOrigin && this.corsBlockedOrigins.has(handedOffCorsOrigin))
+        );
+
+        this.latchLastEffectiveLufs(this.deckEffectiveLufs[outgoingDeckId]);
+        this.standbyCorsFailed = false;
+        this.activeDeck = incomingDeckId;
+        this.currentTrack = handedOff;
+        this.nextTrack = null;
+        this.nextMyxerPlan = null;
+        this.syncUntaggedLoudnessState(true);
+        this.setDeckCrossfadeGain(incomingDeckId, 1.0);
+        this.applyReplayGainToDecks();
+        this.resetMyxerDspState();
+        this.assertDeckNeutral(incomingDeckId);
+        this.silenceNonActiveDecks(incomingDeckId);
+        this.assertDeckNeutral(outgoingDeckId);
         this.isTransitioning = false;
         this.autoMixStatus = null;
 
@@ -4166,6 +7057,7 @@ export class DualDeckAudioEngine {
         isTransitioning: this.isTransitioning,
         activeDeck: this.activeDeck,
         autoMixStatus: this.autoMixStatus,
+        nextMyxerPreview: this.getNextMyxerPreview(),
         dspSnapshot,
       });
     }

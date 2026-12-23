@@ -1,15 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { Ban, Download, ListPlus, Mic2, Play, Share2, Shuffle, Sparkles, Users } from "lucide-react";
-import {
-  analyzeAlbumCompletionLocal,
-  checkAlbumCompletionRemote,
-  completeAlbumViaYubal,
-} from "../lib/libraryTools";
+import { Ban, Download, ListPlus, Mic2, Play, Plug, Radio, Share2, Shuffle, Tag, Users } from "lucide-react";
+import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { gamifyPluginRegistry } from "../lib/pluginRegistry";
+import { runDeclarativePluginAction } from "../lib/pluginSidecarClient";
+import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
+import { usePluginEnabled } from "./PluginSlotRenderer";
+import { QuickPicardModal } from "./QuickPicardModal";
 import {
   isDontRecommendAlbum,
   toggleDontRecommendAlbum,
 } from "../lib/smartQueueEngine";
+import { computeAlbumCentroid } from "../lib/smartQueueFlowEngine";
 import { computeClampedMenuPosition, isTouchSheetViewport } from "../lib/viewportMenu";
 import { getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
@@ -30,7 +32,17 @@ export function AlbumContextMenu({
   onClose: () => void;
 }) {
   const tracks = useEmifyStore((s) => s.tracks);
+  const serverConfig = useEmifyStore((s) => s.serverConfig);
+  const gciToolsetEnabled = useEmifyStore((s) => s.gciToolsetEnabled);
   const sessionStatus = useEmifyStore((s) => s.sessionStatus);
+  const pluginSnapshot = useSyncExternalStore(
+    (cb) => gamifyPluginRegistry.subscribe(cb),
+    () => gamifyPluginRegistry.getSnapshotVersion()
+  );
+  const albumPluginActions = useMemo(
+    () => gamifyPluginRegistry.getEnabledActionsForSlot("album-menu"),
+    [pluginSnapshot]
+  );
   const loadAlbumAndPlay = useEmifyStore((s) => s.loadAlbumAndPlay);
   const playTrack = useEmifyStore((s) => s.playTrack);
   const addToQueue = useEmifyStore((s) => s.addToQueue);
@@ -39,6 +51,11 @@ export function AlbumContextMenu({
   const jamSession = useEmifyStore((s) => s.jamSession);
   const jamRole = useEmifyStore((s) => s.jamRole);
   const jamAddTracksBatch = useEmifyStore((s) => s.jamAddTracksBatch);
+  const picardPluginEnabled = usePluginEnabled(PICARD_TAGGER_PLUGIN_ID);
+  const [quickPicardTarget, setQuickPicardTarget] = useState<{
+    album: Album;
+    tracks: Track[];
+  } | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -60,7 +77,17 @@ export function AlbumContextMenu({
     };
   }, [state, onClose]);
 
-  if (!state) return null;
+  if (!state) {
+    return !IS_GAMIFY_LITE && picardPluginEnabled && quickPicardTarget ? (
+      <QuickPicardModal
+        open
+        onClose={() => setQuickPicardTarget(null)}
+        mode="album"
+        album={quickPicardTarget.album}
+        tracks={quickPicardTarget.tracks}
+      />
+    ) : null;
+  }
 
   const { album } = state;
 
@@ -145,6 +172,38 @@ export function AlbumContextMenu({
         onClick={async () => {
           onClose();
           const list = await resolveAlbumTracks();
+          if (list.length > 0) {
+            const st = useEmifyStore.getState();
+            st.startRadio(list[0], "Blend", {
+              seedContext: {
+                kind: "album",
+                label: album.name,
+                artistName: album.artist,
+                albumId: album.id,
+                albumName: album.name,
+                albumCentroid: computeAlbumCentroid(list),
+                seedTrackId: list[0].id,
+              },
+              artists: st.artists,
+              fallbackTracks: list,
+              label: album.name,
+            });
+          } else {
+            void loadAlbumAndPlay(album);
+          }
+        }}
+        className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-violet-500/15 hover:text-white xl:min-h-[32px]"
+      >
+        <Radio className="h-3.5 w-3.5 text-violet-300" />
+        <span>Endless Queue</span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={async () => {
+          onClose();
+          const list = await resolveAlbumTracks();
           list.forEach((t) => addToQueue(t));
           if (list.length > 0) {
             notify(`Added ${list.length} tracks from ${album.name} to queue`);
@@ -176,7 +235,7 @@ export function AlbumContextMenu({
           const hidden = toggleDontRecommendAlbum(album.id);
           notify(
             hidden
-              ? `Won't recommend "${album.name}" (heavy queue/radio penalty)`
+              ? `Won't recommend "${album.name}" (heavy Endless Queue & Flow penalty)`
               : `Recommendations re-enabled for "${album.name}"`,
             { tone: hidden ? "warning" : "default" }
           );
@@ -278,51 +337,59 @@ export function AlbumContextMenu({
         <span>Remove from Offline Cache</span>
       </button>
 
-      {sessionStatus === "authenticated" && (
+      {!IS_GAMIFY_LITE && picardPluginEnabled && (
         <button
           type="button"
           role="menuitem"
+          data-testid="album-ctx-quick-picard"
           onClick={async () => {
             onClose();
-            const cfg = useEmifyStore.getState().serverConfig;
-            try {
-              notify(`Checking "${album.name}" completion…`);
-              const list = await resolveAlbumTracks();
-              let report = analyzeAlbumCompletionLocal(album, list);
-              try {
-                report = await checkAlbumCompletionRemote(cfg, album, list);
-              } catch {
-                // fall back to local heuristic if remote check fails
-              }
-              if (report.missingTracks.length === 0) {
-                notify(`"${album.name}" looks complete (${report.actualCount}/${report.expectedCount} tracks)`, {
-                  tone: "success",
-                });
-                return;
-              }
-              const res = await completeAlbumViaYubal(
-                cfg,
-                album.name,
-                album.artist,
-                report.missingTracks
-              );
-              notify(
-                `Queued ${res.queued} missing track${res.queued === 1 ? "" : "s"} for "${album.name}" via Yubal`,
-                { tone: res.queued > 0 ? "success" : "warning" }
-              );
-            } catch (err) {
-              notify(
-                err instanceof Error ? err.message : "Could not complete album via Yubal",
-                { tone: "warning" }
-              );
-            }
+            const list = await resolveAlbumTracks();
+            setQuickPicardTarget({ album, tracks: list });
           }}
           className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-violet-500/15 hover:text-white xl:min-h-[32px]"
         >
-          <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-          <span>Complete Album (Yubal)</span>
+          <Tag className="h-3.5 w-3.5 text-violet-300" />
+          <span>Quick Picard Fix</span>
         </button>
       )}
+
+      {!IS_GAMIFY_LITE &&
+        albumPluginActions.map(({ plugin, action }) => (
+          <button
+            key={`${plugin.id}:${action.id}`}
+            type="button"
+            role="menuitem"
+            onClick={async () => {
+              onClose();
+              const query = `${album.artist} ${album.name}`.trim();
+              notify(`${action.label}: "${album.name}" via ${plugin.name}…`, { tone: "default" });
+              const res = await runDeclarativePluginAction(
+                plugin,
+                action,
+                serverConfig,
+                gciToolsetEnabled,
+                {
+                  query,
+                  "album.artist": album.artist,
+                  "album.name": album.name,
+                  "album.query": query,
+                }
+              );
+              if (res.ok) {
+                notify(`${action.label}: "${album.name}" queued via ${plugin.name}`, {
+                  tone: "success",
+                });
+              } else {
+                notify(res.error ?? `${plugin.name} action failed.`, { tone: "warning" });
+              }
+            }}
+            className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-emerald-200 transition hover:bg-emerald-500/15 hover:text-white xl:min-h-[32px]"
+          >
+            <Plug className="h-3.5 w-3.5 text-emerald-300" />
+            <span>{action.label}</span>
+          </button>
+        ))}
     </div>
   );
 
@@ -337,8 +404,29 @@ export function AlbumContextMenu({
     menuBody
   );
 
+  const quickModal =
+    !IS_GAMIFY_LITE && picardPluginEnabled && quickPicardTarget ? (
+      <QuickPicardModal
+        open
+        onClose={() => setQuickPicardTarget(null)}
+        mode="album"
+        album={quickPicardTarget.album}
+        tracks={quickPicardTarget.tracks}
+      />
+    ) : null;
+
   if (typeof document !== "undefined") {
-    return createPortal(content, document.body);
+    return (
+      <>
+        {createPortal(content, document.body)}
+        {quickModal}
+      </>
+    );
   }
-  return content;
+  return (
+    <>
+      {content}
+      {quickModal}
+    </>
+  );
 }

@@ -169,7 +169,7 @@ async fn catalog_and_sendspin_install_bundle_etag_pair_stream_delete_lifecycle()
         .join("manifest.json")
         .is_file());
 
-    // 5. Appears in /api/v1/plugins alongside the 4 built-in plugins (yubal-ingest intact).
+    // 5. Appears in /api/v1/plugins alongside the 3 core built-in plugins.
     let list_resp: CompanionPluginsResponse = http
         .get(format!("{base}/api/v1/plugins"))
         .header("x-emify-user", "alice")
@@ -462,4 +462,96 @@ async fn install_plugin_rejects_oversized_ui_slots() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn bundle_endpoint_redacts_operator_secrets_and_install_strips_custom_secrets() {
+    let nav = MockNavidromeServer::start().await;
+    let (base, tmp) = spawn_isolated_companion(nav.url.clone(), false).await;
+    let http = Client::new();
+
+    // C1: API-installed custom plugin with authToken / authTokenEnv has them stripped
+    let install_resp = http
+        .post(format!("{base}/api/v1/plugins/install"))
+        .header("x-emify-user", "alice")
+        .header("x-emify-pass", "secret")
+        .json(&json!({
+            "acceptPermissions": true,
+            "manifest": {
+                "id": "safe-ext-plugin",
+                "name": "Safe External",
+                "version": "1.0.0",
+                "description": "Public HTTPS plugin",
+                "permissions": ["companion-proxy"],
+                "externalService": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "authToken": "should-be-stripped",
+                    "authTokenEnv": "EMIFY_SHARE_SECRET"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(install_resp.status(), StatusCode::CREATED);
+    let persisted_raw = std::fs::read_to_string(
+        tmp.path()
+            .join("plugins")
+            .join("safe-ext-plugin")
+            .join("manifest.json"),
+    )
+    .unwrap();
+    assert!(!persisted_raw.contains("should-be-stripped"));
+    assert!(!persisted_raw.contains("EMIFY_SHARE_SECRET"));
+
+    // H1: Operator-provisioned manifest on disk with authToken / authTokenEnv MUST be redacted by /bundle
+    let op_dir = tmp.path().join("plugins").join("operator-sidecar");
+    std::fs::create_dir_all(&op_dir).unwrap();
+    let mut op_bundle: PluginBundle = serde_json::from_value(json!({
+        "manifest": {
+            "id": "operator-sidecar",
+            "name": "Operator Sidecar",
+            "version": "1.0.0",
+            "description": "Operator-provisioned",
+            "enabled": true,
+            "capabilities": [],
+            "endpoints": [],
+            "origin": "operator",
+            "source": "companion",
+            "permissions": ["companion-proxy"],
+            "installState": "installed",
+            "sha256": "",
+            "externalService": {
+                "baseUrl": "http://127.0.0.1:4535",
+                "authToken": "top-secret-operator-token",
+                "authTokenEnv": "EMIFY_PLUGIN_TOKEN_SIDECAR"
+            }
+        },
+        "capabilities": [],
+        "endpoints": [],
+        "uiSlots": [],
+        "sha256": ""
+    }))
+    .unwrap();
+    let real_sha = emify_companion::plugins::compute_bundle_sha256(&op_bundle).unwrap();
+    op_bundle.sha256 = real_sha.clone();
+    op_bundle.manifest.sha256 = real_sha;
+    std::fs::write(
+        op_dir.join("bundle.json"),
+        serde_json::to_vec_pretty(&op_bundle).unwrap(),
+    )
+    .unwrap();
+
+    let bundle_resp = http
+        .get(format!("{base}/api/v1/plugins/operator-sidecar/bundle"))
+        .header("x-emify-user", "alice")
+        .header("x-emify-pass", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bundle_resp.status(), StatusCode::OK);
+    let body_text = bundle_resp.text().await.unwrap();
+    assert!(!body_text.contains("top-secret-operator-token"));
+    assert!(!body_text.contains("EMIFY_PLUGIN_TOKEN_SIDECAR"));
+    assert!(body_text.contains("\"hasServerAuth\":true"));
 }

@@ -1,11 +1,11 @@
 # Maintainer: Gamify
 pkgname=gamify-bin
-pkgver=2.7.0
+pkgver=2.7.1
 pkgrel=1
-pkgdesc="Gamify v2.0.0 — Modern Navidrome & Local Library Music Client (Electron 42 + Native Rust Symphonia/cpal Audio)"
+pkgdesc="Gamify — Modern Self-Hosted & Local Library Music Client (Electron + Native Rust Symphonia/cpal Audio)"
 arch=('x86_64')
-url="https://music.nodemi.nl"
-license=('MIT')
+url="https://github.com/Gamim3/Gamify"
+license=('AGPL-3.0-only')
 depends=('gtk3' 'nss' 'alsa-lib')
 optdepends=('gamify-connect-integrated: Optional GCI - Toolset add-on for local Casting, Music Ingest, On-Disk Library Tools, and Richer Scrobbling & Metadata')
 provides=('gamify')

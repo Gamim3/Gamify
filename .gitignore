@@ -46,9 +46,9 @@ Thumbs.db
 dist-electron/
 backups/
 
-# Private non-pushable plugins (Yubal, Dev Inspector, Lunatics SpotiDrome/JamiDrome)
+# Private local plugins
 gamify-private-plugins/
-# Private non-pushable roadmaps, internal dev manuals & audit reports
+# Private local docs
 gamify-private-docs/
 AGENTS.md
 **/__pycache__/

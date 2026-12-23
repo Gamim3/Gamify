@@ -1,7 +1,7 @@
 # Maintainer: Gamime - Nodemi
 # Optional Add-on Package for Gamify Desktop: Gamify Link Toolset
 pkgname=gamify-connect-integrated
-pkgver=2.7.0
+pkgver=2.7.1
 pkgrel=1
 pkgdesc="Optional Gamify Link Toolset add-on for local Casting, Local Library Upload, On-Disk Library Tools, and Richer Scrobbling & Metadata"
 arch=('x86_64')

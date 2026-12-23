@@ -32,6 +32,7 @@ import com.google.common.util.concurrent.MoreExecutors
 import dev.emify.client.auto.AdaptiveSyncScheduler
 import dev.emify.client.auto.AutoBrowseTree
 import dev.emify.client.auto.AutoSong
+import dev.emify.client.auto.GamifyArtworkContentProvider
 import dev.emify.client.auto.NavCreds
 import dev.emify.client.auto.OfflineTrackStore
 import dev.emify.client.auto.PlaybackStateStore
@@ -60,6 +61,18 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         const val CMD_TOGGLE_SHUFFLE = "dev.emify.client.TOGGLE_SHUFFLE"
         const val CMD_CYCLE_REPEAT = "dev.emify.client.CYCLE_REPEAT"
         const val CMD_START_RADIO = "dev.emify.client.START_RADIO"
+
+        private val TRUSTED_CONTROLLER_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.google.android.projection.gearhead",
+            "com.google.android.gms",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.wearable.app",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.android.car.media",
+            "com.android.car.ui.sharedlibrary"
+        )
 
         private const val MAX_ERROR_RETRIES = 3
         private const val INFINITE_QUEUE_THRESHOLD = 2
@@ -763,8 +776,12 @@ class GamifyMediaLibraryService : MediaLibraryService() {
                         if (streamUrl.isEmpty() && creds != null) {
                             streamUrl = subsonicClient.buildStreamUrl(creds, id)
                         }
-                        if (coverUrl.isEmpty() && creds != null) {
-                            coverUrl = subsonicClient.buildCoverArtUrl(creds, id, 512)
+                        if (coverUrl.isEmpty() || GamifyArtworkContentProvider.containsSubsonicCredentials(coverUrl)) {
+                            coverUrl = if (creds != null) {
+                                GamifyArtworkContentProvider.buildUri(packageName, id, 512).orEmpty()
+                            } else {
+                                ""
+                            }
                         }
                         if (streamUrl.isEmpty()) continue
                         val extras = Bundle().apply {
@@ -1008,12 +1025,22 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         else -> "off"
     }
 
+    private fun isTrustedMediaController(controller: MediaSession.ControllerInfo): Boolean {
+        val pkg = controller.packageName
+        if (pkg == packageName) return true
+        if (controller.isTrusted) return true
+        return pkg in TRUSTED_CONTROLLER_PACKAGES
+    }
+
     private inner class LibraryCallback : MediaLibrarySession.Callback {
 
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
+            if (!isTrustedMediaController(controller)) {
+                return MediaSession.ConnectionResult.reject()
+            }
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
                 .add(SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY))

@@ -1,9 +1,11 @@
 import { DEMO_TRACKS } from "../../lib/demoData";
+import { IS_GAMIFY_LITE } from "../../lib/appFlavor";
 import { enqueueAndroidOfflineSync, isAndroidTauriRuntime } from "../../lib/androidAutoBridge";
 import { deriveAlbumsFromLocalTracks } from "./authSlice";
 import { importLocalAudioFiles } from "../../lib/localLibrary";
 import { getNativeBridge } from "../../lib/nativeBridge";
 import { gamifyPluginRegistry } from "../../lib/pluginRegistry";
+import { evaluateSmartPlaylist, loadLocalSmartPlaylists } from "../../lib/smartPlaylist";
 import {
   allocateOfflineDownloadGeneration,
   clearOfflineCache as clearOfflineCacheStorage,
@@ -12,14 +14,19 @@ import {
   deleteOfflineTrack,
   deleteOfflineTrackIfGenerationAtMost,
   enforceOfflineQuota,
+  evaluateAutoOfflineCandidates,
   getLocalPrivateBlob,
   isAbortError,
   listLocalPrivateTracks,
   listOfflineTracks,
+  loadAutoOfflineConfig,
   markOfflineTrackAbortPending,
   promoteOfflineTrackToManual,
   revokeAllObjectUrls,
+  saveAutoOfflineConfig,
   saveOfflineTrack,
+  type AutoOfflineConfig,
+  type OfflineCacheFormat,
 } from "../../lib/offlineCache";
 import type { CacheStats, DownloadProgressState, IngestJob, Track } from "../../types/music";
 import { getActiveSubsonicClient, mergeArtists } from "../clientContext";
@@ -208,6 +215,8 @@ export interface OfflineSlice {
   syncedOfflinePlaylistIds: string[];
   preCacheCount: number;
   offlineWifiOnly: boolean;
+  autoOfflineConfig: AutoOfflineConfig;
+  autoOfflineSyncing: boolean;
 
   // Legacy compatibility aliases
   offlineStorageBytes: number;
@@ -218,7 +227,7 @@ export interface OfflineSlice {
   downloadTrackOffline: (
     track: Track,
     signal?: AbortSignal,
-    options?: { origin?: "manual" | "precache" }
+    options?: { origin?: "manual" | "precache"; cacheFormat?: OfflineCacheFormat }
   ) => Promise<void>;
   downloadTracksBatch: (tracks: Track[]) => Promise<void>;
   preCacheUpcomingQueue: () => Promise<void>;
@@ -230,11 +239,14 @@ export interface OfflineSlice {
   setOfflineDownloadQuality: (quality: OfflineDownloadQuality) => void;
   setPreCacheCount: (count: number) => void;
   setOfflineWifiOnly: (wifiOnly: boolean) => void;
+  updateAutoOfflineConfig: (patch: Partial<AutoOfflineConfig>) => Promise<AutoOfflineConfig>;
+  runSmartAutoOfflineSync: () => Promise<{ queued: number; reason?: string }>;
   togglePlaylistOfflineSync: (playlistId: string) => Promise<void>;
   syncOfflinePlaylists: () => Promise<void>;
   clearOfflineCache: () => Promise<void>;
   importLocalFiles: (files: FileList | File[]) => Promise<number>;
   linkLocalFolder: () => Promise<{ count: number; folder?: string; canceled?: boolean }>;
+  refreshLocalLibrary: () => Promise<number>;
   removeLocalTrack: (trackId: string) => Promise<void>;
   uploadLocalTrack: (trackId: string) => Promise<void>;
 }
@@ -388,6 +400,8 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
     syncedOfflinePlaylistIds: loadSyncedPlaylistIds(),
     preCacheCount: loadPreCacheCount(),
     offlineWifiOnly: loadOfflineWifiOnly(),
+    autoOfflineConfig: loadAutoOfflineConfig(),
+    autoOfflineSyncing: false,
     offlineStorageBytes: 0,
     localStorageBytes: 0,
 
@@ -544,9 +558,15 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
       try {
         let blob: Blob;
         const client = getActiveSubsonicClient();
+        const effectiveCacheFormat: OfflineCacheFormat = !IS_GAMIFY_LITE
+          ? (options?.cacheFormat ?? get().autoOfflineConfig.cacheFormat)
+          : "original";
+        const useOpusCache = effectiveCacheFormat === "opus_160";
         const downloadUrl =
           client && track.source === "navidrome"
-            ? client.getDownloadUrl(track.id, get().offlineDownloadQuality)
+            ? useOpusCache
+              ? client.getOfflineCacheUrl(track.id, "opus_160")
+              : client.getDownloadUrl(track.id, get().offlineDownloadQuality)
             : track.streamUrl;
         if (downloadUrl) {
           const fetchSignal = localController?.signal ?? signal;
@@ -563,7 +583,9 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
             throw new DOMException("Download aborted", "AbortError");
           }
         } else {
-          blob = new Blob([`emify-demo-offline:${track.id}`], { type: "audio/mpeg" });
+          blob = new Blob([`emify-demo-offline:${track.id}`], {
+            type: useOpusCache ? "audio/ogg; codecs=opus" : "audio/mpeg",
+          });
         }
 
         if (isCancelled()) {
@@ -573,6 +595,7 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
           maxQuotaBytes: get().cacheStats.quotaBytes,
           evictLru: true,
           origin,
+          ...(useOpusCache ? { cachedCodec: "opus" } : {}),
           downloadGeneration: myTrackGeneration,
           shouldAbort: () => isCancelled(),
           onPersisting: () => {
@@ -834,6 +857,125 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
       set({ offlineWifiOnly: Boolean(wifiOnly) });
     },
 
+    updateAutoOfflineConfig: async (patch) => {
+      const next = saveAutoOfflineConfig(patch);
+      set({ autoOfflineConfig: next });
+      if (
+        !IS_GAMIFY_LITE &&
+        (next.autoSyncStarred || next.autoSyncSmartPlaylistIds.length > 0)
+      ) {
+        await get().runSmartAutoOfflineSync();
+      }
+      return next;
+    },
+
+    runSmartAutoOfflineSync: async () => {
+      if (IS_GAMIFY_LITE) return { queued: 0, reason: "lite_disabled" };
+      const state = get();
+      if (
+        state.sessionStatus !== "authenticated" ||
+        state.serverConfig.demoMode ||
+        state.autoOfflineSyncing
+      ) {
+        return { queued: 0 };
+      }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return { queued: 0 };
+      }
+
+      const cfg = saveAutoOfflineConfig(state.autoOfflineConfig);
+      if (!cfg.autoSyncStarred && cfg.autoSyncSmartPlaylistIds.length === 0) {
+        return { queued: 0, reason: "no_rules_enabled" };
+      }
+
+      set({ autoOfflineSyncing: true });
+      try {
+        const client = getActiveSubsonicClient();
+        const byId = new Map<string, Track>();
+        for (const t of get().tracks) {
+          if (t?.id) byId.set(t.id, t);
+        }
+        if (cfg.autoSyncStarred && client) {
+          try {
+            const starredRes = await client.getStarred();
+            for (const st of starredRes.tracks) {
+              if (st?.id && !byId.has(st.id)) {
+                byId.set(st.id, { ...st, starred: true });
+              }
+            }
+          } catch {
+            // fall back to loaded catalog starred tracks
+          }
+        }
+        const allTracks = Array.from(byId.values());
+
+        const smartPlaylistTracksById: Record<string, Track[]> = {};
+        if (cfg.autoSyncSmartPlaylistIds.length > 0) {
+          const smartDefs = loadLocalSmartPlaylists();
+          const defById = new Map(smartDefs.map((d) => [d.id, d]));
+          for (const spId of cfg.autoSyncSmartPlaylistIds) {
+            const def = defById.get(spId);
+            if (def) {
+              smartPlaylistTracksById[spId] = evaluateSmartPlaylist(def, allTracks);
+            }
+          }
+        }
+
+        const latest = get();
+        const evalRes = evaluateAutoOfflineCandidates({
+          config: cfg,
+          allTracks,
+          smartPlaylistTracksById,
+          cachedTrackIds: new Set(latest.offlineTrackIds),
+          currentOfflineBytes: latest.cacheStats.offlineStorageBytes,
+        });
+
+        if (!evalRes.allowed || evalRes.candidates.length === 0) {
+          return { queued: 0, reason: evalRes.reason };
+        }
+
+        const useOpus = evalRes.cacheFormat === "opus_160";
+        if (isAndroidTauriRuntime() && client) {
+          enqueueAndroidOfflineSync(
+            evalRes.candidates.map((t) => ({
+              id: t.id,
+              url: useOpus
+                ? client.getOfflineCacheUrl(t.id, "opus_160")
+                : client.getDownloadUrl(t.id, latest.offlineDownloadQuality),
+              title: t.title,
+              artist: t.artist,
+              album: t.album,
+              durationSecs: t.durationSecs,
+              suffix: useOpus ? "opus" : t.suffix,
+            })),
+            cfg.wifiOnly,
+            "precache",
+            Math.round(cfg.maxAutoOfflineGb * 1024 * 1024 * 1024)
+          );
+          return { queued: evalRes.candidates.length };
+        }
+
+        let downloaded = 0;
+        for (const candidate of evalRes.candidates) {
+          if (get().sessionStatus !== "authenticated") break;
+          if (get().offlineTrackIds.includes(candidate.id)) continue;
+          if (get().downloadingIds[candidate.id]) continue;
+          try {
+            await get().downloadTrackOffline(candidate, undefined, {
+              origin: "precache",
+              cacheFormat: evalRes.cacheFormat,
+            });
+            downloaded += 1;
+          } catch {
+            // Best-effort background auto-offline sync
+          }
+        }
+        return { queued: downloaded };
+      } finally {
+        set({ autoOfflineSyncing: false });
+      }
+    },
+
     preCacheUpcomingQueue: async () => {
       const state = get();
       const count = state.preCacheCount;
@@ -878,15 +1020,18 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
       const runId = ++preCacheGeneration;
 
       if (isAndroidTauriRuntime()) {
+        const useOpus = !IS_GAMIFY_LITE && state.autoOfflineConfig.cacheFormat === "opus_160";
         enqueueAndroidOfflineSync(
           candidates.map((t) => ({
             id: t.id,
-            url: client.getDownloadUrl(t.id, state.offlineDownloadQuality),
+            url: useOpus
+              ? client.getOfflineCacheUrl(t.id, "opus_160")
+              : client.getDownloadUrl(t.id, state.offlineDownloadQuality),
             title: t.title,
             artist: t.artist,
             album: t.album,
             durationSecs: t.durationSecs,
-            suffix: t.suffix,
+            suffix: useOpus ? "opus" : t.suffix,
           })),
           state.offlineWifiOnly,
           "precache",
@@ -955,15 +1100,18 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
       }
       if (toDownload.length > 0) {
         if (isAndroidTauriRuntime()) {
+          const useOpus = !IS_GAMIFY_LITE && get().autoOfflineConfig.cacheFormat === "opus_160";
           enqueueAndroidOfflineSync(
             toDownload.map((t) => ({
               id: t.id,
-              url: client.getDownloadUrl(t.id, get().offlineDownloadQuality),
+              url: useOpus
+                ? client.getOfflineCacheUrl(t.id, "opus_160")
+                : client.getDownloadUrl(t.id, get().offlineDownloadQuality),
               title: t.title,
               artist: t.artist,
               album: t.album,
               durationSecs: t.durationSecs,
-              suffix: t.suffix,
+              suffix: useOpus ? "opus" : t.suffix,
             })),
             get().offlineWifiOnly
           );
@@ -1085,18 +1233,58 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
       if (res.canceled) {
         return { count: 0, canceled: true };
       }
+      await get().refreshLocalLibrary();
+      return { count: res.tracks.length, folder: res.addedFolder, canceled: false };
+    },
+
+    refreshLocalLibrary: async () => {
+      const startStatus = get().sessionStatus;
+      if (
+        startStatus === "unauthenticated" ||
+        startStatus === "authenticating" ||
+        startStatus === "guest_jam"
+      ) {
+        return 0;
+      }
       const { tracks: localTracks, totalBytes } = await listLocalPrivateTracks();
+      if (get().sessionStatus !== startStatus) return 0;
+
+      const validLocalIds = new Set(localTracks.map((t) => t.id));
       set((s) => {
         const existingNonLocal = s.tracks.filter((t) => t.source !== "local_private");
         const allTracks = [...localTracks, ...existingNonLocal];
         const localAlbums = deriveAlbumsFromLocalTracks(localTracks);
         const existingNonLocalAlbums = s.albums.filter((a) => !a.id.startsWith("local-album-"));
         const mergedAlbums = [...localAlbums, ...existingNonLocalAlbums];
+
+        // Rebuild artists cleanly so deleted/moved local tracks don't leave ghost local artists
+        const nonLocalArtists = s.artists.filter((a) => !a.id.startsWith("local-artist-"));
+        const mergedArtists = mergeArtists(nonLocalArtists, localTracks, mergedAlbums);
+
+        // Keep selectedAlbum in sync if viewing a local album whose tracks changed or were all deleted
+        let nextSelectedAlbum = s.selectedAlbum;
+        if (nextSelectedAlbum && nextSelectedAlbum.id.startsWith("local-album-")) {
+          const updatedAlb = localAlbums.find((a) => a.id === nextSelectedAlbum!.id);
+          nextSelectedAlbum = updatedAlb ?? null;
+        }
+
+        // Prune deleted/moved local tracks from the live queue safely
+        const filteredQueue = s.queue.filter(
+          (t) => t.source !== "local_private" || validLocalIds.has(t.id)
+        );
+        const nextQueueIndex =
+          filteredQueue.length === 0
+            ? 0
+            : Math.max(0, Math.min(filteredQueue.length - 1, s.queueIndex));
+
         return {
           localTracks,
           tracks: allTracks,
           albums: mergedAlbums,
-          artists: mergeArtists(s.artists, localTracks, mergedAlbums),
+          artists: mergedArtists,
+          selectedAlbum: nextSelectedAlbum,
+          queue: filteredQueue,
+          queueIndex: nextQueueIndex,
           localStorageBytes: totalBytes,
           cacheStats: {
             ...s.cacheStats,
@@ -1105,7 +1293,7 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
           },
         };
       });
-      return { count: res.tracks.length, folder: res.addedFolder, canceled: false };
+      return localTracks.length;
     },
 
     removeLocalTrack: async (trackId) => {
@@ -1132,16 +1320,49 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
         return;
       }
       if (epoch !== offlineMutationEpoch || postStatus !== startStatus) return;
-      set((s) => ({
-        localTracks,
-        tracks: s.tracks.filter((t) => t.id !== trackId),
-        localStorageBytes: totalBytes,
-        cacheStats: {
-          ...s.cacheStats,
-          localTrackCount: localTracks.length,
+
+      const remainingLocal = localTracks.filter((t) => t.id !== trackId);
+      const validLocalIds = new Set(remainingLocal.map((t) => t.id));
+      set((s) => {
+        const existingNonLocal = s.tracks.filter(
+          (t) => t.source !== "local_private" && t.id !== trackId
+        );
+        const allTracks = [...remainingLocal, ...existingNonLocal];
+        const localAlbums = deriveAlbumsFromLocalTracks(remainingLocal);
+        const existingNonLocalAlbums = s.albums.filter((a) => !a.id.startsWith("local-album-"));
+        const mergedAlbums = [...localAlbums, ...existingNonLocalAlbums];
+        const nonLocalArtists = s.artists.filter((a) => !a.id.startsWith("local-artist-"));
+        const mergedArtists = mergeArtists(nonLocalArtists, remainingLocal, mergedAlbums);
+
+        let nextSelectedAlbum = s.selectedAlbum;
+        if (nextSelectedAlbum && nextSelectedAlbum.id.startsWith("local-album-")) {
+          nextSelectedAlbum = localAlbums.find((a) => a.id === nextSelectedAlbum!.id) ?? null;
+        }
+
+        const filteredQueue = s.queue.filter(
+          (t) => t.id !== trackId && (t.source !== "local_private" || validLocalIds.has(t.id))
+        );
+        const nextQueueIndex =
+          filteredQueue.length === 0
+            ? 0
+            : Math.max(0, Math.min(filteredQueue.length - 1, s.queueIndex));
+
+        return {
+          localTracks: remainingLocal,
+          tracks: allTracks,
+          albums: mergedAlbums,
+          artists: mergedArtists,
+          selectedAlbum: nextSelectedAlbum,
+          queue: filteredQueue,
+          queueIndex: nextQueueIndex,
           localStorageBytes: totalBytes,
-        },
-      }));
+          cacheStats: {
+            ...s.cacheStats,
+            localTrackCount: remainingLocal.length,
+            localStorageBytes: totalBytes,
+          },
+        };
+      });
     },
 
     uploadLocalTrack: async (trackId) => {

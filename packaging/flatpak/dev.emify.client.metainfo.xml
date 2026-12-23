@@ -4,7 +4,7 @@
   <name>Gamify</name>
   <summary>Modern Navidrome &amp; Local Library Music Client</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>AGPL-3.0-only</project_license>
   <description>
     <p>
       Gamify is a cross-platform music player for Navidrome (OpenSubsonic) and private local audio libraries,

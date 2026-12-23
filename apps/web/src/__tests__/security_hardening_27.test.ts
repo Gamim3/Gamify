@@ -15,21 +15,6 @@ import {
   storageKeyForAccount,
 } from "../lib/localPlaylists";
 import {
-  buildDevDocUrl,
-  DEV_DOCS_BASE_URL_STORAGE_KEY,
-  loadDevDocsBaseUrl,
-  saveDevDocsBaseUrl,
-} from "../plugins/devInspectorPlugin";
-import {
-  getJamidromeSessionId,
-  jamidromeCoverUrl,
-  testJamidromeConnection,
-} from "../lib/jamidromeClient";
-import {
-  EXTERNAL_FETCH_TIMEOUT_MS,
-  testSpotiDromeConnection,
-} from "../lib/spotidromeClient";
-import {
   ALLOWED_PLUGIN_PERMISSIONS,
   MAX_LOCAL_PLUGIN_FILE_BYTES,
   parseLocalPluginManifest,
@@ -242,96 +227,13 @@ describe("v2.7.0 Security Hardening (Web Frontend)", () => {
     });
   });
 
-  describe("3. P1 Dev Inspector URL scheme validation", () => {
-    it("allows strictly http: and https: URLs and blocks javascript:/data:/file: links", () => {
-      expect(buildDevDocUrl("https://docs.gamify.dev/", "dev.html")).toBe(
-        "https://docs.gamify.dev/dev.html"
-      );
-      expect(buildDevDocUrl("http://localhost:8080/docs/", "roadmap.html")).toBe(
-        "http://localhost:8080/docs/roadmap.html"
-      );
-
-      expect(buildDevDocUrl("javascript:alert(1)//", "dev.html")).toBe("dev.html");
-      expect(buildDevDocUrl("data:text/html,<script>alert(1)</script>", "wiki.html")).toBe(
-        "wiki.html"
-      );
-      expect(buildDevDocUrl("file:///etc/passwd", "roadmap.html")).toBe("roadmap.html");
-      expect(buildDevDocUrl("not a url", "dev.html")).toBe("dev.html");
-    });
-
-    it("refuses to persist unsafe schemes in saveDevDocsBaseUrl and sanitizes tampered localStorage on load", () => {
-      expect(saveDevDocsBaseUrl("https://docs.gamify.dev/")).toBe("https://docs.gamify.dev");
-      expect(localStorage.getItem(DEV_DOCS_BASE_URL_STORAGE_KEY)).toBe("https://docs.gamify.dev");
-
-      expect(saveDevDocsBaseUrl("javascript:alert(1)")).toBe("");
-      expect(localStorage.getItem(DEV_DOCS_BASE_URL_STORAGE_KEY)).toBeNull();
-
-      // Simulate tampered localStorage
-      localStorage.setItem(DEV_DOCS_BASE_URL_STORAGE_KEY, "data:text/html,evil");
-      expect(loadDevDocsBaseUrl()).toBe("");
-    });
-  });
-
-  describe("4. P1/P2 JamiDrome & SpotiDrome client hardening", () => {
-    it("never leaks apiKey in jamidromeCoverUrl query string", () => {
-      const cfg = {
-        enabled: true,
-        url: "https://jami.example.com/",
-        apiKey: "super-secret-api-key-999",
-      };
-      const url = jamidromeCoverUrl(cfg, { id: "track-42", title: "Test" });
-      expect(url).toBe("https://jami.example.com/cover/track-42");
-      expect(url).not.toContain("key=");
-      expect(url).not.toContain("super-secret-api-key-999");
-    });
-
-    it("uses crypto.randomUUID() (with crypto.getRandomValues fallback) for getJamidromeSessionId", () => {
-      const uuidSpy = vi
-        .spyOn(globalThis.crypto, "randomUUID")
-        .mockReturnValue("11111111-2222-4333-8444-555555555555");
-
-      const sessionId = getJamidromeSessionId();
-      expect(uuidSpy).toHaveBeenCalledTimes(1);
-      expect(sessionId).toBe("gamify-11111111-2222-4333-8444-555555555555");
-      // Second call returns persisted session ID without regenerating
-      expect(getJamidromeSessionId()).toBe(sessionId);
-    });
-
-    it("passes a 15s AbortSignal.timeout to spotiFetch and jamiFetch", async () => {
-      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-        new Response(JSON.stringify({ ok: true, user: "alice" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        })
-      );
-
-      await testSpotiDromeConnection({
-        enabled: true,
-        url: "https://spoti.example.com",
-        apiKey: "k1",
-      });
-      await testJamidromeConnection({
-        enabled: true,
-        url: "https://jami.example.com",
-        apiKey: "k2",
-      });
-
-      expect(timeoutSpy).toHaveBeenCalledWith(EXTERNAL_FETCH_TIMEOUT_MS);
-      expect(EXTERNAL_FETCH_TIMEOUT_MS).toBe(15_000);
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
-      expect(fetchSpy.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
-      expect(fetchSpy.mock.calls[1][1]?.signal).toBeInstanceOf(AbortSignal);
-    });
-  });
-
-  describe("5. P2 Local plugin manifest & file size hardening", () => {
+  describe("3. P2 Local plugin manifest & file size hardening", () => {
     it("enforces 128 KiB file size cap constant", () => {
       expect(MAX_LOCAL_PLUGIN_FILE_BYTES).toBe(128 * 1024);
     });
 
     it("rejects all core built-in plugin IDs in parseLocalPluginManifest", () => {
-      const builtins = ["yubal-ingest", "picard-tagger", "sendspin", "dev-inspector", "gamify-flow"];
+      const builtins = ["picard-tagger", "sendspin", "gamify-flow"];
       for (const id of builtins) {
         expect(RESERVED_BUILTIN_PLUGIN_IDS.has(id)).toBe(true);
         const res = parseLocalPluginManifest({

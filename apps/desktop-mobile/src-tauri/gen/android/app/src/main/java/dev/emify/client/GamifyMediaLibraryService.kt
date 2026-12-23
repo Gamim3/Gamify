@@ -38,6 +38,7 @@ import com.google.common.util.concurrent.MoreExecutors
 import dev.emify.client.auto.AdaptiveSyncScheduler
 import dev.emify.client.auto.AutoBrowseTree
 import dev.emify.client.auto.AutoSong
+import dev.emify.client.auto.GamifyArtworkContentProvider
 import dev.emify.client.auto.NavCreds
 import dev.emify.client.auto.OfflineSyncWorker
 import dev.emify.client.auto.OfflineTrackStore
@@ -73,6 +74,18 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         const val CMD_TOGGLE_SHUFFLE = "dev.emify.client.TOGGLE_SHUFFLE"
         const val CMD_CYCLE_REPEAT = "dev.emify.client.CYCLE_REPEAT"
         const val CMD_START_RADIO = "dev.emify.client.START_RADIO"
+
+        private val TRUSTED_CONTROLLER_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.google.android.projection.gearhead",
+            "com.google.android.gms",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.wearable.app",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.android.car.media",
+            "com.android.car.ui.sharedlibrary"
+        )
 
         private const val MAX_ERROR_RETRIES = 3
         private const val INFINITE_QUEUE_THRESHOLD = 2
@@ -325,19 +338,19 @@ class GamifyMediaLibraryService : MediaLibraryService() {
 
         val sessionPlayer = object : ForwardingPlayer(exo) {
             override fun seekToNext() {
-                skipNextOrExtendQueue(exo)
+                skipNextOrExtendQueue(exo, instant = true)
             }
 
             override fun seekToNextMediaItem() {
-                skipNextOrExtendQueue(exo)
+                skipNextOrExtendQueue(exo, instant = true)
             }
 
             override fun seekToPrevious() {
-                skipPrevSmart(exo)
+                skipPrevSmart(exo, instant = true)
             }
 
             override fun seekToPreviousMediaItem() {
-                skipPrevSmart(exo)
+                skipPrevSmart(exo, instant = true)
             }
         }
 
@@ -1025,7 +1038,7 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         return true
     }
 
-    private fun executeSmartSkip(exo: ExoPlayer, delta: Int) {
+    private fun executeSmartSkip(exo: ExoPlayer, delta: Int, instant: Boolean = false) {
         val wasMidMix = crossfadeActive
         val targetIndex = resolveTargetIndexForDelta(exo, delta)
         if (targetIndex == C.INDEX_UNSET) {
@@ -1036,7 +1049,7 @@ class GamifyMediaLibraryService : MediaLibraryService() {
             return
         }
 
-        if (smartSkipEnabled && exo.isPlaying && targetIndex != exo.currentMediaItemIndex) {
+        if (!instant && smartSkipEnabled && exo.isPlaying && targetIndex != exo.currentMediaItemIndex) {
             // If interrupting an active mix, cue slightly past quiet intros (~4.5s) with a snappy 1.4s fade
             val cueOffsetMs = if (wasMidMix) 4_500L else 0L
             val fadeMs = if (wasMidMix) minOf(dynamicSkipDurationMs, 1_400L) else dynamicSkipDurationMs
@@ -1051,10 +1064,13 @@ class GamifyMediaLibraryService : MediaLibraryService() {
             exo.prepare()
         }
         exo.play()
+        persistResumeSnapshot()
+        writePlayerStateSnapshot()
+        dispatchSystemUiSnapshot()
     }
 
-    private fun scheduleDebouncedSmartSkip(exo: ExoPlayer, step: Int) {
-        if (smartSkipEnabled && multiSkipMixEnabled && exo.isPlaying && exo.mediaItemCount > 1) {
+    private fun scheduleDebouncedSmartSkip(exo: ExoPlayer, step: Int, instant: Boolean = false) {
+        if (!instant && smartSkipEnabled && multiSkipMixEnabled && exo.isPlaying && exo.mediaItemCount > 1) {
             pendingSkipDelta += step
             pendingSkipRunnable?.let { mainHandler.removeCallbacks(it) }
             val task = Runnable {
@@ -1062,7 +1078,7 @@ class GamifyMediaLibraryService : MediaLibraryService() {
                 pendingSkipDelta = 0
                 pendingSkipRunnable = null
                 if (delta != 0) {
-                    executeSmartSkip(exo, delta)
+                    executeSmartSkip(exo, delta, instant = false)
                 }
             }
             pendingSkipRunnable = task
@@ -1070,10 +1086,10 @@ class GamifyMediaLibraryService : MediaLibraryService() {
             return
         }
         clearPendingSmartSkip()
-        executeSmartSkip(exo, step)
+        executeSmartSkip(exo, step, instant = instant)
     }
 
-    private fun skipPrevSmart(exo: ExoPlayer) {
+    private fun skipPrevSmart(exo: ExoPlayer, instant: Boolean = false) {
         if (exo.mediaItemCount == 0) {
             resumeLastOrOfflineAsync()
             return
@@ -1082,23 +1098,46 @@ class GamifyMediaLibraryService : MediaLibraryService() {
             clearPendingSmartSkip()
             cancelCrossfade(resetPrimaryVolume = true)
             exo.seekTo(0L)
+            writePlayerStateSnapshot()
+            dispatchSystemUiSnapshot()
             return
         }
-        scheduleDebouncedSmartSkip(exo, -1)
+        scheduleDebouncedSmartSkip(exo, -1, instant = instant)
     }
 
-    private fun skipNextOrExtendQueue(exo: ExoPlayer) {
+    private fun skipNextOrExtendQueue(exo: ExoPlayer, instant: Boolean = false) {
         if (exo.mediaItemCount == 0) {
             resumeLastOrOfflineAsync()
             return
         }
         if (exo.hasNextMediaItem() || exo.repeatMode == Player.REPEAT_MODE_ALL) {
-            scheduleDebouncedSmartSkip(exo, +1)
+            scheduleDebouncedSmartSkip(exo, +1, instant = instant)
             return
         }
         clearPendingSmartSkip()
         cancelCrossfade(resetPrimaryVolume = true)
         extendInfiniteQueueOnEnd(exo)
+    }
+
+    private fun instantCompletePendingSkip(exo: ExoPlayer) {
+        val pendingDelta = pendingSkipDelta
+        clearPendingSmartSkip()
+        if (crossfadeActive && crossfadeTargetIndex in 0 until exo.mediaItemCount) {
+            val targetIdx = crossfadeTargetIndex
+            cancelCrossfade(resetPrimaryVolume = true)
+            exo.seekTo(targetIdx, 0L)
+            if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+                exo.prepare()
+            }
+            exo.play()
+            persistResumeSnapshot()
+            writePlayerStateSnapshot()
+            dispatchSystemUiSnapshot()
+            return
+        }
+        if (pendingDelta != 0) {
+            executeSmartSkip(exo, pendingDelta, instant = true)
+        }
     }
 
     private fun extendInfiniteQueueOnEnd(exo: ExoPlayer) {
@@ -1308,10 +1347,13 @@ class GamifyMediaLibraryService : MediaLibraryService() {
                 exo.pause()
             }
             "next" -> {
-                skipNextOrExtendQueue(exo)
+                skipNextOrExtendQueue(exo, instant = obj.optBoolean("instant", false))
             }
             "prev" -> {
-                skipPrevSmart(exo)
+                skipPrevSmart(exo, instant = obj.optBoolean("instant", false))
+            }
+            "instant_skip" -> {
+                instantCompletePendingSkip(exo)
             }
             "seek" -> {
                 cancelCrossfade(resetPrimaryVolume = true)
@@ -1446,8 +1488,12 @@ class GamifyMediaLibraryService : MediaLibraryService() {
             if (streamUrl.isEmpty() && creds != null) {
                 streamUrl = subsonicClient.buildStreamUrl(creds, id)
             }
-            if (coverUrl.isEmpty() && creds != null) {
-                coverUrl = subsonicClient.buildCoverArtUrl(creds, id, 512)
+            if (coverUrl.isEmpty() || GamifyArtworkContentProvider.containsSubsonicCredentials(coverUrl)) {
+                coverUrl = if (creds != null) {
+                    GamifyArtworkContentProvider.buildUri(packageName, id, 512).orEmpty()
+                } else {
+                    ""
+                }
             }
             if (streamUrl.isEmpty()) continue
             val extras = Bundle().apply {
@@ -1831,12 +1877,22 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         else -> "off"
     }
 
+    private fun isTrustedMediaController(controller: MediaSession.ControllerInfo): Boolean {
+        val pkg = controller.packageName
+        if (pkg == packageName) return true
+        if (controller.isTrusted) return true
+        return pkg in TRUSTED_CONTROLLER_PACKAGES
+    }
+
     private inner class LibraryCallback : MediaLibrarySession.Callback {
 
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
+            if (!isTrustedMediaController(controller)) {
+                return MediaSession.ConnectionResult.reject()
+            }
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
                 .add(SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY))

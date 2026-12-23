@@ -1,5 +1,6 @@
 import { clearAutoSession, isAndroidTauriRuntime, sendAutoSyncQueue } from "../../lib/androidAutoBridge";
 import { audioEngine } from "../../lib/audioEngine";
+import { applyGamifyTagsToAlbums, applyGamifyTagsToTracks } from "../../lib/gamifyTagStore";
 import {
   clearCredentialVaultKey,
   computeServerId,
@@ -33,6 +34,7 @@ import {
   revokeAllObjectUrls,
   setOfflineCacheServerId,
 } from "../../lib/offlineCache";
+import { clearPluginSecretSettings } from "../../lib/pluginRegistry";
 import { detectRuntimePlatform } from "../../lib/nativeBridge";
 import { parseRoute } from "../../lib/router";
 import {
@@ -61,8 +63,10 @@ import {
   syncDontRecommendWithCompanion,
 } from "../../lib/smartQueueEngine";
 import {
+  clearCompanionSession,
   companionAuthHeaders,
   deriveArtistsFromCatalog,
+  exchangeCompanionSession,
   setActiveMusicProvider,
   setActiveSubsonicClient,
 } from "../clientContext";
@@ -228,6 +232,37 @@ let catalogSyncController: AbortController | null = null;
 function abortCatalogSync(): void {
   catalogSyncController?.abort();
   catalogSyncController = null;
+}
+
+async function fetchPaginatedServerAlbums(
+  client: SubsonicClient,
+  isCurrent: () => boolean
+): Promise<Album[]> {
+  const PAGE_SIZE = 500;
+  const MAX_ALBUM_PAGES = 20;
+  const collected: Album[] = [];
+  const seen = new Set<string>();
+  for (let pageIdx = 0; pageIdx < MAX_ALBUM_PAGES; pageIdx++) {
+    if (!isCurrent()) break;
+    let page: Album[];
+    try {
+      page = await client.getAlbums("newest", PAGE_SIZE, pageIdx * PAGE_SIZE);
+    } catch {
+      if (pageIdx === 0) throw new Error("Failed to load albums from Navidrome");
+      break;
+    }
+    if (!isCurrent() || page.length === 0) break;
+    let added = 0;
+    for (const alb of page) {
+      if (!seen.has(alb.id)) {
+        seen.add(alb.id);
+        collected.push(alb);
+        added++;
+      }
+    }
+    if (page.length < PAGE_SIZE || added === 0) break;
+  }
+  return collected;
 }
 
 async function fetchPaginatedServerSongs(
@@ -441,6 +476,7 @@ function clearSecretStorage(): void {
       // ignore
     }
   }
+  clearPluginSecretSettings();
   void clearCredentialVaultKey();
 }
 
@@ -577,6 +613,7 @@ export const createAuthSlice: EmifySliceCreator<AuthSlice> = (set, get) => {
     get().leaveJamSession();
     setActiveMusicProvider(null);
     setActiveSubsonicClient(null);
+    clearCompanionSession();
     registerDontRecommendSyncContext(null);
     revokeAllObjectUrls();
   };
@@ -793,7 +830,10 @@ export const createAuthSlice: EmifySliceCreator<AuthSlice> = (set, get) => {
 
         if (subsonicClient) {
           const [subAlbums, pagedTracks, subPlaylists, subArtists, subGenres] = await Promise.all([
-            subsonicClient.getAlbums("newest", 500, 0),
+            fetchPaginatedServerAlbums(
+              subsonicClient,
+              () => epoch === authEpoch && !catalogController?.signal.aborted
+            ),
             fetchPaginatedServerSongs(
               subsonicClient,
               () => epoch === authEpoch && !catalogController?.signal.aborted,
@@ -1058,11 +1098,11 @@ export const createAuthSlice: EmifySliceCreator<AuthSlice> = (set, get) => {
           connectionError: null,
           serverVersion: ping.serverVersion || ping.serverName || providerDisplayName(providerType),
           companionConnected,
-          albums,
+          albums: applyGamifyTagsToAlbums(albums),
           albumListType: "newest",
           albumListGenre: null,
           albumsHasMore: albums.length >= 500,
-          tracks: unified,
+          tracks: applyGamifyTagsToTracks(unified),
           tracksHasMore: serverTracks.length >= 200,
           artists: resolvedArtists,
           playlists: resolvedPlaylists,
@@ -1124,10 +1164,22 @@ export const createAuthSlice: EmifySliceCreator<AuthSlice> = (set, get) => {
         }
 
         if (companionConnected) {
+          if (companionUrl && normalizedConfig.username && normalizedConfig.password) {
+            await exchangeCompanionSession(normalizedConfig).catch(() => null);
+            if (epoch !== authEpoch) return false;
+          }
           void get().refreshCompanionData();
           get().connectRealtime();
           if (companionUrl) {
             registerDontRecommendSyncContext(() => {
+              const cur = get();
+              if (!cur.companionConnected || !cur.serverConfig.companionUrl) return null;
+              return {
+                companionBase: cur.serverConfig.companionUrl,
+                headers: companionAuthHeaders(cur.serverConfig),
+              };
+            });
+            audioEngine.setCompanionLoudnessProvider(() => {
               const cur = get();
               if (!cur.companionConnected || !cur.serverConfig.companionUrl) return null;
               return {
@@ -1216,8 +1268,8 @@ export const createAuthSlice: EmifySliceCreator<AuthSlice> = (set, get) => {
               connectionStatus: "disconnected",
               connectionError: "Offline mode — showing cached library",
               serverVersion: cached.serverVersion || "Navidrome (Offline)",
-              albums: hydrated.albums,
-              tracks: hydrated.tracks,
+              albums: applyGamifyTagsToAlbums(hydrated.albums),
+              tracks: applyGamifyTagsToTracks(hydrated.tracks),
               artists:
                 hydrated.artists.length > 0
                   ? hydrated.artists
@@ -1369,16 +1421,7 @@ export const createAuthSlice: EmifySliceCreator<AuthSlice> = (set, get) => {
           active: dev.isActive ?? dev.active ?? false,
         })),
         ingestJobs: DEMO_INGEST_JOBS,
-        subscriptions: [
-          {
-            id: "sub-demo-1",
-            url: "https://music.youtube.com/playlist?list=PL_Synthwave_2026",
-            format: "opus",
-            intervalMins: 360,
-            lastSyncedAt: "2h ago",
-            createdAt: "3d ago",
-          },
-        ],
+        subscriptions: [],
       });
 
       audioEngine.loadAndPlay(DEMO_TRACKS[0], false);

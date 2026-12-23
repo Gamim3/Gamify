@@ -426,14 +426,16 @@ describe("Tier 2 — Edge Cases, Boundaries, Stress, Security & Offline Resilien
       harness.mock.clearFaults();
     });
 
-    it("T2-F9-02: Yubal Ingest unsafe URL displays error alert and valid playlist queues job", async () => {
-      await page.locator("aside").getByRole("button", { name: "Yubal Ingest", exact: true }).click();
-      await page.getByPlaceholder(/Paste YouTube Music/i).fill("ftp://bad-ingest.local/feed");
-      await page.getByRole("button", { name: /Download & Tag/i }).click();
-      await page.locator("main [role='alert'], main").getByText(/Unsafe|400|Failed|error|http/i).first().waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
-      await page.getByPlaceholder(/Paste YouTube Music/i).fill("https://music.youtube.com/playlist?list=PL_TIER2_OK");
-      await page.getByRole("button", { name: /Download & Tag/i }).click();
-      await page.getByText("PL_TIER2_OK").first().waitFor({ state: "visible", timeout: 8000 });
+    it("T2-F9-02: Discover Direct Local Upload tab queues audio upload job", async () => {
+      await page.locator("aside").getByRole("button", { name: "Discover", exact: true }).click();
+      await page.locator('[data-testid="discover-tab-ingest"]').click();
+      await page.getByText(/Direct Local Upload to Navidrome/i).waitFor({ state: "visible", timeout: 5000 });
+      await page.locator('main input[type="file"]').setInputFiles({
+        name: "tier2-upload.flac",
+        mimeType: "audio/flac",
+        buffer: Buffer.from("fLaC\x00\x00\x00\x22mock"),
+      });
+      await page.getByText(/Uploaded 1 file|tier2-upload\.flac/i).first().waitFor({ state: "visible", timeout: 8000 });
     });
 
     it("T2-F16-01: Track offline download completes & registers active PWA Service Worker", async () => {

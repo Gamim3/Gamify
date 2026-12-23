@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::{
     extract::{Path as AxumPath, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -38,9 +38,13 @@ pub struct CompanionPluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default = "default_enabled_true")]
     pub enabled: bool,
+    #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
     pub endpoints: Vec<String>,
     #[serde(default = "default_official_origin")]
     pub origin: String,
@@ -52,6 +56,20 @@ pub struct CompanionPluginManifest {
     pub install_state: String,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_service: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_schema: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_view: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+}
+
+fn default_enabled_true() -> bool {
+    true
 }
 
 fn default_official_origin() -> String {
@@ -117,6 +135,14 @@ struct CanonicalPluginPack {
     capabilities: Vec<String>,
     endpoints: Vec<String>,
     ui_slots: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_service: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings_schema: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actions: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_view: Option<serde_json::Value>,
 }
 
 /// Declarative bundle served by `GET /api/v1/plugins/{id}/bundle`.
@@ -183,6 +209,43 @@ pub struct CustomManifestInput {
     ui_slots: Vec<serde_json::Value>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    external_service: Option<serde_json::Value>,
+    #[serde(default)]
+    settings_schema: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    actions: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    ui_view: Option<serde_json::Value>,
+}
+
+/// Request payload for `POST /api/v1/plugins/{id}/invoke`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeExternalPluginRequest {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+    #[serde(default)]
+    pub auth_header_name: Option<String>,
+    #[serde(default)]
+    pub auth_header_value: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/plugins/{id}/invoke`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeExternalPluginResponse {
+    pub plugin_id: String,
+    pub ok: bool,
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Resolve the persistent plugin store directory (`EMIFY_PLUGINS_DIR` or `<data_dir>/plugins`).
@@ -411,6 +474,357 @@ pub async fn validate_external_url_with_dns(
     Ok((parsed, addrs))
 }
 
+/// Always-forbidden IPs for external plugin sidecar proxying:
+/// link-local (including cloud metadata 169.254.169.254, AWS IPv6 IMDS fd00:ec2::254,
+/// and IPv6 fe80::/10), unspecified, broadcast, multicast, 0.0.0.0/8, CGNAT, and
+/// documentation/benchmark ranges.
+/// Unlike `is_forbidden_ip`, loopback and RFC1918 LAN IPs are permitted for operator-provisioned sidecars.
+pub fn is_always_forbidden_external_plugin_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
+                || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 2)
+                || (v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19))
+                || (v4.octets()[0] == 198 && v4.octets()[1] == 51 && v4.octets()[2] == 100)
+                || (v4.octets()[0] == 203 && v4.octets()[1] == 0 && v4.octets()[2] == 113)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_always_forbidden_external_plugin_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let aws_ipv6_imds = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            v6 == aws_ipv6_imds
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+/// Returns `true` for loopback or RFC1918 private LAN IPs (plus IPv6 loopback/ULA).
+pub fn is_loopback_or_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_loopback_or_lan_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_forbidden_metadata_domain(lower: &str) -> bool {
+    lower == "metadata.google.internal"
+        || lower.ends_with(".metadata.google.internal")
+        || lower == "metadata.goog"
+        || lower == "metadata"
+        || lower == "metadata.azure.com"
+        || lower.ends_with(".metadata.azure.com")
+        || lower == "instance-data"
+        || lower == "instance-data.ec2.internal"
+        || lower.ends_with(".instance-data.ec2.internal")
+        || lower.ends_with(".arpa")
+}
+
+/// Prefix required for `externalService.authTokenEnv` on operator-provisioned manifests on disk.
+const OPERATOR_PLUGIN_TOKEN_ENV_PREFIX: &str = "EMIFY_PLUGIN_TOKEN_";
+
+fn resolve_operator_plugin_token(ext: &serde_json::Value) -> Option<String> {
+    ext.get("authToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            ext.get("authTokenEnv")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with(OPERATOR_PLUGIN_TOKEN_ENV_PREFIX))
+                .and_then(|env_name| std::env::var(env_name).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn is_host_allowlisted_in_str(host: &str, allowlist_raw: Option<&str>) -> bool {
+    let Some(raw) = allowlist_raw else {
+        return false;
+    };
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    raw.split(',')
+        .map(|entry| {
+            entry
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .any(|allowed| allowed == normalized)
+}
+
+fn is_host_allowlisted_for_custom_plugin(host: &str) -> bool {
+    let env_val = std::env::var("EMIFY_PLUGIN_ALLOWED_HOSTS").ok();
+    is_host_allowlisted_in_str(host, env_val.as_deref())
+}
+
+fn is_local_or_lan_domain(lower: &str) -> bool {
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".localdomain")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || lower.ends_with(".internal")
+        || !lower.contains('.')
+}
+
+/// Validate an external plugin `externalService.baseUrl` (static checks, no DNS):
+/// - `http://` is allowed ONLY for loopback / RFC1918 LAN hosts.
+/// - `https://` is allowed for public hosts (and loopback/LAN).
+/// - ALWAYS blocks `169.254.169.254`, link-local, metadata domains, embedded credentials,
+///   and non-http(s) schemes (e.g. `file://`, `javascript:`).
+pub fn validate_external_plugin_url_static(raw: &str) -> Result<Url, String> {
+    validate_external_plugin_url_static_with_policy(raw, true)
+}
+
+/// Validate an external plugin `externalService.baseUrl` with an explicit private/loopback policy.
+/// When `allow_private_lan` is `false` (API-installed custom plugins without an explicit
+/// `EMIFY_PLUGIN_ALLOWED_HOSTS` entry), loopback/RFC1918/ULA targets and local domains are rejected.
+pub fn validate_external_plugin_url_static_with_policy(
+    raw: &str,
+    allow_private_lan: bool,
+) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("External plugin URL must not be empty".to_string());
+    }
+    if trimmed.len() > 2048 {
+        return Err("External plugin URL exceeds maximum length of 2048 characters".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("External plugin URL must not start with '-'".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("External plugin URL contains invalid whitespace or control characters".to_string());
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid external plugin URL: {e}"))?;
+    let is_http = match parsed.scheme() {
+        "https" => false,
+        "http" => true,
+        other => {
+            return Err(format!(
+                "Unsupported external plugin URL scheme '{other}'; only http/https allowed"
+            ));
+        }
+    };
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("External plugin URL must not contain embedded credentials".to_string());
+    }
+
+    let host = parsed
+        .host()
+        .ok_or_else(|| "External plugin URL must contain a valid host".to_string())?;
+    match host {
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err("External plugin URL must contain a valid host".to_string());
+            }
+            if is_forbidden_metadata_domain(&lower) {
+                return Err(format!(
+                    "Blocked by SSRF guard: metadata host '{lower}' is forbidden"
+                ));
+            }
+            // Catch non-canonical IPv4 literals (e.g., 0xa9fea9fe, 2852039166, 127.1)
+            if let Ok(ip) = lower.parse::<IpAddr>() {
+                if is_always_forbidden_external_plugin_ip(ip) {
+                    return Err(format!("Blocked by SSRF guard: IP '{ip}' is forbidden"));
+                }
+                if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                    return Err(format!(
+                        "Blocked by SSRF guard: private/loopback IP '{ip}' is not allowlisted"
+                    ));
+                }
+                if is_http && !is_loopback_or_lan_ip(ip) {
+                    return Err(format!(
+                        "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{ip}'"
+                    ));
+                }
+                return Ok(parsed);
+            }
+            if let Ok(Host::Ipv4(v4)) = Host::parse(&lower) {
+                let ip = IpAddr::V4(v4);
+                if is_always_forbidden_external_plugin_ip(ip) {
+                    return Err(format!("Blocked by SSRF guard: IP '{v4}' is forbidden"));
+                }
+                if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                    return Err(format!(
+                        "Blocked by SSRF guard: private/loopback IP '{v4}' is not allowlisted"
+                    ));
+                }
+                if is_http && !is_loopback_or_lan_ip(ip) {
+                    return Err(format!(
+                        "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{v4}'"
+                    ));
+                }
+                return Ok(parsed);
+            }
+            if !allow_private_lan && is_local_or_lan_domain(&lower) {
+                return Err(format!(
+                    "Blocked by SSRF guard: local/LAN host '{lower}' is not allowlisted"
+                ));
+            }
+            if is_http && !is_local_or_lan_domain(&lower) {
+                return Err(format!(
+                    "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{lower}'"
+                ));
+            }
+        }
+        Host::Ipv4(v4) => {
+            let ip = IpAddr::V4(v4);
+            if is_always_forbidden_external_plugin_ip(ip) {
+                return Err(format!("Blocked by SSRF guard: IP '{v4}' is forbidden"));
+            }
+            if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Blocked by SSRF guard: private/loopback IP '{v4}' is not allowlisted"
+                ));
+            }
+            if is_http && !is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{v4}'"
+                ));
+            }
+        }
+        Host::Ipv6(v6) => {
+            let ip = IpAddr::V6(v6);
+            if is_always_forbidden_external_plugin_ip(ip) {
+                return Err(format!("Blocked by SSRF guard: IP '{v6}' is forbidden"));
+            }
+            if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Blocked by SSRF guard: private/loopback IP '{v6}' is not allowlisted"
+                ));
+            }
+            if is_http && !is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{v6}'"
+                ));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Validate an external plugin URL statically AND resolve DNS to reject forbidden IPs
+/// (including link-local/metadata IPs or public IPs accessed over plain `http://`).
+pub async fn validate_external_plugin_url_with_dns(
+    raw: &str,
+) -> Result<(Url, Vec<SocketAddr>), String> {
+    validate_external_plugin_url_with_dns_policy(raw, true).await
+}
+
+pub async fn validate_external_plugin_url_with_dns_policy(
+    raw: &str,
+    allow_private_lan: bool,
+) -> Result<(Url, Vec<SocketAddr>), String> {
+    let parsed = validate_external_plugin_url_static_with_policy(raw, allow_private_lan)?;
+    let is_http = parsed.scheme() == "http";
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "External plugin URL must have a valid port".to_string())?;
+
+    let addrs: Vec<SocketAddr> = match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if is_always_forbidden_external_plugin_ip(ip) {
+                return Err(format!("Blocked by SSRF guard: IP '{ip}' is forbidden"));
+            }
+            if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Blocked by SSRF guard: private/loopback IP '{ip}' is not allowlisted"
+                ));
+            }
+            if is_http && !is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{ip}'"
+                ));
+            }
+            vec![SocketAddr::new(ip, port)]
+        }
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if is_always_forbidden_external_plugin_ip(ip) {
+                return Err(format!("Blocked by SSRF guard: IP '{ip}' is forbidden"));
+            }
+            if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Blocked by SSRF guard: private/loopback IP '{ip}' is not allowlisted"
+                ));
+            }
+            if is_http && !is_loopback_or_lan_ip(ip) {
+                return Err(format!(
+                    "Plain HTTP is only allowed for loopback/LAN hosts; use HTTPS for '{ip}'"
+                ));
+            }
+            vec![SocketAddr::new(ip, port)]
+        }
+        Some(Host::Domain(domain)) => {
+            let resolved = lookup_host((domain, port))
+                .await
+                .map_err(|e| format!("Failed to resolve host '{domain}': {e}"))?;
+            let mut out = Vec::new();
+            for addr in resolved {
+                let ip = addr.ip();
+                if is_always_forbidden_external_plugin_ip(ip) {
+                    return Err(format!(
+                        "Blocked by SSRF guard: host '{domain}' resolves to forbidden IP '{ip}'"
+                    ));
+                }
+                if !allow_private_lan && is_loopback_or_lan_ip(ip) {
+                    return Err(format!(
+                        "Blocked by SSRF guard: host '{domain}' resolves to non-allowlisted private/loopback IP '{ip}'"
+                    ));
+                }
+                if is_http && !is_loopback_or_lan_ip(ip) {
+                    return Err(format!(
+                        "Blocked by SSRF guard: plain HTTP host '{domain}' resolves to non-LAN IP '{ip}'"
+                    ));
+                }
+                out.push(addr);
+            }
+            if out.is_empty() {
+                return Err(format!("Host '{domain}' resolved to no addresses"));
+            }
+            out
+        }
+        None => return Err("External plugin URL must contain a valid host".to_string()),
+    };
+
+    Ok((parsed, addrs))
+}
+
 fn build_pack_and_bundle(
     id: &str,
     name: &str,
@@ -436,6 +850,10 @@ fn build_pack_and_bundle(
         capabilities: capabilities.clone(),
         endpoints: endpoints.clone(),
         ui_slots: ui_slots.clone(),
+        external_service: None,
+        settings_schema: None,
+        actions: None,
+        ui_view: None,
     };
     let sha256 = compute_canonical_pack_sha256(&pack).unwrap_or_default();
     let manifest = CompanionPluginManifest {
@@ -451,6 +869,11 @@ fn build_pack_and_bundle(
         permissions,
         install_state: install_state.to_string(),
         sha256: sha256.clone(),
+        external_service: None,
+        settings_schema: None,
+        actions: None,
+        ui_view: None,
+        config: None,
     };
     PluginBundle {
         manifest,
@@ -696,7 +1119,7 @@ async fn write_bundle_atomic(plugins_dir: &Path, bundle: &PluginBundle) -> Resul
     Ok(())
 }
 
-fn verify_bundle_integrity(bundle: &PluginBundle) -> Result<(), String> {
+pub fn compute_bundle_sha256(bundle: &PluginBundle) -> Result<String, String> {
     let pack = CanonicalPluginPack {
         id: bundle.manifest.id.clone(),
         name: bundle.manifest.name.clone(),
@@ -708,8 +1131,16 @@ fn verify_bundle_integrity(bundle: &PluginBundle) -> Result<(), String> {
         capabilities: bundle.capabilities.clone(),
         endpoints: bundle.endpoints.clone(),
         ui_slots: bundle.ui_slots.clone(),
+        external_service: bundle.manifest.external_service.clone(),
+        settings_schema: bundle.manifest.settings_schema.clone(),
+        actions: bundle.manifest.actions.clone(),
+        ui_view: bundle.manifest.ui_view.clone(),
     };
-    let expected = compute_canonical_pack_sha256(&pack)?;
+    compute_canonical_pack_sha256(&pack)
+}
+
+fn verify_bundle_integrity(bundle: &PluginBundle) -> Result<(), String> {
+    let expected = compute_bundle_sha256(bundle)?;
     if !bundle.sha256.eq_ignore_ascii_case(&expected) {
         return Err("Plugin bundle SHA-256 integrity check failed".to_string());
     }
@@ -810,7 +1241,7 @@ async fn fetch_custom_manifest_https(raw_url: &str) -> Result<Vec<u8>, (StatusCo
     Ok(buf)
 }
 
-fn validate_custom_manifest(input: CustomManifestInput) -> Result<PluginBundle, String> {
+fn validate_custom_manifest(mut input: CustomManifestInput) -> Result<PluginBundle, String> {
     let safe_id = validate_plugin_id(input.id.trim())?;
     if is_core_builtin_id(&safe_id) {
         return Err(format!(
@@ -884,7 +1315,72 @@ fn validate_custom_manifest(input: CustomManifestInput) -> Result<PluginBundle, 
         ));
     }
 
-    let bundle = build_pack_and_bundle(
+    if let Some(ref mut ext) = input.external_service {
+        // C1: Strip server-side secret directives from all user-submitted / remote custom manifests.
+        if let serde_json::Value::Object(map) = ext {
+            map.remove("authToken");
+            map.remove("authTokenEnv");
+            // H2: Validate baseUrl and disallow loopback/RFC1918/ULA unless allowlisted via EMIFY_PLUGIN_ALLOWED_HOSTS.
+            if let Some(base_url) = map
+                .get("baseUrl")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let allow_private = Url::parse(base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(is_host_allowlisted_for_custom_plugin))
+                    .unwrap_or(false);
+                validate_external_plugin_url_static_with_policy(base_url, allow_private)?;
+            }
+        }
+        let ext_bytes = serde_json::to_vec(ext)
+            .map_err(|e| format!("Invalid externalService JSON: {e}"))?;
+        if ext_bytes.len() > MAX_UI_SLOTS_JSON_BYTES {
+            return Err(format!(
+                "Custom plugin manifest externalService exceeds {} bytes limit",
+                MAX_UI_SLOTS_JSON_BYTES
+            ));
+        }
+    }
+    if let Some(ref schema) = input.settings_schema {
+        if schema.len() > 32 {
+            return Err("Custom plugin manifest declares too many settingsSchema fields (max 32)".to_string());
+        }
+        let schema_bytes = serde_json::to_vec(schema)
+            .map_err(|e| format!("Invalid settingsSchema JSON: {e}"))?;
+        if schema_bytes.len() > MAX_UI_SLOTS_JSON_BYTES {
+            return Err(format!(
+                "Custom plugin manifest settingsSchema exceeds {} bytes limit",
+                MAX_UI_SLOTS_JSON_BYTES
+            ));
+        }
+    }
+    if let Some(ref actions) = input.actions {
+        if actions.len() > 32 {
+            return Err("Custom plugin manifest declares too many actions (max 32)".to_string());
+        }
+        let actions_bytes = serde_json::to_vec(actions)
+            .map_err(|e| format!("Invalid actions JSON: {e}"))?;
+        if actions_bytes.len() > MAX_UI_SLOTS_JSON_BYTES {
+            return Err(format!(
+                "Custom plugin manifest actions exceeds {} bytes limit",
+                MAX_UI_SLOTS_JSON_BYTES
+            ));
+        }
+    }
+    if let Some(ref ui_view) = input.ui_view {
+        let ui_view_bytes = serde_json::to_vec(ui_view)
+            .map_err(|e| format!("Invalid uiView JSON: {e}"))?;
+        if ui_view_bytes.len() > MAX_UI_SLOTS_JSON_BYTES * 2 {
+            return Err(format!(
+                "Custom plugin manifest uiView exceeds {} bytes limit",
+                MAX_UI_SLOTS_JSON_BYTES * 2
+            ));
+        }
+    }
+
+    let mut bundle = build_pack_and_bundle(
         &safe_id,
         &name,
         &version,
@@ -898,6 +1394,35 @@ fn validate_custom_manifest(input: CustomManifestInput) -> Result<PluginBundle, 
         true,
         "installed",
     );
+    if input.external_service.is_some()
+        || input.settings_schema.is_some()
+        || input.actions.is_some()
+        || input.ui_view.is_some()
+    {
+        bundle.manifest.external_service = input.external_service;
+        bundle.manifest.settings_schema = input.settings_schema;
+        bundle.manifest.actions = input.actions;
+        bundle.manifest.ui_view = input.ui_view;
+        let pack = CanonicalPluginPack {
+            id: bundle.manifest.id.clone(),
+            name: bundle.manifest.name.clone(),
+            version: bundle.manifest.version.clone(),
+            description: bundle.manifest.description.clone(),
+            origin: bundle.manifest.origin.clone(),
+            source: bundle.manifest.source.clone(),
+            permissions: bundle.manifest.permissions.clone(),
+            capabilities: bundle.capabilities.clone(),
+            endpoints: bundle.endpoints.clone(),
+            ui_slots: bundle.ui_slots.clone(),
+            external_service: bundle.manifest.external_service.clone(),
+            settings_schema: bundle.manifest.settings_schema.clone(),
+            actions: bundle.manifest.actions.clone(),
+            ui_view: bundle.manifest.ui_view.clone(),
+        };
+        let sha256 = compute_canonical_pack_sha256(&pack)?;
+        bundle.manifest.sha256 = sha256.clone();
+        bundle.sha256 = sha256;
+    }
 
     if let Some(expected_sha) = input.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !expected_sha.eq_ignore_ascii_case(&bundle.sha256) {
@@ -926,7 +1451,8 @@ pub async fn list_plugins(
     );
 
     let installed = load_installed_manifests(&state.plugins_dir);
-    for inst in installed {
+    for mut inst in installed {
+        redact_manifest_for_client(&mut inst);
         if !plugins.iter().any(|p| p.id == inst.id) {
             plugins.push(inst);
         }
@@ -1180,7 +1706,7 @@ pub async fn get_plugin_bundle(
 
     let safe_id = validate_plugin_id(&raw_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    let bundle = match load_installed_bundle(&state.plugins_dir, &safe_id)
+    let mut bundle = match load_installed_bundle(&state.plugins_dir, &safe_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
     {
         Some(installed) => installed,
@@ -1209,6 +1735,9 @@ pub async fn get_plugin_bundle(
         }
     };
 
+    // H1: Always redact server-side secret fields before returning bundle JSON to clients.
+    redact_manifest_for_client(&mut bundle.manifest);
+
     let etag_value = format!("\"sha256-{}\"", bundle.sha256);
     let etag_header = HeaderValue::from_str(&etag_value)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Invalid ETag".to_string()))?;
@@ -1234,6 +1763,397 @@ pub async fn get_plugin_bundle(
     Ok(resp)
 }
 
+fn load_installed_manifest_by_id(
+    plugins_dir: &Path,
+    id: &str,
+) -> Result<Option<CompanionPluginManifest>, String> {
+    let safe_id = validate_plugin_id(id)?;
+    if is_core_builtin_id(&safe_id) {
+        return Ok(None);
+    }
+    let manifest_path = plugins_dir.join(&safe_id).join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read plugin manifest: {e}"))?;
+    let mut manifest: CompanionPluginManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("Corrupt plugin manifest JSON: {e}"))?;
+    if manifest.id != safe_id {
+        return Err("Plugin manifest ID mismatch".to_string());
+    }
+    manifest.install_state = "installed".to_string();
+    manifest.enabled = true;
+    Ok(Some(manifest))
+}
+
+fn validate_plugin_invoke_header_name(raw_name: &str) -> Result<HeaderName, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Plugin auth header name must be between 1 and 64 characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cookie"
+            | "set-cookie"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "x-emify-user"
+            | "x-emify-pass"
+            | "x-forwarded-for"
+            | "x-real-ip"
+            | "x-plex-token"
+            | "x-jam-token"
+            | "x-jam-host-token"
+    ) {
+        return Err(format!("Header '{trimmed}' is not permitted for plugin invocation"));
+    }
+    HeaderName::from_bytes(lower.as_bytes())
+        .map_err(|e| format!("Invalid plugin auth header name '{trimmed}': {e}"))
+}
+
+fn join_external_plugin_path(base: &Url, raw_path: Option<&str>) -> Result<Url, String> {
+    let Some(path) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(base.clone());
+    };
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err("Invoke path must start with a single '/'".to_string());
+    }
+    if path.len() > 1024 || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invoke path contains invalid characters or exceeds 1024 chars".to_string());
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err("Invoke path must not contain '..' traversal segments".to_string());
+    }
+
+    let mut target = base.clone();
+    let base_path = base.path().trim_end_matches('/');
+    let (path_only, query_opt) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let combined_path = format!("{base_path}{path_only}");
+    target.set_path(&combined_path);
+    target.set_query(query_opt);
+    target.set_fragment(None);
+
+    if target.origin() != base.origin() {
+        return Err("Invoke path attempted to change target origin".to_string());
+    }
+    Ok(target)
+}
+
+/// `POST /api/v1/plugins/{id}/invoke` — authenticated sidecar proxy for installed
+/// GamifyAPI v2 external plugins.
+///
+/// Security invariants:
+/// - Requires `verify_mutating_access` (Navidrome user or loopback GCI mode).
+/// - Loads installed manifest by validated plugin ID and validates `externalService.baseUrl`
+///   with SSRF + DNS checks (`http://` only for loopback/RFC1918 LAN; `https://` for public;
+///   always blocks cloud metadata `169.254.169.254`, link-local, and non-http(s) schemes).
+/// - Uses a no-redirect reqwest client with 15s timeout and DNS-pinned addresses.
+/// - Forwards ONLY the requested JSON body and optional explicit plugin-specific header;
+///   NEVER forwards Navidrome/Companion auth headers or cookies.
+pub async fn invoke_external_plugin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(raw_id): AxumPath<String>,
+    Json(payload): Json<InvokeExternalPluginRequest>,
+) -> Result<(StatusCode, Json<InvokeExternalPluginResponse>), (StatusCode, String)> {
+    state.auth.verify_mutating_access(&headers).await?;
+
+    let safe_id = validate_plugin_id(&raw_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let manifest = load_installed_manifest_by_id(&state.plugins_dir, &safe_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Installed plugin '{safe_id}' not found"),
+            )
+        })?;
+
+    let ext = manifest.external_service.as_ref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Plugin '{safe_id}' does not declare an externalService"),
+        )
+    })?;
+    let base_url_raw = ext
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Plugin '{safe_id}' externalService.baseUrl is missing"),
+            )
+        })?;
+
+    let allow_private = if manifest.origin == "custom" {
+        Url::parse(base_url_raw)
+            .ok()
+            .and_then(|u| u.host_str().map(is_host_allowlisted_for_custom_plugin))
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let (base_url, resolved_addrs) =
+        validate_external_plugin_url_with_dns_policy(base_url_raw, allow_private)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let target_url = join_external_plugin_path(&base_url, payload.path.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let method_str = payload
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("POST")
+        .to_ascii_uppercase();
+    let req_method = match method_str.as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "DELETE" => reqwest::Method::DELETE,
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported invoke method '{other}'; only GET, POST, and DELETE are allowed"),
+            ));
+        }
+    };
+
+    // Resolve optional explicit plugin-specific header, or inject server-configured sidecar token
+    // from operator-provisioned externalService.authToken / EMIFY_PLUGIN_TOKEN_* authTokenEnv
+    // (NEVER reads Navidrome auth headers or arbitrary process env vars).
+    let server_token_fallback: Option<String> = resolve_operator_plugin_token(ext);
+    let explicit_val = payload
+        .auth_header_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let effective_auth_val = explicit_val.or(server_token_fallback);
+
+    let plugin_header: Option<(HeaderName, HeaderValue)> = match effective_auth_val.as_deref() {
+        Some(val_str) => {
+            let raw_name = payload
+                .auth_header_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ext.get("authHeader")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("X-Sidecar-Token");
+            let h_name = validate_plugin_invoke_header_name(raw_name)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let h_val = HeaderValue::from_str(val_str).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Invalid characters in authHeaderValue".to_string(),
+                )
+            })?;
+            Some((h_name, h_val))
+        }
+        None => None,
+    };
+
+    let host = base_url
+        .host_str()
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "URL must contain a valid host".to_string()))?
+        .to_string();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .resolve_to_addrs(&host, &resolved_addrs)
+        .build()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("HTTP client error: {e}"),
+            )
+        })?;
+
+    let mut req_builder = client
+        .request(req_method.clone(), target_url)
+        .header(header::ACCEPT, "application/json, text/plain;q=0.9");
+
+    if let Some((h_name, h_val)) = plugin_header {
+        req_builder = req_builder.header(h_name, h_val);
+    }
+
+    if req_method == reqwest::Method::POST {
+        if let Some(ref body_json) = payload.body {
+            req_builder = req_builder.json(body_json);
+        }
+    }
+
+    let resp = req_builder.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("External plugin request failed: {e}"),
+        )
+    })?;
+
+    let upstream_status = resp.status();
+    if let Some(len) = resp.content_length() {
+        if len > MAX_CUSTOM_MANIFEST_BYTES as u64 {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("External plugin response exceeds {MAX_CUSTOM_MANIFEST_BYTES} bytes limit"),
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Failed reading external plugin response: {e}"),
+            )
+        })?;
+        if buf.len().saturating_add(chunk.len()) > MAX_CUSTOM_MANIFEST_BYTES {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("External plugin response exceeds {MAX_CUSTOM_MANIFEST_BYTES} bytes limit"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let (data, text) = if buf.is_empty() {
+        (None, None)
+    } else if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&buf) {
+        (Some(json_val), None)
+    } else {
+        (None, Some(String::from_utf8_lossy(&buf).into_owned()))
+    };
+
+    let response_status = if upstream_status == StatusCode::NO_CONTENT {
+        StatusCode::OK
+    } else {
+        StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
+    };
+
+    Ok((
+        response_status,
+        Json(InvokeExternalPluginResponse {
+            plugin_id: safe_id,
+            ok: upstream_status.is_success(),
+            status: upstream_status.as_u16(),
+            data,
+            text,
+        }),
+    ))
+}
+
+/// Strips server-only secret fields (`authToken`, `authTokenEnv`) from `externalService`
+/// before returning a manifest to browser clients.
+pub(crate) fn redact_manifest_for_client(manifest: &mut CompanionPluginManifest) {
+    if let Some(serde_json::Value::Object(map)) = manifest.external_service.as_mut() {
+        let had_secret =
+            map.remove("authToken").is_some() | map.remove("authTokenEnv").is_some();
+        if had_secret {
+            map.insert("hasServerAuth".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+}
+
+/// Internal helper allowing Companion modules (e.g. `localize.rs`) to invoke an installed
+/// Gamify API v2 external sidecar plugin with full SSRF protection and server-side token injection.
+pub async fn invoke_installed_plugin_json(
+    plugins_dir: &Path,
+    plugin_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let safe_id = validate_plugin_id(plugin_id)?;
+    let manifest = load_installed_manifest_by_id(plugins_dir, &safe_id)?
+        .ok_or_else(|| format!("Installed plugin '{safe_id}' not found"))?;
+    let ext = manifest
+        .external_service
+        .as_ref()
+        .ok_or_else(|| format!("Plugin '{safe_id}' does not declare externalService"))?;
+    let base_url_raw = ext
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Plugin '{safe_id}' externalService.baseUrl is missing"))?;
+
+    let (base_url, resolved_addrs) = validate_external_plugin_url_with_dns(base_url_raw).await?;
+    let target_url = join_external_plugin_path(&base_url, Some(path))?;
+
+    let req_method = match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "DELETE" => reqwest::Method::DELETE,
+        other => return Err(format!("Unsupported method '{other}'")),
+    };
+
+    let host = base_url
+        .host_str()
+        .ok_or_else(|| "URL must contain a valid host".to_string())?
+        .to_string();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .resolve_to_addrs(&host, &resolved_addrs)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let mut req_builder = client
+        .request(req_method.clone(), target_url)
+        .header(header::ACCEPT, "application/json");
+
+    let server_token: Option<String> = resolve_operator_plugin_token(ext);
+    if let Some(tok) = server_token {
+        let raw_name = ext
+            .get("authHeader")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("X-Sidecar-Token");
+        if let (Ok(h_name), Ok(h_val)) = (
+            validate_plugin_invoke_header_name(raw_name),
+            HeaderValue::from_str(&tok),
+        ) {
+            req_builder = req_builder.header(h_name, h_val);
+        }
+    }
+
+    if req_method == reqwest::Method::POST {
+        if let Some(ref b) = body {
+            req_builder = req_builder.json(b);
+        }
+    }
+
+    let resp = req_builder
+        .send()
+        .await
+        .map_err(|e| format!("Sidecar request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Sidecar returned HTTP {}", resp.status()));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Invalid sidecar JSON: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1248,7 +2168,6 @@ mod tests {
             "owner/repo",
         );
         assert_eq!(ready.len(), 3);
-        assert!(ready.iter().all(|p| p.id != "yubal-ingest"));
         assert!(ready.iter().any(|p| p.id == "cast-dlna"));
         assert!(ready.iter().any(|p| p.id == "rich-scrobble"));
         assert!(ready.iter().any(|p| p.id == "local-updater"));
@@ -1285,5 +2204,184 @@ mod tests {
         assert!(validate_external_url_static("https://0x7f000001/p.json", true).is_err());
         assert!(validate_external_url_static("https://metadata.google.internal/x", true).is_err());
         assert!(validate_external_url_static("https://user:pass@example.com/p.json", true).is_err());
+    }
+
+    #[test]
+    fn external_plugin_url_guard_blocks_metadata_and_schemes_allows_loopback_and_public_https() {
+        // Blocked: cloud metadata & link-local (both http and https)
+        assert!(validate_external_plugin_url_static("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_external_plugin_url_static("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_external_plugin_url_static("http://169.254.0.1/").is_err());
+        assert!(validate_external_plugin_url_static("http://[fe80::1]/").is_err());
+        assert!(validate_external_plugin_url_static("https://metadata.google.internal/computeMetadata/v1/").is_err());
+
+        // Blocked: non-http(s) schemes and embedded credentials
+        assert!(validate_external_plugin_url_static("file:///etc/passwd").is_err());
+        assert!(validate_external_plugin_url_static("javascript:alert(1)").is_err());
+        assert!(validate_external_plugin_url_static("ftp://127.0.0.1/file").is_err());
+        assert!(validate_external_plugin_url_static("https://user:pass@api.example.com").is_err());
+
+        // Blocked: plain http:// to public host / public IP
+        assert!(validate_external_plugin_url_static("http://api.example.com/v1").is_err());
+        assert!(validate_external_plugin_url_static("http://8.8.8.8/v1").is_err());
+
+        // Allowed: loopback and RFC1918 LAN over http://
+        assert!(validate_external_plugin_url_static("http://127.0.0.1:8123").is_ok());
+        assert!(validate_external_plugin_url_static("http://localhost:8123/api").is_ok());
+        assert!(validate_external_plugin_url_static("http://[::1]:8123").is_ok());
+        assert!(validate_external_plugin_url_static("http://192.168.1.42:9000").is_ok());
+        assert!(validate_external_plugin_url_static("http://10.0.0.15:9000").is_ok());
+        assert!(validate_external_plugin_url_static("http://172.16.4.2:9000").is_ok());
+
+        // Allowed: public https://
+        assert!(validate_external_plugin_url_static("https://api.example.com/v2").is_ok());
+    }
+
+    #[test]
+    fn extended_companion_plugin_manifest_serde_round_trip() {
+        let manifest = CompanionPluginManifest {
+            id: "lyrics-sidecar".to_string(),
+            name: "Lyrics Sidecar".to_string(),
+            version: "2.0.0".to_string(),
+            description: "External lyrics enrichment sidecar".to_string(),
+            enabled: true,
+            capabilities: vec!["external-actions".to_string()],
+            endpoints: vec!["/api/v1/plugins/lyrics-sidecar/invoke".to_string()],
+            origin: "custom".to_string(),
+            source: "companion".to_string(),
+            permissions: vec!["companion-proxy".to_string()],
+            install_state: "installed".to_string(),
+            sha256: "abc123".to_string(),
+            external_service: Some(serde_json::json!({
+                "baseUrl": "http://127.0.0.1:8123",
+                "healthPath": "/health",
+                "authHeader": "X-Plugin-Key"
+            })),
+            settings_schema: Some(vec![serde_json::json!({
+                "key": "apiKey",
+                "label": "API Key",
+                "type": "secret",
+                "placeholder": "Enter key"
+            })]),
+            actions: Some(vec![serde_json::json!({
+                "id": "fetch-lyrics",
+                "label": "Fetch Lyrics",
+                "slot": "track-menu",
+                "method": "POST",
+                "path": "/lyrics",
+                "payloadTemplate": {
+                    "title": "{{track.title}}",
+                    "artist": "{{track.artist}}"
+                }
+            })]),
+            ui_view: None,
+            config: Some(serde_json::json!({ "mirrors": ["https://example.invalid"] })),
+        };
+        let mut redacted = manifest.clone();
+        redacted.external_service = Some(serde_json::json!({
+            "baseUrl": "http://127.0.0.1:4535",
+            "authHeader": "X-Sidecar-Token",
+            "authToken": "super-secret-token",
+            "authTokenEnv": "EMIFY_SIDECAR_TOKEN"
+        }));
+        redact_manifest_for_client(&mut redacted);
+        let ext = redacted.external_service.as_ref().unwrap();
+        assert!(ext.get("authToken").is_none());
+        assert!(ext.get("authTokenEnv").is_none());
+        assert_eq!(ext.get("hasServerAuth").and_then(|v| v.as_bool()), Some(true));
+
+        let json_str = serde_json::to_string(&manifest).expect("serialize extended manifest");
+        assert!(json_str.contains("\"externalService\""));
+        assert!(json_str.contains("\"settingsSchema\""));
+        assert!(json_str.contains("\"actions\""));
+
+        let decoded: CompanionPluginManifest =
+            serde_json::from_str(&json_str).expect("deserialize extended manifest");
+        assert_eq!(decoded, manifest);
+
+        // Backwards-compatible deserialization when v2 optional fields are omitted
+        let minimal_json = serde_json::json!({
+            "id": "legacy-plugin",
+            "name": "Legacy",
+            "version": "1.0.0",
+            "description": "Old manifest",
+            "enabled": true,
+            "capabilities": [],
+            "endpoints": []
+        });
+        let legacy: CompanionPluginManifest =
+            serde_json::from_value(minimal_json).expect("deserialize legacy manifest");
+        assert!(legacy.external_service.is_none());
+        assert!(legacy.settings_schema.is_none());
+        assert!(legacy.actions.is_none());
+    }
+
+    #[test]
+    fn invoke_header_and_path_guards_block_auth_leaks_and_traversal() {
+        assert!(validate_plugin_invoke_header_name("X-Plugin-Key").is_ok());
+        assert!(validate_plugin_invoke_header_name("Authorization").is_ok());
+        assert!(validate_plugin_invoke_header_name("Cookie").is_err());
+        assert!(validate_plugin_invoke_header_name("X-Emify-User").is_err());
+        assert!(validate_plugin_invoke_header_name("X-Emify-Pass").is_err());
+        assert!(validate_plugin_invoke_header_name("Host").is_err());
+
+        let base = Url::parse("http://127.0.0.1:8123/base").unwrap();
+        let joined = join_external_plugin_path(&base, Some("/enrich?mode=fast")).unwrap();
+        assert_eq!(joined.as_str(), "http://127.0.0.1:8123/base/enrich?mode=fast");
+        assert!(join_external_plugin_path(&base, Some("//169.254.169.254/latest")).is_err());
+        assert!(join_external_plugin_path(&base, Some("/../secret")).is_err());
+        assert!(join_external_plugin_path(&base, Some("relative")).is_err());
+    }
+
+    #[test]
+    fn c1_h2_custom_manifest_strips_secrets_and_blocks_imds_and_private_targets() {
+        // H2: AWS IPv6 IMDS & Azure/EC2 metadata domains always blocked
+        assert!(validate_external_plugin_url_static("http://[fd00:ec2::254]/latest/meta-data").is_err());
+        assert!(validate_external_plugin_url_static("https://[fd00:ec2::254]/latest/meta-data").is_err());
+        assert!(validate_external_plugin_url_static("https://metadata.azure.com/metadata/instance").is_err());
+        assert!(validate_external_plugin_url_static("https://instance-data.ec2.internal/latest").is_err());
+
+        // H2: Custom plugin policy (allow_private_lan = false) blocks loopback/RFC1918/ULA
+        assert!(validate_external_plugin_url_static_with_policy("http://127.0.0.1:8123", false).is_err());
+        assert!(validate_external_plugin_url_static_with_policy("https://192.168.1.10:8443", false).is_err());
+        assert!(validate_external_plugin_url_static_with_policy("https://[fd12:3456::1]:8443", false).is_err());
+        assert!(validate_external_plugin_url_static_with_policy("https://api.example.com/v2", false).is_ok());
+
+        // Host allowlist matching helper
+        assert!(is_host_allowlisted_in_str("127.0.0.1", Some("127.0.0.1, sidecar.local")));
+        assert!(is_host_allowlisted_in_str("SIDECAR.LOCAL.", Some("127.0.0.1, sidecar.local")));
+        assert!(!is_host_allowlisted_in_str("10.0.0.5", Some("127.0.0.1, sidecar.local")));
+
+        // C1: validate_custom_manifest strips authToken and authTokenEnv
+        let input = CustomManifestInput {
+            id: "ext-test".to_string(),
+            name: "Ext Test".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Test custom plugin".to_string(),
+            permissions: vec!["companion-proxy".to_string()],
+            capabilities: vec![],
+            endpoints: vec![],
+            ui_slots: vec![],
+            external_service: Some(serde_json::json!({
+                "baseUrl": "https://api.example.com/v2",
+                "authToken": "leaked-token",
+                "authTokenEnv": "EMIFY_SHARE_SECRET"
+            })),
+            settings_schema: None,
+            actions: None,
+            ui_view: None,
+            sha256: None,
+        };
+        let bundle = validate_custom_manifest(input).expect("valid public https custom manifest");
+        let ext = bundle.manifest.external_service.as_ref().unwrap();
+        assert!(ext.get("authToken").is_none());
+        assert!(ext.get("authTokenEnv").is_none());
+
+        // C1: resolve_operator_plugin_token rejects non-EMIFY_PLUGIN_TOKEN_ env vars
+        let forbidden_env = serde_json::json!({
+            "baseUrl": "https://api.example.com",
+            "authTokenEnv": "PATH"
+        });
+        assert!(resolve_operator_plugin_token(&forbidden_env).is_none());
     }
 }
