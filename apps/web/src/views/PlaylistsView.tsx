@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { SmartPlaylistBuilderModal } from "../components/SmartPlaylistBuilderModal";
+import { PlaylistContextMenu, type PlaylistContextMenuState } from "../components/PlaylistContextMenu";
 import {
   SUBPAGE_BTN_CLASS,
   SUBPAGE_PRIMARY_BTN_CLASS,
@@ -196,6 +197,7 @@ export function PlaylistsView() {
   const [smartOpen, setSmartOpen] = useState(false);
   const [editingSmart, setEditingSmart] = useState<SmartPlaylistDefinition | null>(null);
   const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
+  const [playlistMenu, setPlaylistMenu] = useState<PlaylistContextMenuState | null>(null);
 
   useEffect(() => {
     if (!openCardMenuId) return;
@@ -710,6 +712,16 @@ export function PlaylistsView() {
             <div
               key={pl.id}
               onClick={() => openLocalPlaylist(local)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setPlaylistMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  playlist: pl,
+                  local,
+                  onOpen: () => openLocalPlaylist(local),
+                });
+              }}
               className="group relative cursor-pointer rounded-2xl border border-white/[0.06] bg-white/[0.025] p-2.5 transition hover:border-white/[0.14] hover:bg-white/[0.055]"
             >
               <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-zinc-900 shadow-lg shadow-black/40 ring-1 ring-white/[0.08]">
@@ -912,6 +924,16 @@ export function PlaylistsView() {
               <div
                 key={pl.id}
                 onClick={() => openLocalPlaylist(local)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setPlaylistMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    playlist: pl,
+                    local,
+                    onOpen: () => openLocalPlaylist(local),
+                  });
+                }}
                 className="group flex cursor-pointer flex-wrap items-center gap-2.5 px-3.5 py-2.5 transition hover:bg-white/[0.05] sm:flex-nowrap sm:gap-3"
               >
                 <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-zinc-900 ring-1 ring-white/10">
@@ -1792,6 +1814,7 @@ export function PlaylistsView() {
           )}
         </>
       )}
+      <PlaylistContextMenu state={playlistMenu} onClose={() => setPlaylistMenu(null)} />
     </div>
   );
 }

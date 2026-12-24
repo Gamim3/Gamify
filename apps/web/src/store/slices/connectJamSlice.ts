@@ -714,6 +714,20 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
         case "jam_state_sync": {
           clearPendingJamAdds();
           const s = get();
+          // Ignore stale/out-of-order jam_state_sync packets for the same room so rapid host
+          // skips never bounce listeners or host onto an older track.
+          const prevRoomCode = s.jamSession?.roomCode ?? null;
+          const incomingAnchorTs = msg.serverTsMs ?? 0;
+          const prevAnchorTs = s.jamSession?.anchorServerTsMs ?? 0;
+          if (
+            prevRoomCode === msg.session.roomCode &&
+            incomingAnchorTs > 0 &&
+            prevAnchorTs > 0 &&
+            incomingAnchorTs + 150 < prevAnchorTs &&
+            msg.session.currentTrack?.trackId !== s.jamSession?.currentTrack?.trackId
+          ) {
+            break;
+          }
           const prevJamTrackId = s.jamSession?.currentTrack?.trackId ?? null;
           let nextRole = s.jamRole;
           if (nextRole === "none") {
@@ -804,9 +818,12 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
             if (jamTrack) {
               const targetTrack = toPlayableTrack(jamTrack);
               const jamQueueTracks = normalizedSession.queue.map((q) => toPlayableTrack(q));
-              const fullQueue = jamQueueTracks.some((t) => t.id === targetTrack.id)
-                ? jamQueueTracks
-                : [targetTrack, ...jamQueueTracks];
+              // Always keep targetTrack at index 0 followed by the remaining Jam queue in exact
+              // server order so queueIndex 0 and audioEngine.preloadNext(fullQueue[1]) never drift.
+              const fullQueue = [
+                targetTrack,
+                ...jamQueueTracks.filter((t) => t.id !== targetTrack.id),
+              ];
 
               const expectedPosMs = computeJamPlaybackPositionMs(
                 normalizedSession,
@@ -816,12 +833,17 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
 
               if (s.currentTrack?.id !== targetTrack.id) {
                 const syncStartSec = expectedPosMs > 1200 ? expectedPosMs / 1000 : 0;
+                const hasMixerMode =
+                  s.transitionMode === "myxer" ||
+                  s.transitionMode === "auto_mix" ||
+                  s.transitionMode === "smart_crossfade";
                 const shouldJamMix =
                   normalizedSession.isPlaying &&
-                  s.isPlaying &&
-                  (s.dynamicSkipEnabled || s.smartSkipEnabled) &&
+                  (s.isPlaying || Boolean(s.currentTrack)) &&
+                  (s.dynamicSkipEnabled || s.smartSkipEnabled || hasMixerMode) &&
                   expectedPosMs < 25_000;
                 s.playTrack(targetTrack, fullQueue, 0, true, shouldJamMix, syncStartSec);
+                audioEngine.preloadNext(fullQueue[1] ?? null);
                 if (!shouldJamMix && syncStartSec > 0) {
                   audioEngine.seek(syncStartSec);
                   set({ currentTime: syncStartSec });

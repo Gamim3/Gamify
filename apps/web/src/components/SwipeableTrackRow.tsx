@@ -149,12 +149,26 @@ export function SwipeableTrackRow({
     const rawDy = e.clientY - st.startY;
 
     if (!st.armed) {
-      // User moved before hold threshold -> normal scroll or tap, cancel timers
-      if (Math.hypot(rawDx, rawDy) > MOVE_CANCEL_BEFORE_ARM_PX) {
+      // Natural immediate horizontal swipe (no hold required) when clearly horizontal
+      if (Math.abs(rawDx) > 14 && Math.abs(rawDx) > Math.abs(rawDy) * 1.35) {
+        clearTimers();
+        st.armed = true;
+        st.swiping = true;
+        setArmed(true);
+        setDragging(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore in synthetic environments
+        }
+      } else if (Math.abs(rawDy) > MOVE_CANCEL_BEFORE_ARM_PX) {
+        // Vertical scroll -> immediately cancel timers and let native scrolling take over
         clearTimers();
         stateRef.current = null;
+        return;
+      } else {
+        return;
       }
-      return;
     }
 
     if (!st.swiping) {
@@ -270,7 +284,7 @@ export function SwipeableTrackRow({
                   : "opacity-35 text-indigo-300/60"
             }`}
           >
-            <span>Add to Queue</span>
+            <span>Last in Queue</span>
             <ListPlus className="h-4 w-4" />
           </div>
         </div>

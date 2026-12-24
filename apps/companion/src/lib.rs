@@ -849,7 +849,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/library/embed-cover",
-            post(library_tools::embed_track_cover),
+            post(library_tools::embed_track_cover)
+                .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
         .route(
             "/api/v1/library/repair-embedded-covers",
@@ -916,6 +917,25 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(
                     user_playlists::MAX_ENERGY_MEMORY_PAYLOAD_BYTES,
                 )),
+        )
+        .route(
+            "/api/v1/preferences/ui-layout",
+            get(user_playlists::get_ui_layout_prefs)
+                .put(user_playlists::put_ui_layout_prefs)
+                .layer(DefaultBodyLimit::max(
+                    user_playlists::MAX_UI_LAYOUT_PREFS_PAYLOAD_BYTES,
+                )),
+        )
+        .route(
+            "/api/v1/preferences/backdrop-media",
+            post(user_playlists::upload_backdrop_media)
+                .layer(DefaultBodyLimit::max(
+                    user_playlists::MAX_BACKDROP_ROUTE_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/api/v1/preferences/backdrop-media/{filename}",
+            get(user_playlists::serve_backdrop_media),
         )
         .route(
             "/api/v1/localize/metadata",

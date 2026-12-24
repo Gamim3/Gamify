@@ -356,7 +356,8 @@ describe("DiscoverMixesSection v2 UI & ContextualCutsShelf", () => {
     const grid = screen.getByTestId("contextual-cuts-grid");
     expect(grid.className).toContain("snap-x");
     expect(grid.className).toContain("overflow-x-auto");
-    expect(grid.className).toContain("@2xl:grid-cols-3");
+    expect(grid.className).toContain("@xl:grid-cols-2");
+    expect(grid.className).toContain("@4xl:grid-cols-3");
     const cards = within(shelf).getAllByTestId(/^contextual-cut-card-/);
     expect(cards.length).toBeGreaterThan(0);
     expect(cards.length).toBeLessThanOrEqual(3);

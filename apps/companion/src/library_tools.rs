@@ -1409,7 +1409,10 @@ pub async fn lookup_musicbrainz_covers(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbedCoverRequest {
-    pub image_url: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub image_data_url: Option<String>,
     pub track_paths: Vec<String>,
 }
 
@@ -1427,61 +1430,111 @@ pub async fn embed_track_cover(
 ) -> Result<Json<EmbedCoverResponse>, (StatusCode, String)> {
     const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
     let creds = state.auth.verify_mutating_access(&headers).await?;
-    if !is_allowed_cover_art_url(&req.image_url) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Only HTTPS Cover Art Archive URLs are permitted".into(),
-        ));
-    }
 
-    // SEC-01: Enforce allowlist on every redirect hop (max 3 hops) to prevent redirect SSRF
-    let safe_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 {
-                attempt.error("Too many redirects")
-            } else if is_allowed_cover_art_url(attempt.url().as_str()) {
-                attempt.follow()
-            } else {
-                attempt.error("Blocked redirect to disallowed host")
+    let bytes = if let Some(raw_data_url) = req
+        .image_data_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use base64::Engine as _;
+        let b64 = if let Some(comma) = raw_data_url.find(',') {
+            let header = &raw_data_url[..comma].to_ascii_lowercase();
+            if !header.starts_with("data:image/") || !header.contains(";base64") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Uploaded cover must be a base64 image data URL".into(),
+                ));
             }
-        }))
-        .build()
-        .map_err(|e| {
-            warn!("Failed building cover HTTP client: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal HTTP client error".into())
-        })?;
-
-    let mut img_resp = safe_client
-        .get(req.image_url.trim())
-        .header("User-Agent", "Gamify/2.4.0 (https://music.nodemi.nl)")
-        .send()
-        .await
-        .map_err(|e| {
-            warn!("Cover download failed: {e}");
-            (StatusCode::BAD_GATEWAY, "Cover download failed".into())
-        })?;
-    if !img_resp.status().is_success() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!("Cover Art Archive returned HTTP {}", img_resp.status()),
-        ));
-    }
-
-    // SEC-01: Stream chunks with a hard 8 MB cap before buffering into memory
-    let mut bytes = Vec::with_capacity(128 * 1024);
-    while let Some(chunk) = img_resp.chunk().await.map_err(|e| {
-        warn!("Failed reading cover chunk: {e}");
-        (StatusCode::BAD_GATEWAY, "Failed reading cover image".into())
-    })? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+            &raw_data_url[comma + 1..]
+        } else {
+            raw_data_url
+        };
+        if b64.len() > (MAX_COVER_BYTES * 4) / 3 + 64 {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "Cover image exceeds 8 MB limit".into(),
             ));
         }
-        bytes.extend_from_slice(&chunk);
-    }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid base64 cover image".into()))?;
+        if decoded.len() > MAX_COVER_BYTES {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Cover image exceeds 8 MB limit".into(),
+            ));
+        }
+        decoded
+    } else {
+        let image_url = req
+            .image_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Provide either imageUrl or imageDataUrl".into(),
+                )
+            })?;
+        if !is_allowed_cover_art_url(image_url) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Only HTTPS Cover Art Archive URLs are permitted".into(),
+            ));
+        }
+
+        // SEC-01: Enforce allowlist on every redirect hop (max 3 hops) to prevent redirect SSRF
+        let safe_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 {
+                    attempt.error("Too many redirects")
+                } else if is_allowed_cover_art_url(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("Blocked redirect to disallowed host")
+                }
+            }))
+            .build()
+            .map_err(|e| {
+                warn!("Failed building cover HTTP client: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal HTTP client error".into())
+            })?;
+
+        let mut img_resp = safe_client
+            .get(image_url)
+            .header("User-Agent", "Gamify/2.8.0 (https://music.nodemi.nl)")
+            .send()
+            .await
+            .map_err(|e| {
+                warn!("Cover download failed: {e}");
+                (StatusCode::BAD_GATEWAY, "Cover download failed".into())
+            })?;
+        if !img_resp.status().is_success() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Cover Art Archive returned HTTP {}", img_resp.status()),
+            ));
+        }
+
+        // SEC-01: Stream chunks with a hard 8 MB cap before buffering into memory
+        let mut downloaded = Vec::with_capacity(128 * 1024);
+        while let Some(chunk) = img_resp.chunk().await.map_err(|e| {
+            warn!("Failed reading cover chunk: {e}");
+            (StatusCode::BAD_GATEWAY, "Failed reading cover image".into())
+        })? {
+            if downloaded.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Cover image exceeds 8 MB limit".into(),
+                ));
+            }
+            downloaded.extend_from_slice(&chunk);
+        }
+        downloaded
+    };
 
     if !is_valid_image_bytes(&bytes) {
         return Err((
@@ -1492,6 +1545,8 @@ pub async fn embed_track_cover(
 
     let cover_ext = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         "png"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
     } else {
         "jpg"
     };
@@ -1538,37 +1593,120 @@ pub async fn embed_track_cover(
     let mut updated = 0usize;
     let mut errors = Vec::new();
     let mut touched_dirs = HashSet::new();
+    let mut valid_track_paths: Vec<PathBuf> = Vec::new();
     for raw_path in req.track_paths.into_iter().take(MAX_BATCH_TRACKS) {
         match resolve_safe_music_path(&state.music_dir, &raw_path) {
             Ok(canon) => {
+                valid_track_paths.push(canon.clone());
                 // Save folder cover.jpg/cover.png alongside the album tracks using content-only write
                 // (no tokio::fs::copy / fchmod so NFSv4 ACLs stay intact),
                 // but NEVER write a folder-wide cover into shared/multi-album directories like _Unmatched
                 // or through an existing symlink.
                 if let Some(parent) = canon.parent() {
-                    if is_shared_dir(parent) {
-                        errors.push(format!(
-                            "{raw_path}: skipped folder cover.jpg in shared/multi-album directory"
-                        ));
-                        continue;
-                    }
-                    let cover_dest = parent.join(format!("cover.{cover_ext}"));
-                    if let Ok(meta) = tokio::fs::symlink_metadata(&cover_dest).await {
-                        if meta.file_type().is_symlink() {
+                    if !is_shared_dir(parent) && !touched_dirs.contains(parent) {
+                        let cover_dest = parent.join(format!("cover.{cover_ext}"));
+                        let is_symlink = tokio::fs::symlink_metadata(&cover_dest)
+                            .await
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if is_symlink {
                             errors.push(format!("{raw_path}: refused to write cover through symlink"));
-                            continue;
+                        } else if let Err(e) = tokio::fs::write(&cover_dest, &bytes).await {
+                            warn!("Failed writing cover to {}: {e}", cover_dest.display());
+                            errors.push(format!("{raw_path}: failed to save cover"));
+                        } else {
+                            // Remove stale cover/folder/front files with other extensions so Navidrome picks up the new cover
+                            for base_name in ["cover", "folder", "front"] {
+                                for stale_ext in ["jpg", "jpeg", "png", "webp"] {
+                                    if base_name == "cover" && stale_ext == cover_ext {
+                                        continue;
+                                    }
+                                    let stale = parent.join(format!("{base_name}.{stale_ext}"));
+                                    if let Ok(m) = tokio::fs::symlink_metadata(&stale).await {
+                                        if !m.file_type().is_symlink() {
+                                            let _ = tokio::fs::remove_file(&stale).await;
+                                        }
+                                    }
+                                }
+                            }
+                            touched_dirs.insert(parent.to_path_buf());
                         }
-                    }
-                    if let Err(e) = tokio::fs::write(&cover_dest, &bytes).await {
-                        warn!("Failed writing cover to {}: {e}", cover_dest.display());
-                        errors.push(format!("{raw_path}: failed to save cover"));
-                    } else {
-                        updated += 1;
-                        touched_dirs.insert(parent.to_path_buf());
                     }
                 }
             }
             Err(e) => errors.push(format!("{raw_path}: {e}")),
+        }
+    }
+
+    // Also embed the cover art directly into each audio file via Mutagen (handles FLAC, Opus/Vorbis,
+    // MP3, WAV, AIFF, M4A) and bump file mtimes so Navidrome always replaces cached/embedded art.
+    if !valid_track_paths.is_empty() {
+        let tmp_cover = std::env::temp_dir().join(format!(
+            "gamify-cover-{}.{cover_ext}",
+            uuid::Uuid::new_v4()
+        ));
+        if tokio::fs::write(&tmp_cover, &bytes).await.is_ok() {
+            let paths_vec: Vec<String> = valid_track_paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let tmp_cover_clone = tmp_cover.clone();
+            let embed_res = tokio::task::spawn_blocking(move || -> (usize, Vec<String>) {
+                let payload = serde_json::json!({
+                    "coverPath": tmp_cover_clone.to_string_lossy(),
+                    "paths": paths_vec,
+                });
+                let mut child = match std::process::Command::new("python3")
+                    .args(["-c", MUTAGEN_BATCH_EMBED_COVER_SCRIPT])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => return (0, vec![format!("Failed to spawn python3 cover embedder: {e}")]),
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write as _;
+                    let _ = stdin.write_all(payload.to_string().as_bytes());
+                }
+                match child.wait_with_output() {
+                    Ok(out) if out.status.success() => {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                            let u = v.get("updated").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            let errs = v
+                                .get("errors")
+                                .and_then(|x| x.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|s| s.as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (u, errs)
+                        } else {
+                            (0, Vec::new())
+                        }
+                    }
+                    Ok(out) => (
+                        0,
+                        vec![format!(
+                            "Cover embedder error: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )],
+                    ),
+                    Err(e) => (0, vec![format!("Cover embedder failed: {e}")]),
+                }
+            })
+            .await;
+            let _ = tokio::fs::remove_file(&tmp_cover).await;
+            if let Ok((emb_updated, emb_errors)) = embed_res {
+                updated = updated.max(emb_updated);
+                errors.extend(emb_errors);
+            }
+        }
+        if updated == 0 && !touched_dirs.is_empty() {
+            updated = valid_track_paths.len();
         }
     }
 
@@ -1594,6 +1732,84 @@ pub async fn embed_track_cover(
 
     Ok(Json(EmbedCoverResponse { updated, errors }))
 }
+
+const MUTAGEN_BATCH_EMBED_COVER_SCRIPT: &str = r#"
+import base64, json, os, sys, time
+from mutagen import File
+from mutagen.flac import FLAC, Picture
+from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
+from mutagen.mp3 import MP3
+from mutagen.id3 import ID3, APIC
+from mutagen.mp4 import MP4, MP4Cover
+try:
+    from mutagen.wave import WAVE
+except Exception:
+    WAVE = ()
+try:
+    from mutagen.aiff import AIFF
+except Exception:
+    AIFF = ()
+
+payload = json.loads(sys.stdin.read())
+cover_path = payload["coverPath"]
+paths = payload.get("paths") or []
+
+with open(cover_path, "rb") as f:
+    cover_bytes = f.read()
+
+if cover_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+    cover_mime = "image/png"
+elif len(cover_bytes) >= 12 and cover_bytes[:4] == b"RIFF" and cover_bytes[8:12] == b"WEBP":
+    cover_mime = "image/webp"
+else:
+    cover_mime = "image/jpeg"
+
+updated = 0
+errors = []
+
+for path in paths:
+    try:
+        audio = File(path)
+        if audio is None:
+            continue
+        if isinstance(audio, (OggOpus, OggVorbis, FLAC)):
+            pic = Picture()
+            pic.type = 3
+            pic.mime = cover_mime
+            pic.desc = "Cover"
+            pic.data = cover_bytes
+            if isinstance(audio, FLAC):
+                audio.clear_pictures()
+                audio.add_picture(pic)
+            else:
+                audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+            audio.save()
+        elif isinstance(audio, (MP3, WAVE, AIFF)) or isinstance(getattr(audio, "tags", None), ID3):
+            if audio.tags is None:
+                audio.add_tags()
+            audio.tags.delall("APIC")
+            audio.tags.add(APIC(encoding=3, mime=cover_mime, type=3, desc="Cover", data=cover_bytes))
+            audio.save()
+        elif isinstance(audio, MP4):
+            fmt = MP4Cover.FORMAT_PNG if cover_mime == "image/png" else MP4Cover.FORMAT_JPEG
+            audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
+            audio.save()
+        else:
+            continue
+        try:
+            st = os.stat(path)
+            now = time.time()
+            new_ts = max(now, st.st_mtime + 2.0)
+            os.utime(path, (new_ts, new_ts))
+        except OSError:
+            pass
+        updated += 1
+    except Exception as exc:
+        errors.append(f"{path}: {exc}")
+
+print(json.dumps({"updated": updated, "errors": errors}))
+"#;
 
 const MUTAGEN_REPAIR_EMBEDDED_COVER_SCRIPT: &str = r#"
 import base64, json, os, sys

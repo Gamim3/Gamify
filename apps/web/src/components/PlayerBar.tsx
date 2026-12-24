@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Activity,
   Cast,
@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { useViewportProfile } from "../hooks/useViewportProfile";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { loadBackdropPrefs, subscribeBackdropPrefs } from "../lib/themeManager";
 import { audioEngine } from "../lib/audioEngine";
 import { emitPlayerSheetDrag } from "../lib/playerSheetDrag";
 import { selectPrimaryRemoteSession } from "../store/slices/connectJamSlice";
@@ -98,6 +99,13 @@ export function PlayerBar() {
   const copyRemoteQueueHere = useEmifyStore((s) => s.copyRemoteQueueHere);
   const ignoreRemoteSession = useEmifyStore((s) => s.ignoreRemoteSession);
   const jamSession = useEmifyStore((s) => s.jamSession);
+  const backdropMode = useSyncExternalStore(
+    subscribeBackdropPrefs,
+    loadBackdropPrefs,
+    loadBackdropPrefs
+  ).mode;
+  const isFullBleedBackdrop =
+    !IS_GAMIFY_LITE && backdropMode !== "off" && backdropMode !== "album-mesh";
 
   // First-playing priority remote device for the "Listening on ..." banner
   const primaryRemoteSession = useMemo(() => {
@@ -908,7 +916,11 @@ export function PlayerBar() {
             }
           : undefined
       }
-      className={`animate-mini-player-enter isolate fixed left-[max(0.5rem,env(safe-area-inset-left))] right-[max(0.5rem,env(safe-area-inset-right))] bottom-[calc(62px+env(safe-area-inset-bottom))] z-30 cursor-pointer touch-none overflow-hidden rounded-2xl border bg-[#12131e]/[0.96] px-2.5 pb-2 pt-2.5 shadow-2xl shadow-black/90 backdrop-blur-2xl md:relative md:static md:inset-x-auto md:bottom-auto md:animate-none md:cursor-default md:touch-auto md:overflow-hidden md:rounded-none md:border-x-0 md:border-b-0 md:border-t md:border-white/[0.08] md:bg-[#0d0e16]/90 md:px-4 md:py-2.5 md:shadow-none md:backdrop-blur-2xl lg:px-5 ${
+      className={`emify-shell-chrome emify-shell-bottom animate-mini-player-enter isolate fixed left-[max(0.5rem,env(safe-area-inset-left))] right-[max(0.5rem,env(safe-area-inset-right))] bottom-[calc(62px+env(safe-area-inset-bottom))] z-30 cursor-pointer touch-none overflow-hidden rounded-2xl border bg-[#12131e]/[0.96] px-2.5 pb-2 pt-2.5 shadow-2xl shadow-black/90 backdrop-blur-2xl md:relative md:static md:inset-x-auto md:bottom-auto md:animate-none md:cursor-default md:touch-auto md:overflow-hidden md:rounded-none md:border-x-0 md:border-b-0 md:px-4 md:py-2.5 lg:px-5 ${
+        isFullBleedBackdrop
+          ? "md:border-t md:border-white/[0.11] md:bg-[#0d0e16]/62 md:shadow-[0_-10px_28px_rgba(0,0,0,0.32)] md:backdrop-blur-xl"
+          : "md:border-t md:border-white/[0.08] md:bg-[#0d0e16]/90 md:shadow-none md:backdrop-blur-2xl"
+      } ${
         swipeUpCommitted
           ? "border-violet-400/60 shadow-violet-500/20"
           : swipeDownCommitted
@@ -936,7 +948,7 @@ export function PlayerBar() {
       {track?.coverArtUrl && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
+          className="emify-panel-album-tint pointer-events-none absolute inset-0 -z-10 overflow-hidden"
           style={{
             maskImage: "linear-gradient(to right, black 0%, black 30%, transparent 72%)",
             WebkitMaskImage: "linear-gradient(to right, black 0%, black 30%, transparent 72%)",

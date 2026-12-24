@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{Multipart, Path as AxumPath, State},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
     Json,
 };
 use chrono::Utc;
@@ -966,6 +967,430 @@ pub fn merge_energy_memory_payload(
             .max(incoming.updated_at)
             .max(Utc::now().timestamp_millis()),
     }
+}
+
+pub const MAX_UI_LAYOUT_PREFS_PAYLOAD_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiLayoutPrefsPayload {
+    /// Account-wide sort preferences per view (e.g. "tracks", "albums", "artists", "playlists").
+    #[serde(default)]
+    pub sort: HashMap<String, String>,
+    /// Desktop-only view modes (list / grid / cd / folder) per view.
+    #[serde(default)]
+    pub desktop_views: HashMap<String, String>,
+    /// Phone/mobile-only view modes (list / grid / cd / folder) per view.
+    #[serde(default)]
+    pub mobile_views: HashMap<String, String>,
+    /// Per-user synced theme/accent/background/fullscreen preferences (JSON object, <= 16 KB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_sync: Option<serde_json::Value>,
+    /// Per-user sidebar ordering for Library & More sections (JSON object, <= 4 KB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_order: Option<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+fn ui_layout_prefs_storage_path(data_dir: &Path, username: &str) -> PathBuf {
+    let hash = account_filename_hash(username);
+    data_dir.join("ui_layout_prefs").join(format!("{hash}.json"))
+}
+
+fn sanitize_string_map(input: HashMap<String, String>) -> HashMap<String, String> {
+    input
+        .into_iter()
+        .filter(|(k, v)| !k.is_empty() && k.len() <= 48 && v.len() <= 64)
+        .take(32)
+        .collect()
+}
+
+pub fn merge_ui_layout_prefs(
+    existing: UiLayoutPrefsPayload,
+    incoming: UiLayoutPrefsPayload,
+) -> UiLayoutPrefsPayload {
+    let mut sort = existing.sort;
+    for (k, v) in sanitize_string_map(incoming.sort) {
+        sort.insert(k, v);
+    }
+    let mut desktop_views = existing.desktop_views;
+    for (k, v) in sanitize_string_map(incoming.desktop_views) {
+        desktop_views.insert(k, v);
+    }
+    let mut mobile_views = existing.mobile_views;
+    for (k, v) in sanitize_string_map(incoming.mobile_views) {
+        mobile_views.insert(k, v);
+    }
+    let theme_sync = match incoming.theme_sync {
+        Some(val)
+            if val.is_object()
+                && serde_json::to_vec(&val).map(|b| b.len() <= 16_384).unwrap_or(false) =>
+        {
+            Some(val)
+        }
+        _ => existing.theme_sync,
+    };
+    let sidebar_order = match incoming.sidebar_order {
+        Some(val)
+            if val.is_object()
+                && serde_json::to_vec(&val).map(|b| b.len() <= 4_096).unwrap_or(false) =>
+        {
+            Some(val)
+        }
+        _ => existing.sidebar_order,
+    };
+    UiLayoutPrefsPayload {
+        sort,
+        desktop_views,
+        mobile_views,
+        theme_sync,
+        sidebar_order,
+        updated_at: existing
+            .updated_at
+            .max(incoming.updated_at)
+            .max(Utc::now().timestamp_millis()),
+    }
+}
+
+pub async fn get_ui_layout_prefs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<UiLayoutPrefsPayload>, (StatusCode, String)> {
+    let creds = state.auth.verify_navidrome_user(&headers).await?;
+    let hash = account_filename_hash(&creds.username);
+    let lock = lock_for_account(&format!("uilayout:{hash}")).await;
+    let _guard = lock.lock().await;
+
+    let path = ui_layout_prefs_storage_path(&state.data_dir, &creds.username);
+    let existing = match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice::<UiLayoutPrefsPayload>(&bytes).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UiLayoutPrefsPayload::default(),
+        Err(e) => {
+            warn!("Failed to read UI layout prefs {}: {e}", path.display());
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read UI layout preferences".to_string(),
+            ));
+        }
+    };
+    Ok(Json(existing))
+}
+
+pub async fn put_ui_layout_prefs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(incoming): Json<UiLayoutPrefsPayload>,
+) -> Result<Json<UiLayoutPrefsPayload>, (StatusCode, String)> {
+    let creds = state.auth.verify_navidrome_user(&headers).await?;
+    let hash = account_filename_hash(&creds.username);
+    let lock = lock_for_account(&format!("uilayout:{hash}")).await;
+    let _guard = lock.lock().await;
+
+    let path = ui_layout_prefs_storage_path(&state.data_dir, &creds.username);
+    let existing = match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice::<UiLayoutPrefsPayload>(&bytes).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UiLayoutPrefsPayload::default(),
+        Err(e) => {
+            warn!("Failed to read UI layout prefs {}: {e}", path.display());
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read UI layout preferences".to_string(),
+            ));
+        }
+    };
+
+    let merged = merge_ui_layout_prefs(existing, incoming);
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let serialized = serde_json::to_vec_pretty(&merged).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to serialize UI layout preferences".to_string(),
+        )
+    })?;
+    tokio::fs::write(&path, &serialized).await.map_err(|e| {
+        warn!("Failed to write UI layout prefs {}: {e}", path.display());
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to persist UI layout preferences".to_string(),
+        )
+    })?;
+    Ok(Json(merged))
+}
+
+pub const MAX_BACKDROP_UPLOAD_BYTES: usize = 40 * 1024 * 1024;
+pub const MAX_BACKDROP_ROUTE_BODY_BYTES: usize = 42 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackdropUploadResponse {
+    pub url: String,
+    pub kind: String,
+    pub original_bytes: usize,
+    pub optimized_bytes: u64,
+}
+
+fn is_safe_backdrop_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "mp4" | "webp" | "jpg") {
+        return false;
+    }
+    !stem.is_empty()
+        && stem.len() <= 64
+        && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub async fn upload_backdrop_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<BackdropUploadResponse>, (StatusCode, String)> {
+    let creds = state.auth.verify_navidrome_user(&headers).await?;
+    let hash = account_filename_hash(&creds.username);
+    let lock = lock_for_account(&format!("backdrop:{hash}")).await;
+    let _guard = lock.lock().await;
+
+    let mut uploaded_bytes: Vec<u8> = Vec::new();
+    let mut orig_ext = String::new();
+    let mut content_type = String::new();
+
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid multipart backdrop upload: {e}"),
+        )
+    })? {
+        if field.name() != Some("file") {
+            continue;
+        }
+        if let Some(fname) = field.file_name() {
+            if let Some(ext) = fname.rsplit('.').next() {
+                orig_ext = ext.trim().to_ascii_lowercase();
+            }
+        }
+        if let Some(ct) = field.content_type() {
+            content_type = ct.trim().to_ascii_lowercase();
+        }
+        while let Some(chunk) = field.chunk().await.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Failed reading uploaded backdrop: {e}"),
+            )
+        })? {
+            if uploaded_bytes.len().saturating_add(chunk.len()) > MAX_BACKDROP_UPLOAD_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Background file exceeds 40 MB limit".to_string(),
+                ));
+            }
+            uploaded_bytes.extend_from_slice(&chunk);
+        }
+        break;
+    }
+
+    if uploaded_bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "No backdrop file received".to_string()));
+    }
+
+    let is_video_or_gif = matches!(
+        orig_ext.as_str(),
+        "mp4" | "webm" | "mov" | "mkv" | "m4v" | "gif"
+    ) || content_type.starts_with("video/")
+        || content_type == "image/gif";
+    let is_image = matches!(
+        orig_ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "avif" | "bmp"
+    ) || (content_type.starts_with("image/") && content_type != "image/gif");
+
+    if !is_video_or_gif && !is_image {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported media type. Upload JPG, PNG, WebP, GIF, MP4, WebM, or MOV.".to_string(),
+        ));
+    }
+
+    let original_bytes = uploaded_bytes.len();
+    let backdrops_dir = state.data_dir.join("backdrops");
+    tokio::fs::create_dir_all(&backdrops_dir).await.map_err(|e| {
+        warn!("Failed creating backdrops dir: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed preparing backdrop storage".to_string(),
+        )
+    })?;
+
+    let safe_in_ext = match orig_ext.as_str() {
+        "mp4" | "webm" | "mov" | "mkv" | "m4v" | "gif" | "jpg" | "jpeg" | "png" | "webp"
+        | "avif" | "bmp" => orig_ext.clone(),
+        _ if is_video_or_gif => "mp4".to_string(),
+        _ => "png".to_string(),
+    };
+    let tmp_in = std::env::temp_dir().join(format!("gamify-bg-in-{}.{safe_in_ext}", Uuid::new_v4()));
+    tokio::fs::write(&tmp_in, &uploaded_bytes).await.map_err(|e| {
+        warn!("Failed writing temp backdrop: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed staging uploaded backdrop".to_string(),
+        )
+    })?;
+
+    let out_ext = if is_video_or_gif { "mp4" } else { "webp" };
+    let tmp_out = std::env::temp_dir().join(format!("gamify-bg-out-{}.{out_ext}", Uuid::new_v4()));
+
+    let tmp_in_clone = tmp_in.clone();
+    let tmp_out_clone = tmp_out.clone();
+    let encode_result = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut cmd = std::process::Command::new("ffmpeg");
+            cmd.args(["-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i"])
+                .arg(&tmp_in_clone);
+            if is_video_or_gif {
+                cmd.args([
+                    "-t",
+                    "120",
+                    "-threads",
+                    "2",
+                    "-an",
+                    "-vf",
+                    "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-r",
+                    "30",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "26",
+                    "-maxrate",
+                    "3500k",
+                    "-bufsize",
+                    "7000k",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                ]);
+            } else {
+                cmd.args([
+                    "-threads",
+                    "2",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease",
+                    "-c:v",
+                    "libwebp",
+                    "-quality",
+                    "82",
+                    "-compression_level",
+                    "4",
+                ]);
+            }
+            cmd.arg(&tmp_out_clone);
+            let out = cmd
+                .output()
+                .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "ffmpeg optimization failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "Backdrop optimization timed out".to_string(),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Backdrop optimizer task failed: {e}"),
+        )
+    })?;
+
+    let _ = tokio::fs::remove_file(&tmp_in).await;
+    if let Err(err_msg) = encode_result {
+        let _ = tokio::fs::remove_file(&tmp_out).await;
+        warn!("{err_msg}");
+        return Err((StatusCode::BAD_REQUEST, "Could not optimize uploaded media file".to_string()));
+    }
+
+    let final_filename = format!("{hash}.{out_ext}");
+    let final_path = backdrops_dir.join(&final_filename);
+    let optimized_bytes_vec = tokio::fs::read(&tmp_out).await.map_err(|e| {
+        warn!("Failed reading optimized backdrop: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed reading optimized backdrop".to_string(),
+        )
+    })?;
+    let _ = tokio::fs::remove_file(&tmp_out).await;
+
+    let optimized_bytes = optimized_bytes_vec.len() as u64;
+    tokio::fs::write(&final_path, &optimized_bytes_vec).await.map_err(|e| {
+        warn!("Failed persisting backdrop {}: {e}", final_path.display());
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed saving optimized backdrop".to_string(),
+        )
+    })?;
+
+    // Clean up any stale backdrop of a different extension for this account
+    for stale_ext in ["mp4", "webp", "jpg"] {
+        if stale_ext != out_ext {
+            let _ = tokio::fs::remove_file(backdrops_dir.join(format!("{hash}.{stale_ext}"))).await;
+        }
+    }
+
+    let ts = Utc::now().timestamp_millis();
+    Ok(Json(BackdropUploadResponse {
+        url: format!("/api/v1/preferences/backdrop-media/{final_filename}?v={ts}"),
+        kind: if is_video_or_gif {
+            "video".to_string()
+        } else {
+            "image".to_string()
+        },
+        original_bytes,
+        optimized_bytes,
+    }))
+}
+
+pub async fn serve_backdrop_media(
+    State(state): State<AppState>,
+    AxumPath(filename): AxumPath<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if !is_safe_backdrop_filename(&filename) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid backdrop filename".to_string()));
+    }
+    let path = state.data_dir.join("backdrops").join(&filename);
+    let bytes = tokio::fs::read(&path).await.map_err(|_| {
+        (StatusCode::NOT_FOUND, "Backdrop not found".to_string())
+    })?;
+    let mime = if filename.ends_with(".mp4") {
+        "video/mp4"
+    } else if filename.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        bytes,
+    ))
 }
 
 pub async fn get_energy_memory(

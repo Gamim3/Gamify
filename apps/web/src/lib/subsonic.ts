@@ -16,6 +16,14 @@ import type {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+let coverArtCacheVersion = 0;
+
+/** Bump cover-art URL cache-buster after cover art is updated on disk so browsers fetch fresh art immediately. */
+export function bumpCoverArtCacheVersion(): number {
+  coverArtCacheVersion = Date.now();
+  return coverArtCacheVersion;
+}
+
 export type SubsonicErrorKind = "auth" | "network" | "http" | "timeout" | "subsonic";
 
 export class SubsonicError extends Error {
@@ -393,6 +401,9 @@ export class SubsonicClient {
       id: coverArtId,
       size: String(size),
     });
+    if (coverArtCacheVersion > 0) {
+      params.set("_cb", String(coverArtCacheVersion));
+    }
     return `${this.baseUrl}/rest/getCoverArt.view?${params.toString()}`;
   }
 

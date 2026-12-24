@@ -7,6 +7,7 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { DiscordRpcClient } = require("./discordRpc.cjs");
 const { NativeAudioDaemonClient } = require("./audioDaemon.cjs");
+const { scanLocalLanCastTargets } = require("./castDiscovery.cjs");
 const { readAudioFileMetadata, readAudioEmbeddedCover } = require("./localTagReader.cjs");
 
 // Allow renderer audio (including Native Rust MPRIS2/SMTC keepalive & remote/tray auto-advance)
@@ -64,6 +65,7 @@ const ALLOWED_PERMISSIONS = new Set([
   "notifications",
   "fullscreen",
   "mediaKeySystem",
+  "speaker-selection",
   "clipboard-sanitized-write",
 ]);
 
@@ -1865,6 +1867,7 @@ const nativeAudio = new NativeAudioDaemonClient((event) => {
 handleTrustedIpc("native_audio_state", () => nativeAudio.call("get_state"));
 handleTrustedIpc("native_audio_get_fft", () => nativeAudio.call("get_fft"));
 handleTrustedIpc("native_audio_list_devices", () => nativeAudio.call("list_output_devices"));
+handleTrustedIpc("cast_scan_lan", () => scanLocalLanCastTargets());
 handleTrustedIpc("native_audio_load_and_play", (_event, args) =>
   nativeAudio.call("load_and_play", args?.request || args || {})
 );
@@ -2022,10 +2025,74 @@ function stopLinuxMprisBridge() {
   mprisProc = null;
 }
 
+const mprisArtCache = new Map();
+let mprisArtInFlightUrl = "";
+
+function getMprisArtCacheDir() {
+  const base = process.env.FLATPAK_ID
+    ? path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "gamify-mpris")
+    : path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), "gamify-mpris");
+  try {
+    fs.mkdirSync(base, { recursive: true, mode: 0o755 });
+  } catch {
+    // ignore
+  }
+  return base;
+}
+
+function prefetchMprisCoverArt(url, payloadSnapshot) {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  if (mprisArtCache.has(url) || mprisArtInFlightUrl === url) return;
+  mprisArtInFlightUrl = url;
+  const fetcher = typeof net?.fetch === "function" ? net.fetch.bind(net) : globalThis.fetch;
+  if (typeof fetcher !== "function") {
+    mprisArtInFlightUrl = "";
+    return;
+  }
+  Promise.resolve(fetcher(url))
+    .then(async (resp) => {
+      if (!resp || !resp.ok) return;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < 128 || buf.length > 5 * 1024 * 1024) return;
+      let ext = "";
+      if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) ext = "png";
+      else if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) ext = "jpg";
+      else if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") ext = "webp";
+      else if (buf.subarray(0, 4).toString("ascii") === "GIF8") ext = "gif";
+      if (!ext) return;
+      const digest = crypto.createHash("sha256").update(url).digest("hex").slice(0, 16);
+      const outPath = path.join(getMprisArtCacheDir(), `art-${digest}.${ext}`);
+      fs.writeFileSync(outPath, buf, { mode: 0o644 });
+      if (mprisArtCache.size > 60) {
+        const firstKey = mprisArtCache.keys().next().value;
+        if (firstKey) mprisArtCache.delete(firstKey);
+      }
+      mprisArtCache.set(url, outPath);
+      if (mprisProc && mprisProc.stdin && !mprisProc.stdin.destroyed) {
+        mprisProc.stdin.write(JSON.stringify({ ...payloadSnapshot, coverArtFile: outPath }) + "\n");
+      }
+    })
+    .catch(() => {
+      // mprisBridge.py fallback worker will still attempt direct fetch
+    })
+    .finally(() => {
+      if (mprisArtInFlightUrl === url) mprisArtInFlightUrl = "";
+    });
+}
+
 function updateLinuxMprisState(payload) {
   if (!mprisProc || !mprisProc.stdin || mprisProc.stdin.destroyed) return;
   try {
-    mprisProc.stdin.write(JSON.stringify(payload) + "\n");
+    const artUrl = typeof payload?.coverArtUrl === "string" ? payload.coverArtUrl.trim() : "";
+    const cachedFile = artUrl ? mprisArtCache.get(artUrl) : null;
+    const enriched =
+      cachedFile && fs.existsSync(cachedFile)
+        ? { ...payload, coverArtFile: cachedFile }
+        : payload;
+    mprisProc.stdin.write(JSON.stringify(enriched) + "\n");
+    if (artUrl && !cachedFile && /^https?:\/\//i.test(artUrl)) {
+      prefetchMprisCoverArt(artUrl, payload);
+    }
   } catch {
     // ignore broken pipe
   }
@@ -2207,14 +2274,25 @@ function configureSessionPermissions() {
   if (typeof defaultSess.setPermissionRequestHandler === "function") {
     defaultSess.setPermissionRequestHandler((webContents, permission, callback, details) => {
       const originUrl = details?.requestingUrl || webContents?.getURL?.() || "";
-      const allowed = ALLOWED_PERMISSIONS.has(permission) && isAppOriginUrl(originUrl);
+      const isTrustedOrigin = isAppOriginUrl(originUrl);
+      // Allow audio-only media permission so Chromium/Flatpak can enumerate speaker & USB DAC
+      // labels via navigator.mediaDevices.enumerateDevices() without granting camera access.
+      const isAudioOnlyMedia =
+        permission === "media" &&
+        Array.isArray(details?.mediaTypes) &&
+        details.mediaTypes.length > 0 &&
+        details.mediaTypes.every((t) => t === "audio");
+      const allowed = isTrustedOrigin && (ALLOWED_PERMISSIONS.has(permission) || isAudioOnlyMedia);
       callback(allowed);
     });
   }
   if (typeof defaultSess.setPermissionCheckHandler === "function") {
-    defaultSess.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    defaultSess.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
       const originUrl = requestingOrigin || webContents?.getURL?.() || "";
-      return ALLOWED_PERMISSIONS.has(permission) && isAppOriginUrl(originUrl);
+      if (!isAppOriginUrl(originUrl)) return false;
+      if (ALLOWED_PERMISSIONS.has(permission)) return true;
+      if (permission === "media" && details?.mediaType === "audio") return true;
+      return false;
     });
   }
   if (typeof defaultSess.setDevicePermissionHandler === "function") {

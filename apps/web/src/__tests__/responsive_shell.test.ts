@@ -182,7 +182,8 @@ describe("M6 Responsive Shell, Foldable Posture, MobileNavDrawer, Virtualized Ri
     expect(useEmifyStore.getState().activeTab).toBe("tracks");
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // Navigate to Link & Rooms
+    // Expand "More" dropdown and navigate to Link & Rooms
+    await user.click(screen.getByTestId("mobile-drawer-more-toggle"));
     await user.click(screen.getByRole("button", { name: /Link & Rooms/i }));
     expect(useEmifyStore.getState().activeTab).toBe("connect");
 

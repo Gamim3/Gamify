@@ -448,6 +448,7 @@ export interface WriteTrackTagsItem {
   artistsList?: string[];
   album?: string;
   albumArtist?: string;
+  albumArtistsList?: string[];
   genre?: string;
   mood?: string;
   bpm?: number;
@@ -486,6 +487,7 @@ export interface TagSnapshot {
   artistsList?: string[];
   album?: string;
   albumArtist?: string;
+  albumArtistsList?: string[];
   genre?: string;
   mood?: string;
   bpm?: number;
@@ -816,13 +818,13 @@ const VOLUME_PART_DISC_REGEX =
   /\b(?:vol(?:ume)?\.?\s*(?:\d+|[ivxlcdm]+)|part\s*(?:\d+|[ivxlcdm]+)|pt\.?\s*(?:\d+|[ivxlcdm]+)|disc\s*(?:\d+|[ivxlcdm]+)|cd\s*\d+|side\s*[a-d]|act\s*(?:\d+|[ivxlcdm]+)|chapter\s*(?:\d+|[ivxlcdm]+)|book\s*(?:\d+|[ivxlcdm]+))\b/i;
 
 const EDITION_INNER_CLAUSE_REGEX =
-  /^(?:(?:super\s+)?deluxe(?:\s+(?:edition|version))?|expanded(?:\s+(?:edition|version))?|remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:edition|version))?|\d{4}\s+remaster(?:ed)?(?:\s+(?:edition|version))?|anniversary(?:\s+(?:edition|version))?|\d+(?:th|st|nd|rd)\s+anniversary(?:\s+(?:edition|version|remaster(?:ed)?))?|special(?:\s+(?:edition|version))?|bonus\s+track(?:s)?(?:\s+(?:edition|version))?|with\s+bonus\s+track(?:s)?|collector'?s(?:\s+(?:edition|version))?|limited(?:\s+(?:edition|version))?|complete(?:\s+(?:edition|version))?|instrumental(?:\s+(?:edition|version))?|hi-?res(?:\s+(?:audio|edition|flac|\d{2}-?bit(?:\/\d+(?:\.\d+)?\s*khz)?))?|\d{2}-?bit(?:\s*\/\s*\d+(?:\.\d+)?\s*khz)?(?:\s+(?:flac|hi-?res|remaster(?:ed)?))?|lossless|flac|opus|mp3|explicit(?:\s+version)?|clean(?:\s+version)?|japan(?:ese)?(?:\s+(?:edition|bonus\s+track(?:s)?))?|international\s+edition|tour\s+edition|platinum\s+edition|gold\s+edition|director'?s\s+cut|extended(?:\s+(?:edition|version))?|standard(?:\s+(?:edition|version))?|digital\s+(?:deluxe|edition))$/i;
+  /^(?:(?:super\s+)?deluxe(?:\s+(?:edition|version))?|expanded(?:\s+(?:edition|version))?|remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:edition|version))?|\d{4}\s+remaster(?:ed)?(?:\s+(?:edition|version))?|anniversary(?:\s+(?:edition|version))?|\d+(?:th|st|nd|rd)\s+anniversary(?:\s+(?:edition|version|remaster(?:ed)?))?|special(?:\s+(?:edition|version))?|bonus\s+track(?:s)?(?:\s+(?:edition|version))?|with\s+bonus\s+track(?:s)?|collector'?s(?:\s+(?:edition|version))?|limited(?:\s+(?:edition|version))?|complete(?:\s+(?:edition|version))?|instrumental(?:\s+(?:edition|version))?|hi-?res(?:\s+(?:audio|edition|flac|wav|\d{2}-?bit(?:\/\d+(?:\.\d+)?\s*khz)?))?|\d{2}-?bit(?:\s*\/\s*\d+(?:\.\d+)?\s*khz)?(?:\s+(?:flac|wav|alac|aiff|hi-?res|remaster(?:ed)?))?|lossless|lossy|compressed|flac|wav|wave|aiff?|alac|opus|mp3(?:\s*\d{2,3}\s*k(?:bps)?)?|m4a|aac(?:\s*\d{2,3}\s*k(?:bps)?)?|ogg|vorbis|wma|dsd|dsf|\d{2,3}\s*kbps|v0|v2|web(?:\s+rip)?|cd(?:\s+rip)?|vinyl(?:\s+rip)?|explicit(?:\s+version)?|clean(?:\s+version)?|japan(?:ese)?(?:\s+(?:edition|bonus\s+track(?:s)?))?|international\s+edition|tour\s+edition|platinum\s+edition|gold\s+edition|director'?s\s+cut|extended(?:\s+(?:edition|version))?|standard(?:\s+(?:edition|version))?|digital\s+(?:deluxe|edition))$/i;
 
 const EDITION_LEADING_KEYWORD_REGEX =
-  /^(?:(?:super\s+)?deluxe|expanded|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|anniversary|\d+(?:th|st|nd|rd)\s+anniversary|special\s+edition|bonus\s+track(?:s)?|collector'?s(?:\s+edition)?|limited\s+edition|complete\s+edition|instrumental|hi-?res|lossless|flac|opus|mp3|explicit|clean|japan(?:ese)?\s+edition|international\s+edition|tour\s+edition|platinum\s+edition|gold\s+edition|director'?s\s+cut|extended(?:\s+(?:edition|version))?|standard(?:\s+edition)?)\b/i;
+  /^(?:(?:super\s+)?deluxe|expanded|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|anniversary|\d+(?:th|st|nd|rd)\s+anniversary|special\s+edition|bonus\s+track(?:s)?|collector'?s(?:\s+edition)?|limited\s+edition|complete\s+edition|instrumental|hi-?res|lossless|lossy|flac|wav|wave|aiff?|alac|opus|mp3|m4a|aac|ogg|dsd|dsf|\d{2,3}\s*kbps|web\s+rip|cd\s+rip|vinyl\s+rip|explicit|clean|japan(?:ese)?\s+edition|international\s+edition|tour\s+edition|platinum\s+edition|gold\s+edition|director'?s\s+cut|extended(?:\s+(?:edition|version))?|standard(?:\s+edition)?)\b/i;
 
 const EDITION_DASH_REGEX =
-  /\s*[-–—]\s*((?:super\s+)?deluxe(?:\s+(?:edition|version))?|expanded(?:\s+(?:edition|version))?|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|\d+(?:th|st|nd|rd)\s+anniversary(?:\s+edition)?|anniversary(?:\s+edition)?|special\s+edition|bonus\s+track(?:s)?(?:\s+(?:edition|version))?|collector'?s\s+edition|limited\s+edition|complete\s+edition|extended\s+(?:edition|version)|instrumental(?:\s+version)?|hi-?res|lossless|flac|opus|mp3|explicit|clean)\s*$/i;
+  /\s*[-–—]\s*((?:super\s+)?deluxe(?:\s+(?:edition|version))?|expanded(?:\s+(?:edition|version))?|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|\d+(?:th|st|nd|rd)\s+anniversary(?:\s+edition)?|anniversary(?:\s+edition)?|special\s+edition|bonus\s+track(?:s)?(?:\s+(?:edition|version))?|collector'?s\s+edition|limited\s+edition|complete\s+edition|extended\s+(?:edition|version)|instrumental(?:\s+version)?|hi-?res|lossless|lossy|flac|wav|wave|aiff?|alac|opus|mp3|m4a|aac|ogg|dsd|dsf|\d{2,3}\s*kbps|explicit|clean)\s*$/i;
 
 function stripEditionFromBracketContent(innerRaw: string): string {
   const inner = innerRaw.trim();
@@ -946,6 +948,8 @@ export interface AlbumEditionGroup {
   key: string;
   primary: Album;
   editions: Album[];
+  /** Album IDs in `editions` detected as lesser-quality format copies of `primary`. */
+  lesserFormatIds?: string[];
 }
 
 export function getAlbumEditionKey(album: Pick<Album, "name" | "artist">): string {
@@ -955,9 +959,38 @@ export function getAlbumEditionKey(album: Pick<Album, "name" | "artist">): strin
   return `${canonicalArtist}::${baseTitle}`;
 }
 
+export function getAlbumMaxQualityScore(tracks?: Track[]): number {
+  if (!tracks || tracks.length === 0) return 0;
+  let best = 0;
+  for (const t of tracks) {
+    const sc = qualityScore(t);
+    if (sc > best) best = sc;
+  }
+  return best;
+}
+
+const GENERIC_ALBUM_TITLES = new Set([
+  "greatest hits",
+  "best of",
+  "soundtrack",
+  "original soundtrack",
+  "ost",
+  "singles",
+  "unplugged",
+  "live",
+  "anthology",
+  "collection",
+  "hits",
+]);
+
+function primaryArtistToken(artist: string): string {
+  const first = (artist || "").split(/[;,&/]|feat\.?|ft\.?/i)[0]?.trim() ?? "";
+  return normalizeArtistFingerprint(first);
+}
+
 /**
- * Groups albums sharing the same normalized base title + canonical artist into edition families.
- * Primary edition prefers highest audio quality / largest track count / earliest standard title.
+ * Groups albums sharing the same normalized base title + canonical artist into edition families,
+ * and also folds lesser-format copies (e.g. MP3/Opus/AAC alongside FLAC/WAV) under the highest-quality primary album.
  */
 export function groupAlbumEditions(
   albums: Album[],
@@ -977,28 +1010,101 @@ export function groupAlbumEditions(
     list.push(alb);
   }
 
-  return order.map((key) => {
-    const list = byKey.get(key)!;
-    if (list.length === 1) {
-      return { key, primary: list[0], editions: list };
+  // Secondary pass: fold lesser-quality format duplicates whose normalized base title matches
+  // and primary artist overlaps (e.g. "Artist A; Artist B" WAV vs "Artist A" MP3, or Various Artists OST).
+  if (tracksByAlbumId && tracksByAlbumId.size > 0 && order.length > 1) {
+    const groupsByBaseTitle = new Map<string, string[]>();
+    for (const k of order) {
+      const first = byKey.get(k)?.[0];
+      if (!first) continue;
+      const baseTitle = stripEditionSuffix(first.name);
+      if (!baseTitle || baseTitle.length < 5 || GENERIC_ALBUM_TITLES.has(baseTitle)) continue;
+      const arr = groupsByBaseTitle.get(baseTitle) ?? [];
+      arr.push(k);
+      groupsByBaseTitle.set(baseTitle, arr);
     }
-    const sorted = [...list].sort((a, b) => {
-      const aTracks = tracksByAlbumId?.get(a.id) ?? [];
-      const bTracks = tracksByAlbumId?.get(b.id) ?? [];
-      const aQual = aTracks.length > 0 ? Math.max(...aTracks.map(qualityScore)) : 0;
-      const bQual = bTracks.length > 0 ? Math.max(...bTracks.map(qualityScore)) : 0;
-      if (bQual !== aQual) return bQual - aQual;
-      const aStd = extractEditionLabel(a.name) === "Standard" ? 1 : 0;
-      const bStd = extractEditionLabel(b.name) === "Standard" ? 1 : 0;
-      if (bStd !== aStd) return bStd - aStd;
-      return (b.songCount || 0) - (a.songCount || 0);
+
+    for (const keys of groupsByBaseTitle.values()) {
+      if (keys.length < 2) continue;
+      // Pick the highest-quality bucket as anchor
+      const scoredKeys = keys
+        .map((k) => {
+          const albs = byKey.get(k) ?? [];
+          const maxQ = Math.max(0, ...albs.map((a) => getAlbumMaxQualityScore(tracksByAlbumId.get(a.id))));
+          return { k, albs, maxQ };
+        })
+        .sort((a, b) => b.maxQ - a.maxQ);
+
+      const anchor = scoredKeys[0];
+      if (!anchor || anchor.maxQ <= 0) continue;
+      const anchorArtist = primaryArtistToken(anchor.albs[0]?.artist || "");
+      const anchorTracks = new Set(
+        anchor.albs
+          .flatMap((a) => tracksByAlbumId.get(a.id) ?? [])
+          .map((t) => t.title.trim().toLowerCase())
+          .filter(Boolean)
+      );
+
+      for (let i = 1; i < scoredKeys.length; i++) {
+        const cand = scoredKeys[i];
+        // Only merge across artist-string mismatch when it's a clearly different quality tier (lesser file)
+        if (cand.maxQ >= anchor.maxQ || cand.maxQ <= 0) continue;
+        const candArtist = primaryArtistToken(cand.albs[0]?.artist || "");
+        const artistMatches =
+          (anchorArtist && candArtist && (anchorArtist === candArtist || anchorArtist.includes(candArtist) || candArtist.includes(anchorArtist))) ||
+          /various|unknown/i.test(cand.albs[0]?.artist || "") ||
+          /various|unknown/i.test(anchor.albs[0]?.artist || "");
+        let trackOverlap = false;
+        if (!artistMatches && anchorTracks.size > 0) {
+          const candTrackTitles = cand.albs
+            .flatMap((a) => tracksByAlbumId.get(a.id) ?? [])
+            .map((t) => t.title.trim().toLowerCase())
+            .filter(Boolean);
+          const shared = candTrackTitles.filter((title) => anchorTracks.has(title)).length;
+          trackOverlap = candTrackTitles.length > 0 && shared / candTrackTitles.length >= 0.5;
+        }
+        if (artistMatches || trackOverlap) {
+          byKey.get(anchor.k)?.push(...cand.albs);
+          byKey.delete(cand.k);
+        }
+      }
+    }
+  }
+
+  return order
+    .filter((key) => byKey.has(key))
+    .map((key) => {
+      const list = byKey.get(key)!;
+      if (list.length === 1) {
+        return { key, primary: list[0], editions: list };
+      }
+      const sorted = [...list].sort((a, b) => {
+        const aQual = getAlbumMaxQualityScore(tracksByAlbumId?.get(a.id));
+        const bQual = getAlbumMaxQualityScore(tracksByAlbumId?.get(b.id));
+        if (bQual !== aQual) return bQual - aQual;
+        const aStd = extractEditionLabel(a.name) === "Standard" ? 1 : 0;
+        const bStd = extractEditionLabel(b.name) === "Standard" ? 1 : 0;
+        if (bStd !== aStd) return bStd - aStd;
+        return (b.songCount || 0) - (a.songCount || 0);
+      });
+      const primaryQual = getAlbumMaxQualityScore(tracksByAlbumId?.get(sorted[0].id));
+      const lesserFormatIds =
+        primaryQual > 0
+          ? sorted
+              .slice(1)
+              .filter((ed) => {
+                const q = getAlbumMaxQualityScore(tracksByAlbumId?.get(ed.id));
+                return q > 0 && q < primaryQual;
+              })
+              .map((ed) => ed.id)
+          : [];
+      return {
+        key,
+        primary: sorted[0],
+        editions: sorted,
+        ...(lesserFormatIds.length > 0 ? { lesserFormatIds } : {}),
+      };
     });
-    return {
-      key,
-      primary: sorted[0],
-      editions: sorted,
-    };
-  });
 }
 
 export const IGNORED_DUPLICATE_ARTISTS_STORAGE_KEY = "gamify_ignored_duplicate_artists_v1";

@@ -1,6 +1,6 @@
 {
   "name": "@emify/desktop-electron",
-  "version": "2.7.1",
+  "version": "2.8.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Gamify — Full Chromium Desktop Client with Native Rust Symphonia + cpal Audio Engine",
@@ -27,6 +27,7 @@
       "updaterBridge.cjs",
       "discordRpc.cjs",
       "audioDaemon.cjs",
+      "castDiscovery.cjs",
       "icon.png",
       {
         "from": "../web/dist",

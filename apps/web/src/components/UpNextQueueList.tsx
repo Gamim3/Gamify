@@ -1306,7 +1306,7 @@ export function UpNextQueueList({
 
       <div
         ref={listRef}
-        className="flex-1 space-y-0.5 overflow-y-auto py-2 pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex-1 space-y-1 overflow-y-auto py-2 pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{
           maskImage:
             "linear-gradient(to bottom, transparent 0%, black 3%, black 93%, transparent 100%)",
@@ -1384,9 +1384,9 @@ export function UpNextQueueList({
                 isBeingReordered
                   ? "scale-[1.01] bg-white/[0.12] shadow-lg ring-1 ring-violet-400/45 backdrop-blur-md"
                   : active
-                    ? "bg-white/[0.08] ring-1 ring-white/[0.12] backdrop-blur-md"
+                    ? "bg-white/[0.09] ring-1 ring-white/[0.14] backdrop-blur-md"
                     : !isSwiping
-                      ? "bg-transparent hover:bg-white/[0.06]"
+                      ? "emify-queue-row cursor-pointer border border-white/[0.045] bg-white/[0.03] hover:border-white/[0.11] hover:bg-white/[0.08]"
                       : ""
               }`}
             >
@@ -1671,7 +1671,7 @@ export function RelatedTracksList({
               className={`group relative flex w-full min-w-0 touch-pan-y select-none items-center gap-2.5 rounded-xl px-2 py-2 ${
                 isSwiping
                   ? "bg-[#0d0e17]/90 transition-none"
-                  : "bg-transparent transition-[transform,background-color] duration-200 ease-out hover:bg-white/[0.06]"
+                  : "emify-queue-row cursor-pointer border border-white/[0.045] bg-white/[0.03] transition-[transform,background-color,border-color] duration-200 ease-out hover:border-white/[0.11] hover:bg-white/[0.08]"
               }`}
             >
               <button

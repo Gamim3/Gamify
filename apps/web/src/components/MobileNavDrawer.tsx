@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { sortItemsByNavOrder, useFeatureConfig, type MoreNavPinId } from "../lib/featurePacks";
 import {
   createLocalPlaylist,
   getLocalPlaylistsAccountKey,
@@ -33,7 +34,7 @@ import {
   toPlaylistSummary,
 } from "../lib/localPlaylists";
 import { detectRuntimePlatform } from "../lib/nativeBridge";
-import { gamifyPluginRegistry } from "../lib/pluginRegistry";
+import { gamifyPluginRegistry, isPluginVisibleInExperience } from "../lib/pluginRegistry";
 import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
 import { useEmifyStore } from "../store/useEmifyStore";
 import type { NavTab } from "../types/music";
@@ -44,17 +45,6 @@ export interface MobileNavDrawerProps {
   onClose: () => void;
 }
 
-const DRAWER_NAV_ITEMS: { id: NavTab; label: string; icon: typeof Home }[] = [
-  { id: "home", label: "Home", icon: Home },
-  { id: "favorites", label: "Favorites", icon: Heart },
-  { id: "albums", label: "Albums", icon: Disc3 },
-  { id: "tracks", label: "Tracks", icon: Music },
-  { id: "artists", label: "Artists", icon: Mic2 },
-  { id: "playlists", label: "Playlists", icon: ListMusic },
-  { id: "stats", label: "Stats", icon: BarChart3 },
-  { id: "radio", label: "Internet Radio", icon: Radio },
-  { id: "connect", label: "Link & Rooms", icon: Cast },
-];
 
 export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
   const activeTab = useEmifyStore((s) => s.activeTab);
@@ -80,36 +70,67 @@ export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
     companionConnected ||
     sessionStatus === "demo" ||
     Boolean(jamSession);
-  const visibleDrawerItems = useMemo(() => {
-    const base = hasCompanionFeatures
-      ? DRAWER_NAV_ITEMS
-      : DRAWER_NAV_ITEMS.filter((item) => item.id !== "connect");
-    const extra: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
+  const featureConfig = useFeatureConfig();
+  const [moreExpanded, setMoreExpanded] = useState(false);
+  const { primaryDrawerItems, moreDrawerItems } = useMemo(() => {
+    const pinnedSet = new Set<string>(featureConfig.pinnedMoreNavIds);
+    const core: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
+      { id: "favorites", label: "Favorites", icon: Heart },
+    ];
     if (!IS_GAMIFY_LITE) {
-      extra.push({ id: "ingest", label: "Discover", icon: Compass });
+      core.push({ id: "ingest", label: "Discover", icon: Compass });
     }
-    if (picardPluginEnabled) {
+    core.push(
+      { id: "albums", label: "Albums", icon: Disc3 },
+      { id: "artists", label: "Artists", icon: Mic2 },
+      { id: "playlists", label: "Playlists", icon: ListMusic }
+    );
+
+    const moreCandidates: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
+      { id: "tracks", label: "Tracks", icon: Music },
+    ];
+    if (featureConfig.insightsRadio) {
+      moreCandidates.push(
+        { id: "stats", label: "Stats", icon: BarChart3 },
+        { id: "radio", label: "Internet Radio", icon: Radio }
+      );
+    }
+    if (hasCompanionFeatures && featureConfig.socialLive) {
+      moreCandidates.push({ id: "connect", label: "Link & Rooms", icon: Cast });
+    }
+    if (picardPluginEnabled && featureConfig.libraryTools) {
       const slotLabel =
         gamifyPluginRegistry
           .getUiSlots("sidebar-nav")
           .find((s) => s.pluginId === PICARD_TAGGER_PLUGIN_ID || s.navTabId === "tagger")?.label ??
         "Tag Studio";
-      extra.push({ id: "tagger", label: slotLabel, icon: Tag });
+      moreCandidates.push({ id: "tagger", label: slotLabel, icon: Tag });
     }
     for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
-      extra.push({
-        id: `plugin:${p.id}`,
-        label: p.uiView?.navLabel ?? p.name,
-        icon: Plug,
-      });
+      if (isPluginVisibleInExperience(p, featureConfig)) {
+        moreCandidates.push({
+          id: `plugin:${p.id}`,
+          label: p.uiView?.navLabel ?? p.name,
+          icon: Plug,
+        });
+      }
     }
-    if (extra.length === 0) return base;
-    const connectIdx = base.findIndex((item) => item.id === "connect");
-    if (connectIdx >= 0) {
-      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx)];
+
+    const pinned: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
+    const remainingMore: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
+    for (const item of moreCandidates) {
+      if (pinnedSet.has(item.id as MoreNavPinId)) {
+        pinned.push(item);
+      } else {
+        remainingMore.push(item);
+      }
     }
-    return [...base, ...extra];
-  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot]);
+    return {
+      primaryDrawerItems: sortItemsByNavOrder([...core, ...pinned], featureConfig.libraryNavOrder),
+      moreDrawerItems: sortItemsByNavOrder(remainingMore, featureConfig.moreNavOrder),
+    };
+  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot, featureConfig]);
+  const showMoreDrawer = moreExpanded;
 
   const setActiveTab = useEmifyStore((s) => s.setActiveTab);
   const goBack = useEmifyStore((s) => s.goBack);
@@ -448,12 +469,32 @@ export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
 
         {/* Scrollable Library + Collapsible Playlists + Playback & Stage */}
         <div ref={scrollRef} className="mt-3 flex-1 space-y-4 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {/* Library Navigation */}
-          <div className="space-y-0.5">
+          {/* Standalone Home */}
+          <div>
+            <button
+              type="button"
+              onClick={() => handleNavigate("home")}
+              className={`ui-pressable flex min-h-[44px] min-w-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium ${
+                activeTab === "home"
+                  ? "bg-white/[0.09] text-white ring-1 ring-white/[0.11] backdrop-blur-md"
+                  : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+              }`}
+            >
+              <Home
+                className={`h-4 w-4 shrink-0 ${
+                  activeTab === "home" ? "text-violet-400" : "text-zinc-400"
+                }`}
+              />
+              <span className="min-w-0 flex-1 truncate">Home</span>
+            </button>
+          </div>
+
+          {/* Core Library & Discover Navigation */}
+          <div className="space-y-0.5 border-t border-white/[0.06] pt-3">
             <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
               Library
             </div>
-            {visibleDrawerItems.map(({ id, label, icon: Icon }) => {
+            {primaryDrawerItems.map(({ id, label, icon: Icon }) => {
               const active =
                 activeTab === id ||
                 (id === "playlists" && activeTab === "playlist_detail") ||
@@ -466,7 +507,7 @@ export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
                   key={id}
                   type="button"
                   onClick={() => handleNavigate(id)}
-                  className={`flex min-h-[44px] min-w-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium transition ${
+                  className={`ui-pressable flex min-h-[44px] min-w-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium ${
                     active
                       ? "bg-white/[0.09] text-white ring-1 ring-white/[0.11] backdrop-blur-md"
                       : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
@@ -487,6 +528,64 @@ export function MobileNavDrawer({ open, onClose }: MobileNavDrawerProps) {
                 </button>
               );
             })}
+          </div>
+
+          {/* Collapsible "More" Dropdown */}
+          {moreDrawerItems.length > 0 && (
+            <div className="space-y-0.5 border-t border-white/[0.06] pt-3" data-testid="mobile-drawer-more-section">
+              <button
+                type="button"
+                data-testid="mobile-drawer-more-toggle"
+                onClick={() => setMoreExpanded((v) => !v)}
+                aria-expanded={showMoreDrawer}
+                className="ui-pressable mb-1 flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-wider text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-violet-400/50"
+              >
+                {showMoreDrawer ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                )}
+                <span className="truncate">More</span>
+                <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-zinc-500">
+                  {moreDrawerItems.length}
+                </span>
+              </button>
+              {showMoreDrawer &&
+                moreDrawerItems.map(({ id, label, icon: Icon }) => {
+                  const active = activeTab === id;
+                  const showJamDot = id === "connect" && Boolean(jamSession);
+                  const showWsDot = id === "connect" && !jamSession && wsStatus === "connected";
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => handleNavigate(id)}
+                      className={`ui-pressable flex min-h-[44px] min-w-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium ${
+                        active
+                          ? "bg-white/[0.09] text-white ring-1 ring-white/[0.11] backdrop-blur-md"
+                          : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                      }`}
+                    >
+                      <Icon
+                        className={`h-4 w-4 shrink-0 ${active ? "text-violet-400" : "text-zinc-400"}`}
+                      />
+                      <span className="min-w-0 flex-1 truncate">{label}</span>
+                      {(showJamDot || showWsDot) && (
+                        <span
+                          aria-hidden="true"
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            showJamDot ? "animate-pulse bg-violet-400" : "bg-emerald-400"
+                          }`}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+
+          {/* Car Mode Shortcut */}
+          <div className="space-y-0.5">
             <button
               type="button"
               onClick={() => {

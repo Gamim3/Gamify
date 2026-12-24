@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Cast,
   ChevronDown,
   ChevronLeft,
   Download,
+  Eye,
+  EyeOff,
+  Heart,
   Info,
   ListMusic,
   Mic2,
   Moon,
   MoreHorizontal,
+  Palette,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -36,6 +40,11 @@ import { ArtistLinks } from "./ArtistLinks";
 import { InfiniteSleepSlider } from "./InfiniteSleepSlider";
 import { LocalizedText } from "./LocalizedText";
 import { extractAlbumColors } from "../lib/colorExtract";
+import { useFeatureConfig } from "../lib/featurePacks";
+import {
+  loadFullscreenBackdropPrefs,
+  subscribeFullscreenBackdropPrefs,
+} from "../lib/themeManager";
 import { getNativeBridge } from "../lib/nativeBridge";
 import {
   subscribePlayerSheetDrag,
@@ -49,6 +58,8 @@ import type { Album, Track } from "../types/music";
 import { AudioVisualizer, type VisualizerMode } from "./AudioVisualizer";
 import { ConnectJamPopover } from "./ConnectJamPopover";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
+import { FullscreenBackdropControls } from "./FullscreenBackdropControls";
+import { FullscreenBackdropEngine } from "./FullscreenBackdropEngine";
 import { KaraokeStage } from "./KaraokeStage";
 import { QueueCoverFlow3D } from "./QueueCoverFlow3D";
 import { RelatedTracksList, UpNextQueueList } from "./UpNextQueueList";
@@ -63,6 +74,13 @@ function formatTime(sec: number): string {
 
 export function NowPlayingOverlay() {
   const viewport = useViewportProfile();
+  const featureConfig = useFeatureConfig();
+  const isSimpleUi = featureConfig.preset === "simple";
+  const fullscreenPrefs = useSyncExternalStore(
+    subscribeFullscreenBackdropPrefs,
+    loadFullscreenBackdropPrefs,
+    loadFullscreenBackdropPrefs
+  );
   const isLandscapePhone =
     viewport.width > viewport.height && viewport.height > 0 && viewport.height <= 540;
   const isFoldableDualPane =
@@ -205,6 +223,8 @@ export function NowPlayingOverlay() {
   const [overlayDragging, setOverlayDragging] = useState(false);
   const [overlayDismissing, setOverlayDismissing] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [backdropMenuOpen, setBackdropMenuOpen] = useState(false);
+  const [theaterMode, setTheaterMode] = useState(false);
   const [inlineSteerByTrack, setInlineSteerByTrack] = useState<Record<string, "more" | "less">>({});
   const [castOpen, setCastOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
@@ -216,6 +236,7 @@ export function NowPlayingOverlay() {
   ]);
   const prevVolumeRef = useRef(0.82);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const backdropMenuRef = useRef<HTMLDivElement | null>(null);
   const overlayDragRef = useRef<{
     startX: number;
     startY: number;
@@ -254,6 +275,8 @@ export function NowPlayingOverlay() {
   useEffect(() => {
     if (!open) {
       setMoreMenuOpen(false);
+      setBackdropMenuOpen(false);
+      setTheaterMode(false);
       setCastOpen(false);
       setMobileSheetOpen(false);
       setCollapsingLandscape(false);
@@ -275,6 +298,17 @@ export function NowPlayingOverlay() {
   }, [moreMenuOpen]);
 
   useEffect(() => {
+    if (!backdropMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (backdropMenuRef.current && !backdropMenuRef.current.contains(e.target as Node)) {
+        setBackdropMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [backdropMenuOpen]);
+
+  useEffect(() => {
     if (!open || !track) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -283,7 +317,11 @@ export function NowPlayingOverlay() {
           return;
         }
         e.preventDefault();
-        if (moreMenuOpen) {
+        if (backdropMenuOpen) {
+          setBackdropMenuOpen(false);
+        } else if (theaterMode) {
+          setTheaterMode(false);
+        } else if (moreMenuOpen) {
           setMoreMenuOpen(false);
         } else if (mobileSheetOpen) {
           setMobileSheetOpen(false);
@@ -294,7 +332,7 @@ export function NowPlayingOverlay() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, track, setOpen, moreMenuOpen, mobileSheetOpen]);
+  }, [open, track, setOpen, moreMenuOpen, backdropMenuOpen, theaterMode, mobileSheetOpen]);
 
   useEffect(() => {
     audioEngine.setRepeatMode(repeatMode);
@@ -470,14 +508,10 @@ export function NowPlayingOverlay() {
   const handleSelectQueueIndex = (idx: number) => {
     const target = coverFlowTracks[idx];
     if (!target) return;
-    // Route adjacent CoverFlow swipes through nextTrack/prevTrack so Smart Skip,
-    // 3-tap guard, and Long-Listen Skip behave identically to transport buttons.
+    // Route forward adjacent CoverFlow swipe through nextTrack so Smart Skip / Myxer applies,
+    // while clicking/swiping to a previous cover ALWAYS plays that track instead of restarting the current one at 0:00.
     if (idx === activeCoverIndex + 1) {
       nextTrack();
-      return;
-    }
-    if (idx === activeCoverIndex - 1) {
-      prevTrack();
       return;
     }
     playTrack(target, coverFlowTracks, idx);
@@ -634,28 +668,41 @@ export function NowPlayingOverlay() {
           }`}
         />
       </button>
-      {/* Real Album-Art UltraBlur Backdrop (exclusively in Fullscreen Now Playing) */}
-      <div className="pointer-events-none absolute inset-0 overflow-clip" aria-hidden="true">
-        {track.coverArtUrl && (
-          <img
-            src={track.coverArtUrl}
-            alt=""
-            className="h-full w-full scale-110 object-cover opacity-[0.14] blur-[90px] saturate-150 transition-opacity duration-1000"
+      {/* Modular Fullscreen Backdrop Engine (Default / Album / Reactive / Songtext / Myxer / Color / Custom) */}
+      {(() => {
+        const upcomingNextTrack =
+          localQueue.length > 0 && queueIndex + 1 < localQueue.length
+            ? localQueue[queueIndex + 1]
+            : null;
+        let activeLyricText: string | null = null;
+        if (track.syncedLyrics && track.syncedLyrics.length > 0) {
+          for (let i = track.syncedLyrics.length - 1; i >= 0; i--) {
+            if (currentTime >= track.syncedLyrics[i].timeSec) {
+              activeLyricText = track.syncedLyrics[i].text;
+              break;
+            }
+          }
+        }
+        return (
+          <FullscreenBackdropEngine
+            track={track}
+            nextTrack={upcomingNextTrack}
+            activeDeck={activeDeck}
+            isPlaying={isPlaying}
+            isTransitioning={isTransitioning}
+            autoMixStatus={autoMixStatus}
+            ultraBlurColors={[ultraBlurColors[0], ultraBlurColors[1]]}
+            activeLyricText={activeLyricText}
           />
-        )}
-        <div
-          className="animate-mesh-a pointer-events-none absolute left-0 top-0 h-[62vh] w-[62vw] rounded-full opacity-25 blur-[150px] transition-colors duration-1000"
-          style={{ background: `radial-gradient(circle, ${ultraBlurColors[0]}, transparent 70%)` }}
-        />
-        <div
-          className="animate-mesh-b pointer-events-none absolute bottom-0 right-0 h-[62vh] w-[62vw] rounded-full opacity-20 blur-[150px] transition-colors duration-1000"
-          style={{ background: `radial-gradient(circle, ${ultraBlurColors[1]}, transparent 70%)` }}
-        />
-        <div className="absolute inset-0 bg-gradient-to-b from-[#08090f]/60 via-[#08090f]/45 to-[#08090f]/85" />
-      </div>
+        );
+      })()}
 
       {/* Slim Top Bar with soft gradient fade so there's no hard cutoff against album glow */}
-      <div className="relative z-20 flex min-w-0 items-center justify-between gap-2 bg-gradient-to-b from-[#08090f]/80 via-[#08090f]/35 to-transparent px-3 pb-4 pt-2.5 sm:px-6 sm:pb-5 sm:pt-3.5">
+      <div
+        className={`relative z-20 flex min-w-0 items-center justify-between gap-2 bg-gradient-to-b from-[#08090f]/80 via-[#08090f]/35 to-transparent px-3 pb-4 pt-2.5 transition-opacity duration-300 sm:px-6 sm:pb-5 sm:pt-3.5 ${
+          theaterMode ? "pointer-events-none opacity-0" : "opacity-100"
+        }`}
+      >
         <button
           type="button"
           onClick={() => {
@@ -701,6 +748,79 @@ export function NowPlayingOverlay() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Optional Opt-In Fullscreen Backdrop & Visual Style Popover (hidden in Simple UI) */}
+          {!isSimpleUi && fullscreenPrefs.showTopBarBackdropButton && (
+          <div ref={backdropMenuRef} className="relative">
+            <button
+              type="button"
+              data-testid="fullscreen-backdrop-btn"
+              onClick={() => setBackdropMenuOpen((v) => !v)}
+              aria-label="Fullscreen Background & Effects"
+              aria-expanded={backdropMenuOpen}
+              title="Fullscreen Background & Effects"
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-full border transition ${
+                backdropMenuOpen
+                  ? "border-violet-400/50 bg-violet-500/20 text-violet-200"
+                  : "border-white/[0.08] bg-white/[0.05] text-zinc-300 hover:bg-white/[0.12] hover:text-white"
+              }`}
+            >
+              <Palette className="h-3.5 w-3.5" />
+            </button>
+
+            {backdropMenuOpen && (
+              <div
+                className={
+                  isTouchSheetViewport()
+                    ? "fixed inset-0 z-[100] flex items-end justify-center bg-black/60 backdrop-blur-sm"
+                    : "absolute right-0 top-full z-40 mt-2"
+                }
+                onClick={isTouchSheetViewport() ? () => setBackdropMenuOpen(false) : undefined}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={
+                    isTouchSheetViewport()
+                      ? "animate-sheet-enter-up max-h-[78dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-white/15 bg-[#12131f]/98 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl"
+                      : "max-h-[78vh] w-[420px] max-w-[92vw] overflow-y-auto rounded-2xl border border-white/15 bg-[#12131f]/95 p-3.5 shadow-2xl backdrop-blur-2xl"
+                  }
+                >
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="text-xs font-bold tracking-wide text-white">
+                      Fullscreen Background
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBackdropMenuOpen(false)}
+                      aria-label="Close background options"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-white/[0.07] text-zinc-400 hover:bg-white/[0.15] hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <FullscreenBackdropControls compact />
+                </div>
+              </div>
+            )}
+          </div>
+          )}
+
+          {/* Theater Mode (Hide UI to admire visualizers / Myxer / Songtext) */}
+          <button
+            type="button"
+            data-testid="fullscreen-theater-btn"
+            onClick={() => {
+              setBackdropMenuOpen(false);
+              setMoreMenuOpen(false);
+              setTheaterMode(true);
+            }}
+            aria-label="Theater Mode (Hide UI)"
+            title="Theater Mode — hide UI to enjoy full-screen visuals"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-zinc-300 transition hover:bg-white/[0.12] hover:text-white"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+          </button>
+
+          {!isSimpleUi && fullscreenPrefs.showTopBarVisualizerButton && (
           <button
             type="button"
             onClick={() =>
@@ -716,6 +836,7 @@ export function NowPlayingOverlay() {
           >
             <Waves className="h-3.5 w-3.5" />
           </button>
+          )}
 
           <button
             type="button"
@@ -741,6 +862,7 @@ export function NowPlayingOverlay() {
             <Cast className="h-3.5 w-3.5" />
           </button>
 
+          {!isSimpleUi && featureConfig.audiophileDsp && (
           <button
             type="button"
             onClick={() => setEqModalOpen(true)}
@@ -754,6 +876,7 @@ export function NowPlayingOverlay() {
           >
             <Sliders className="h-3.5 w-3.5" />
           </button>
+          )}
 
           <button
             type="button"
@@ -957,12 +1080,174 @@ export function NowPlayingOverlay() {
         </div>
       </div>
 
+      {/* Theater Mode: Phone-inspired Frosted Glass Floating Media Card */}
+      {theaterMode && (
+        <div
+          data-testid="fullscreen-theater-hud"
+          className="fixed inset-x-0 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-40 flex justify-center px-3 sm:px-6"
+        >
+          <div className="relative w-full max-w-[560px] overflow-hidden rounded-3xl border border-white/[0.16] bg-[#0d0f1a]/68 p-3.5 text-white shadow-[0_24px_64px_rgba(0,0,0,0.75)] backdrop-blur-2xl transition-all duration-300 sm:p-4">
+            {/* Subtle album-art ambient glow inside the card */}
+            {track.coverArtUrl && (
+              <img
+                src={track.coverArtUrl}
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none absolute -left-8 -top-8 -z-10 h-44 w-44 rounded-full object-cover opacity-35 blur-3xl saturate-150"
+              />
+            )}
+
+            {/* Top Row: Album Art + Track Info + Actions */}
+            <div className="flex items-center gap-3.5">
+              <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-2xl shadow-lg shadow-black/60 ring-1 ring-white/20 sm:h-16 sm:w-16">
+                {track.coverArtUrl ? (
+                  <img
+                    src={track.coverArtUrl}
+                    alt={track.title}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="h-full w-full bg-white/10" />
+                )}
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-bold tracking-tight text-white sm:text-base">
+                  <LocalizedText kind="track" text={track.title} artist={track.artist} />
+                </div>
+                <div className="truncate text-xs font-medium text-zinc-300/90 sm:text-sm">
+                  {track.artist}
+                  {track.album ? (
+                    <span className="text-zinc-400"> · {track.album}</span>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => toggleStar(track.id)}
+                  aria-label={track.starred ? "Remove from Favorites" : "Add to Favorites"}
+                  className={`inline-flex h-9 w-9 items-center justify-center rounded-full border transition active:scale-90 ${
+                    track.starred
+                      ? "border-violet-400/50 bg-violet-500/20 text-violet-300"
+                      : "border-white/10 bg-white/[0.06] text-zinc-300 hover:bg-white/[0.14] hover:text-white"
+                  }`}
+                >
+                  <Heart className={`h-4 w-4 ${track.starred ? "fill-violet-400 text-violet-400" : ""}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBackdropMenuOpen((v) => !v)}
+                  aria-label="Fullscreen Background & Effects"
+                  title="Change Background / Visualizer"
+                  className={`inline-flex h-9 w-9 items-center justify-center rounded-full border transition active:scale-90 ${
+                    backdropMenuOpen
+                      ? "border-violet-400/50 bg-violet-500/25 text-violet-200"
+                      : "border-white/10 bg-white/[0.06] text-zinc-300 hover:bg-white/[0.14] hover:text-white"
+                  }`}
+                >
+                  <Palette className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTheaterMode(false)}
+                  aria-label="Exit Theater Mode"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.09] px-3 text-xs font-semibold text-white transition hover:bg-white/[0.18] active:scale-95"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Show UI</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Interactive Progress Scrubber */}
+            <div className="mt-3 space-y-1">
+              <input
+                type="range"
+                aria-label="Seek track"
+                min={0}
+                max={duration > 0 ? duration : 1}
+                step={0.5}
+                value={Math.min(currentTime, duration > 0 ? duration : 1)}
+                onChange={(e) => seek(Number(e.target.value))}
+                className="h-1.5 w-full cursor-pointer accent-violet-400"
+              />
+              <div className="flex items-center justify-between text-[10px] font-medium tabular-nums text-zinc-400">
+                <span>{formatTime(currentTime)}</span>
+                <span>{formatTime(duration)}</span>
+              </div>
+            </div>
+
+            {/* Bottom Transport Row */}
+            <div className="mt-1 flex items-center justify-center gap-5">
+              <button
+                type="button"
+                onClick={prevTrack}
+                aria-label="Previous track"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-full text-zinc-200 transition hover:bg-white/12 hover:text-white active:scale-90"
+              >
+                <SkipBack className="h-5 w-5 fill-current" />
+              </button>
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label={isPlaying ? "Pause" : "Play"}
+                className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-white text-black shadow-xl shadow-white/20 transition hover:scale-105 active:scale-95"
+              >
+                {isPlaying ? (
+                  <Pause className="h-5 w-5 fill-current" />
+                ) : (
+                  <Play className="ml-0.5 h-5 w-5 fill-current" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={nextTrack}
+                aria-label="Next track"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-full text-zinc-200 transition hover:bg-white/12 hover:text-white active:scale-90"
+              >
+                <SkipForward className="h-5 w-5 fill-current" />
+              </button>
+            </div>
+          </div>
+
+          {/* Allow switching backgrounds right inside Theater Mode */}
+          {backdropMenuOpen && (
+            <div
+              onClick={() => setBackdropMenuOpen(false)}
+              className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-3 pb-6 backdrop-blur-sm sm:items-center"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="max-h-[78dvh] w-full max-w-md overflow-y-auto rounded-3xl border border-white/15 bg-[#12131f]/96 p-4 shadow-2xl backdrop-blur-2xl"
+              >
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="text-xs font-bold tracking-wide text-white">
+                    Fullscreen Background
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBackdropMenuOpen(false)}
+                    aria-label="Close background options"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-white/[0.07] text-zinc-400 hover:bg-white/[0.15] hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <FullscreenBackdropControls compact />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Stage: Desktop Side-by-Side Split / Foldable Hinge Split / Mobile Full-Viewport 3D Player */}
       <div
         data-foldable-split={isFoldableDualPane && !rightPaneCollapsed ? "true" : "false"}
-        className={`foldable-dual-grid relative mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 gap-4 overflow-visible px-3 pb-2 pt-0 sm:px-6 lg:z-10 lg:grid-cols-12 lg:gap-10 lg:pb-6 ${
+        className={`foldable-dual-grid relative mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 gap-4 overflow-visible px-3 pb-2 pt-0 transition-opacity duration-300 sm:px-6 lg:z-10 lg:grid-cols-12 lg:gap-10 lg:pb-6 ${
           mobileSheetOpen ? "z-30" : "z-10"
-        }`}
+        } ${theaterMode ? "pointer-events-none opacity-0" : "opacity-100"}`}
       >
         {/* Left: Draggable 3D CoverFlow Queue + Clean Metadata + Transport */}
         <div

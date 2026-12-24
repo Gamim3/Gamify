@@ -462,7 +462,9 @@ describe("v2.7.1 QuickPicardModal", () => {
 
     expect(screen.getByTestId("album-quick-picard-btn")).toBeTruthy();
     expect(screen.getByTestId("artist-quick-picard-btn")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Album Tools/i }));
     expect(screen.getByTestId("album-ctx-quick-picard")).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: /More Tools/i }));
     expect(screen.getByTestId("track-ctx-quick-picard")).toBeTruthy();
 
     // Disable picard-tagger plugin -> all 4 entry points disappear

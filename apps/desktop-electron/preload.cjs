@@ -118,6 +118,10 @@ contextBridge.exposeInMainWorld("__GAMIFY_NATIVE__", {
     available: true,
     downloadAndInstall: (opts) => safeInvoke("local_update_download_and_install", opts || {}),
   },
+  castDiscovery: {
+    available: true,
+    scanLan: () => safeInvoke("cast_scan_lan"),
+  },
   localFolders: {
     available: true,
     list: () => safeInvoke("local_folders_list"),

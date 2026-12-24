@@ -760,22 +760,6 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
             <Info className="h-3.5 w-3.5 text-violet-300" />
             <span>Track Info &amp; DSP…</span>
           </button>
-
-          {!IS_GAMIFY_LITE && picardPluginEnabled && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="track-ctx-quick-picard"
-              onClick={() => {
-                setQuickPicardTrack(primary);
-                onClose();
-              }}
-              className={itemClass}
-            >
-              <Fingerprint className="h-3.5 w-3.5 text-emerald-300" />
-              <span>Quick Picard / Fingerprint Fix</span>
-            </button>
-          )}
         </>
       )}
 
@@ -801,6 +785,21 @@ export function ContextMenu({ state, onClose, onInspectTrack }: ContextMenuProps
 
         {openSubmenu === "tools" && (
           <div className="mt-1 space-y-0.5 pl-3 pr-1 pb-1">
+            {!isBatch && !IS_GAMIFY_LITE && picardPluginEnabled && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="track-ctx-quick-picard"
+                onClick={() => {
+                  setQuickPicardTrack(primary);
+                  onClose();
+                }}
+                className={subItemClass}
+              >
+                <Fingerprint className="h-3.5 w-3.5 text-emerald-300" />
+                <span>Quick Picard / Fingerprint Fix</span>
+              </button>
+            )}
             {!isBatch && primary.source !== "local_private" && (
               <>
                 {(!offlineTrackIds.includes(primary.id) ||

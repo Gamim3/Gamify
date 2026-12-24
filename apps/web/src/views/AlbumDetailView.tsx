@@ -34,6 +34,7 @@ import {
   User,
   Users,
   Wrench,
+  X,
 } from "lucide-react";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
@@ -59,7 +60,8 @@ import {
   extractEditionLabel,
   fixOvercompleteAlbumRemote,
   formatAlbumCodecBadge,
-  getAlbumEditionKey,
+  getAlbumMaxQualityScore,
+  groupAlbumEditions,
   tagTracksRemote,
   type AlbumCompletionReport,
 } from "../lib/libraryTools";
@@ -148,6 +150,7 @@ export function AlbumDetailView() {
   const [dontRecVersion, setDontRecVersion] = useState(0);
   const [playlistMenuOpen, setPlaylistMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [albumToolsExpanded, setAlbumToolsExpanded] = useState(false);
   const [newPlName, setNewPlName] = useState("");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [albumMenu, setAlbumMenu] = useState<AlbumContextMenuState | null>(null);
@@ -161,6 +164,7 @@ export function AlbumDetailView() {
   const [refreshingAlbum, setRefreshingAlbum] = useState(false);
   const [bookletOpen, setBookletOpen] = useState(false);
   const [quickPicardOpen, setQuickPicardOpen] = useState(false);
+  const [quickPicardInitialTab, setQuickPicardInitialTab] = useState<"picard" | "bulk">("picard");
   const [remoteBookletUrl, setRemoteBookletUrl] = useState<string | null>(null);
   const picardPluginEnabled = usePluginEnabled(PICARD_TAGGER_PLUGIN_ID);
   const serverConfig = useEmifyStore((s) => s.serverConfig);
@@ -291,21 +295,12 @@ export function AlbumDetailView() {
   // v2.7.1 Upgrade #12: Sibling Album Editions & Codec Formats
   const siblingEditions = useMemo(() => {
     if (IS_GAMIFY_LITE || !album) return [];
-    const key = getAlbumEditionKey(album);
-    if (!key) return [];
     const candidateById = new Map<string, typeof album>();
     for (const cand of [album, ...albums, ...selectedArtistAlbums]) {
-      if (cand && !candidateById.has(cand.id) && getAlbumEditionKey(cand) === key) {
+      if (cand && !candidateById.has(cand.id)) {
         candidateById.set(cand.id, cand);
       }
     }
-    if (candidateById.size < 2) return [];
-    const matches = Array.from(candidateById.values()).sort(
-      (a, b) =>
-        (a.year ?? 0) - (b.year ?? 0) ||
-        a.name.localeCompare(b.name) ||
-        a.id.localeCompare(b.id)
-    );
     const tracksBySiblingId = new Map<string, typeof tracks>();
     for (const t of allTracks) {
       if (t.albumId && candidateById.has(t.albumId)) {
@@ -317,7 +312,16 @@ export function AlbumDetailView() {
         bucket.push(t);
       }
     }
-    return matches.map((ed) => {
+    if (tracks.length > 0) {
+      tracksBySiblingId.set(album.id, tracks);
+    }
+    const groups = groupAlbumEditions(Array.from(candidateById.values()), tracksBySiblingId);
+    const matchingGroup = groups.find((g) => g.editions.some((ed) => ed.id === album.id));
+    if (!matchingGroup || matchingGroup.editions.length < 2) return [];
+
+    const lesserSet = new Set(matchingGroup.lesserFormatIds ?? []);
+    const primaryQual = getAlbumMaxQualityScore(tracksBySiblingId.get(matchingGroup.primary.id));
+    return matchingGroup.editions.map((ed, idx) => {
       const edTracks =
         ed.id === album.id && tracks.length > 0
           ? tracks
@@ -327,6 +331,8 @@ export function AlbumDetailView() {
         edTracks,
         label: extractEditionLabel(ed.name),
         codecBadge: formatAlbumCodecBadge(edTracks),
+        isBestQuality: idx === 0 && primaryQual > 0 && lesserSet.size > 0,
+        isLesserFormat: lesserSet.has(ed.id),
       };
     });
   }, [album, albums, selectedArtistAlbums, tracks, allTracks]);
@@ -1001,7 +1007,7 @@ export function AlbumDetailView() {
                         <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
                           Editions &amp; Formats
                         </div>
-                        {siblingEditions.map(({ album: ed, edTracks, label, codecBadge }) => {
+                        {siblingEditions.map(({ album: ed, edTracks, label, codecBadge, isBestQuality, isLesserFormat }) => {
                           const isCurrent = ed.id === album.id;
                           const metaParts = [
                             label,
@@ -1026,7 +1032,19 @@ export function AlbumDetailView() {
                               }`}
                             >
                               <span className="truncate">{metaParts.join(" · ")}</span>
-                              {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
+                              <span className="flex shrink-0 items-center gap-1">
+                                {isBestQuality && (
+                                  <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-300">
+                                    Best
+                                  </span>
+                                )}
+                                {isLesserFormat && (
+                                  <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
+                                    Lower
+                                  </span>
+                                )}
+                                {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
+                              </span>
                             </button>
                           );
                         })}
@@ -1158,7 +1176,10 @@ export function AlbumDetailView() {
             {!IS_GAMIFY_LITE && picardPluginEnabled && (
               <button
                 type="button"
-                onClick={() => setQuickPicardOpen(true)}
+                onClick={() => {
+                  setQuickPicardInitialTab("picard");
+                  setQuickPicardOpen(true);
+                }}
                 data-testid="album-quick-picard-btn"
                 aria-label="Quick Picard Fix"
                 title="Quick Picard Matcher, Cover Art & Multi-Artist Fix"
@@ -1188,7 +1209,107 @@ export function AlbumDetailView() {
                   role="menu"
                   className="absolute right-0 top-full z-50 mt-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#151621] p-1.5 text-left text-xs text-zinc-100 shadow-2xl shadow-black/85 md:left-0 md:right-auto"
                 >
-                  <div className="flex items-center justify-between px-2.5 py-1.5">
+                  {/* 2×2 Quick-Action Tile Grid (matching Track ContextMenu) */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={tracks.length === 0}
+                      onClick={() => {
+                        for (let i = displayTracks.length - 1; i >= 0; i--) {
+                          playNext(displayTracks[i]);
+                        }
+                        notify(`Playing "${album.name}" next`);
+                        setMoreMenuOpen(false);
+                      }}
+                      className="ui-pressable flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-violet-400/35 hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
+                    >
+                      <ListStart className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+                      <span className="truncate">Play Next</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-label="Add to Queue"
+                      title="Add to Queue"
+                      disabled={tracks.length === 0}
+                      onClick={() => {
+                        displayTracks.forEach((t) => addToQueue(t));
+                        notify(`Added ${displayTracks.length} tracks to queue`);
+                        setMoreMenuOpen(false);
+                      }}
+                      className="ui-pressable flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-violet-400/35 hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
+                    >
+                      <ListPlus className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+                      <span className="truncate">Queue</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={tracks.length === 0}
+                      onClick={() => {
+                        handleShareAlbum();
+                        setMoreMenuOpen(false);
+                      }}
+                      className="ui-pressable flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-violet-400/35 hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
+                    >
+                      <Share2 className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                      <span className="truncate">Share</span>
+                    </button>
+
+                    {!allPinnedOffline ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          void downloadTracksBatch(tracks);
+                          notify(`Pinning "${album.name}" as manual offline download…`, {
+                            tone: "success",
+                          });
+                          setMoreMenuOpen(false);
+                        }}
+                        disabled={tracks.length === 0 || allDownloaded}
+                        className="ui-pressable flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-emerald-400/35 hover:bg-emerald-500/15 hover:text-white disabled:opacity-50"
+                      >
+                        {allDownloaded ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <span className="truncate">Cached</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                            <span className="truncate">Download</span>
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          void removeOfflineTracksBatch(cachedIds).then((count) => {
+                            if (count > 0) {
+                              notify(
+                                `Removed ${count} track${count === 1 ? "" : "s"} from offline cache`,
+                                { tone: "default" }
+                              );
+                            }
+                          });
+                          setMoreMenuOpen(false);
+                        }}
+                        className="ui-pressable flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 hover:border-rose-400/35 hover:bg-rose-500/15 hover:text-rose-200"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                        <span className="truncate">Downloaded</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Rating Row */}
+                  <div className="mt-1 flex items-center justify-between border-t border-white/[0.07] px-2.5 py-1.5">
                     <span className="text-[11px] text-zinc-400">Rating</span>
                     <div className="flex items-center gap-0.5">
                       {[1, 2, 3, 4, 5].map((star) => (
@@ -1197,7 +1318,7 @@ export function AlbumDetailView() {
                           type="button"
                           onClick={() => void handleRateAlbum(star)}
                           title={`Rate ${star} star${star > 1 ? "s" : ""}`}
-                          className="p-0.5 text-zinc-600 transition hover:text-violet-300"
+                          className="ui-pressable p-0.5 text-zinc-600 hover:text-violet-300"
                         >
                           <Star
                             className={`h-3.5 w-3.5 ${
@@ -1208,54 +1329,6 @@ export function AlbumDetailView() {
                       ))}
                     </div>
                   </div>
-
-                  <div className="my-1 border-t border-white/[0.07]" />
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={tracks.length === 0}
-                    onClick={() => {
-                      for (let i = displayTracks.length - 1; i >= 0; i--) {
-                        playNext(displayTracks[i]);
-                      }
-                      notify(`Playing "${album.name}" next`);
-                      setMoreMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
-                  >
-                    <ListStart className="h-3.5 w-3.5 text-zinc-400" />
-                    Play Next
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={tracks.length === 0}
-                    onClick={() => {
-                      displayTracks.forEach((t) => addToQueue(t));
-                      notify(`Added ${displayTracks.length} tracks to queue`);
-                      setMoreMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
-                  >
-                    <ListPlus className="h-3.5 w-3.5 text-zinc-400" />
-                    Add to Queue
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={tracks.length === 0}
-                    onClick={() => {
-                      handleShareAlbum();
-                      setMoreMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
-                  >
-                    <Share2 className="h-3.5 w-3.5 text-violet-300" />
-                    Share
-                  </button>
 
                   {jamSession && (
                     <button
@@ -1271,7 +1344,7 @@ export function AlbumDetailView() {
                         }
                         setMoreMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
+                      className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 hover:bg-violet-500/15 hover:text-white disabled:opacity-40"
                     >
                       <Plus className="h-3.5 w-3.5 text-violet-300" />
                       Add to Jam
@@ -1286,42 +1359,14 @@ export function AlbumDetailView() {
                         setBookletOpen(true);
                         setMoreMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 transition hover:bg-violet-500/15 hover:text-white"
+                      className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 hover:bg-violet-500/15 hover:text-white"
                     >
                       <BookOpen className="h-3.5 w-3.5 text-violet-300" />
                       Liner Notes (PDF)
                     </button>
                   )}
 
-                  {!allPinnedOffline && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        void downloadTracksBatch(tracks);
-                        notify(`Pinning "${album.name}" as manual offline download…`, {
-                          tone: "success",
-                        });
-                        setMoreMenuOpen(false);
-                      }}
-                      disabled={tracks.length === 0 || allDownloaded}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-50"
-                    >
-                      {allDownloaded ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-emerald-400" />
-                          Cached Offline
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-3.5 w-3.5 text-emerald-300" />
-                          Download
-                        </>
-                      )}
-                    </button>
-                  )}
-
-                  {cachedIds.length > 0 && (
+                  {!allPinnedOffline && cachedIds.length > 0 && (
                     <button
                       type="button"
                       role="menuitem"
@@ -1336,170 +1381,186 @@ export function AlbumDetailView() {
                         });
                         setMoreMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-rose-500/15 hover:text-rose-200"
+                      className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-rose-500/15 hover:text-rose-200"
                     >
-                      {allPinnedOffline ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
-                      ) : (
-                        <Database className="h-3.5 w-3.5 text-sky-300" />
-                      )}
-                      {allPinnedOffline ? "Remove Downloaded" : `Clear Cached (${cachedIds.length})`}
+                      <Database className="h-3.5 w-3.5 text-sky-300" />
+                      Clear Cached ({cachedIds.length})
                     </button>
                   )}
 
                   <div className="my-1 border-t border-white/[0.07]" />
 
-                  {!IS_GAMIFY_LITE && picardPluginEnabled && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        setQuickPicardOpen(true);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 transition hover:bg-violet-500/15 hover:text-white lg:hidden"
-                    >
-                      <Sparkles className="h-3.5 w-3.5 text-violet-300" />
-                      Quick Picard Fix
-                    </button>
-                  )}
+                  {/* Collapsible Album Tools Sub-Section */}
+                  <button
+                    type="button"
+                    aria-expanded={albumToolsExpanded}
+                    onClick={() => setAlbumToolsExpanded((v) => !v)}
+                    className="ui-pressable flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
+                  >
+                    <span>Album Tools</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${
+                        albumToolsExpanded ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
 
-                  {(() => {
-                    void dontRecVersion;
-                    const hidden = isDontRecommendAlbum(album.id);
-                    return (
+                  {albumToolsExpanded && (
+                    <div className="space-y-0.5 pt-0.5">
+                      {!IS_GAMIFY_LITE && picardPluginEnabled && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            setQuickPicardInitialTab("picard");
+                            setQuickPicardOpen(true);
+                          }}
+                          className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 hover:bg-violet-500/15 hover:text-white lg:hidden"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                          Quick Picard Fix
+                        </button>
+                      )}
+
+                      {(() => {
+                        void dontRecVersion;
+                        const hidden = isDontRecommendAlbum(album.id);
+                        return (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              const nextHidden = toggleDontRecommendAlbum(album.id);
+                              setDontRecVersion((n) => n + 1);
+                              notify(
+                                nextHidden
+                                  ? `Won't recommend "${album.name}" (heavy Endless Queue & Flow penalty)`
+                                  : `Recommendations re-enabled for "${album.name}"`,
+                                { tone: nextHidden ? "warning" : "default" }
+                              );
+                              setMoreMenuOpen(false);
+                            }}
+                            className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-rose-500/15 hover:text-rose-200"
+                          >
+                            <Ban className="h-3.5 w-3.5 text-rose-400" />
+                            {hidden ? "Allow Recommendations" : "Don't Recommend Album"}
+                          </button>
+                        );
+                      })()}
+
                       <button
                         type="button"
                         role="menuitem"
                         onClick={() => {
-                          const nextHidden = toggleDontRecommendAlbum(album.id);
-                          setDontRecVersion((n) => n + 1);
-                          notify(
-                            nextHidden
-                              ? `Won't recommend "${album.name}" (heavy Endless Queue & Flow penalty)`
-                              : `Recommendations re-enabled for "${album.name}"`,
-                            { tone: nextHidden ? "warning" : "default" }
-                          );
+                          handleToggleManualComplete();
                           setMoreMenuOpen(false);
                         }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-rose-500/15 hover:text-rose-200"
+                        className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-violet-500/15 hover:text-white"
                       >
-                        <Ban className="h-3.5 w-3.5 text-rose-400" />
-                        {hidden ? "Allow Recommendations" : "Don't Recommend Album"}
+                        {effectiveCompleteStatus === "complete" ? (
+                          <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
+                        ) : (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
+                        )}
+                        {effectiveCompleteStatus === "complete" ? "Mark Incomplete" : "Mark Complete"}
                       </button>
-                    );
-                  })()}
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      handleToggleManualComplete();
-                      setMoreMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white"
-                  >
-                    {effectiveCompleteStatus === "complete" ? (
-                      <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
-                    ) : (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
-                    )}
-                    {effectiveCompleteStatus === "complete" ? "Mark Incomplete" : "Mark Complete"}
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void handleCheckOfficialCompletion();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white"
-                  >
-                    <Wrench className="h-3.5 w-3.5 text-violet-300" />
-                    Check &amp; Fix Album
-                  </button>
-
-                  {albumPluginActions.map(({ plugin, action }) => (
-                    <button
-                      key={`${plugin.id}:${action.id}`}
-                      type="button"
-                      role="menuitem"
-                      onClick={async () => {
-                        setMoreMenuOpen(false);
-                        const artist = album?.artist ?? "";
-                        const name = album?.name ?? "";
-                        const query = `${artist} ${name}`.trim();
-                        notify(`${action.label}: "${name}" via ${plugin.name}…`, { tone: "default" });
-                        const res = await runDeclarativePluginAction(
-                          plugin,
-                          action,
-                          serverConfig,
-                          gciToolsetEnabled,
-                          {
-                            query,
-                            "album.artist": artist,
-                            "album.name": name,
-                            "album.query": query,
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          if (completionPanelOpen) {
+                            setCompletionPanelOpen(false);
+                          } else {
+                            void handleCheckOfficialCompletion();
                           }
-                        );
-                        if (res.ok) {
-                          notify(`${action.label}: "${name}" queued via ${plugin.name}`, {
-                            tone: "success",
-                          });
-                        } else {
-                          notify(res.error ?? `${plugin.name} action failed.`, {
-                            tone: "warning",
-                          });
-                        }
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-emerald-200 transition hover:bg-emerald-500/15 hover:text-white"
-                    >
-                      <Plug className="h-3.5 w-3.5 text-emerald-300" />
-                      {action.label}
-                    </button>
-                  ))}
+                        }}
+                        className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-violet-500/15 hover:text-white"
+                      >
+                        <Wrench className="h-3.5 w-3.5 text-violet-300" />
+                        {completionPanelOpen ? "Hide Check & Fix" : "Check & Fix Album"}
+                      </button>
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={Boolean(fixingAction)}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      if (sessionStatus === "authenticated") {
-                        void handleTagAlbum("full");
-                      } else {
-                        setCompletionPanelOpen(true);
-                      }
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-50"
-                  >
-                    <Tag className="h-3.5 w-3.5 text-violet-300" />
-                    Edit Tags
-                  </button>
+                      {albumPluginActions.map(({ plugin, action }) => (
+                        <button
+                          key={`${plugin.id}:${action.id}`}
+                          type="button"
+                          role="menuitem"
+                          onClick={async () => {
+                            setMoreMenuOpen(false);
+                            const artist = album?.artist ?? "";
+                            const name = album?.name ?? "";
+                            const query = `${artist} ${name}`.trim();
+                            notify(`${action.label}: "${name}" via ${plugin.name}…`, { tone: "default" });
+                            const res = await runDeclarativePluginAction(
+                              plugin,
+                              action,
+                              serverConfig,
+                              gciToolsetEnabled,
+                              {
+                                query,
+                                "album.artist": artist,
+                                "album.name": name,
+                                "album.query": query,
+                              }
+                            );
+                            if (res.ok) {
+                              notify(`${action.label}: "${name}" queued via ${plugin.name}`, {
+                                tone: "success",
+                              });
+                            } else {
+                              notify(res.error ?? `${plugin.name} action failed.`, {
+                                tone: "warning",
+                              });
+                            }
+                          }}
+                          className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-emerald-200 hover:bg-emerald-500/15 hover:text-white"
+                        >
+                          <Plug className="h-3.5 w-3.5 text-emerald-300" />
+                          {action.label}
+                        </button>
+                      ))}
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={refreshingAlbum}
-                    onClick={async () => {
-                      setMoreMenuOpen(false);
-                      setRefreshingAlbum(true);
-                      notify(`Resyncing "${album.name}"…`);
-                      try {
-                        await refreshAlbums(true);
-                        notify(`Refreshed "${album.name}"`, { tone: "success" });
-                      } finally {
-                        setRefreshingAlbum(false);
-                      }
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 transition hover:bg-violet-500/15 hover:text-white disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 text-violet-300 ${refreshingAlbum ? "animate-spin" : ""}`}
-                    />
-                    Refresh / Resync Album
-                  </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setQuickPicardInitialTab("bulk");
+                          setQuickPicardOpen(true);
+                        }}
+                        className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-violet-500/15 hover:text-white"
+                      >
+                        <Tag className="h-3.5 w-3.5 text-violet-300" />
+                        Edit Tags
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={refreshingAlbum}
+                        onClick={async () => {
+                          setMoreMenuOpen(false);
+                          setRefreshingAlbum(true);
+                          notify(`Resyncing "${album.name}"…`);
+                          try {
+                            await refreshAlbums(true);
+                            notify(`Refreshed "${album.name}"`, { tone: "success" });
+                          } finally {
+                            setRefreshingAlbum(false);
+                          }
+                        }}
+                        className="ui-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-violet-500/15 hover:text-white disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 text-violet-300 ${refreshingAlbum ? "animate-spin" : ""}`}
+                        />
+                        Refresh / Resync Album
+                      </button>
+                    </div>
+                  )}
 
                   <div className="my-1 border-t border-white/[0.07]" />
                   <div className="px-2 py-1">
@@ -1630,6 +1691,15 @@ export function AlbumDetailView() {
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                onClick={() => setCompletionPanelOpen(false)}
+                aria-label="Close album completion panel"
+                title="Close"
+                className="ui-pressable inline-flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-zinc-400 hover:bg-white/[0.12] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           </div>
 
@@ -2225,11 +2295,12 @@ export function AlbumDetailView() {
           `${album.artist} - ${album.name} (Liner Notes).pdf`.replace(/[\\/:*?"<>|]+/g, "_")
         }
       />
-      {!IS_GAMIFY_LITE && picardPluginEnabled && (
+      {!IS_GAMIFY_LITE && (
         <QuickPicardModal
           open={quickPicardOpen}
           onClose={() => setQuickPicardOpen(false)}
           mode="album"
+          initialAlbumTab={quickPicardInitialTab}
           album={album}
           tracks={tracks}
         />

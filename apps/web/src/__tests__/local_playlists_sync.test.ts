@@ -581,6 +581,8 @@ describe("v2.7.0-dev-4.2 Local-First Account-Synced Playlists & PlaylistDetail T
     expect(screen.getByRole("menuitem", { name: /Play Next/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Add to Queue/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /^Share$/i })).toBeInTheDocument();
+    // Advanced tools are grouped inside the collapsible Album Tools drawer
+    fireEvent.click(screen.getByRole("button", { name: /Album Tools/i }));
     expect(screen.getByRole("menuitem", { name: /Don't Recommend Album/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Mark (Complete|Incomplete)/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Edit Tags/i })).toBeInTheDocument();

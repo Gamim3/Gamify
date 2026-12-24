@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import {
   BarChart3,
   Cast,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Compass,
   Tag,
   Disc3,
@@ -29,6 +31,14 @@ import {
   X,
 } from "lucide-react";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { loadBackdropPrefs, subscribeBackdropPrefs } from "../lib/themeManager";
+import {
+  setSidebarNavOrder,
+  sortItemsByNavOrder,
+  useFeatureConfig,
+  type MoreNavPinId,
+} from "../lib/featurePacks";
+import { pushSidebarOrderToServer } from "../lib/uiPrefsSync";
 import { fuzzyMatchAny } from "../lib/fuzzySearch";
 import {
   createLocalPlaylist,
@@ -42,7 +52,7 @@ import {
   type LocalPlaylist,
 } from "../lib/localPlaylists";
 import { detectRuntimePlatform } from "../lib/nativeBridge";
-import { gamifyPluginRegistry } from "../lib/pluginRegistry";
+import { gamifyPluginRegistry, isPluginVisibleInExperience } from "../lib/pluginRegistry";
 import { PICARD_TAGGER_PLUGIN_ID } from "../plugins/picardTaggerPlugin";
 import { useViewportProfile } from "../hooks/useViewportProfile";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
@@ -51,17 +61,183 @@ import { notify } from "../store/useToastStore";
 import type { Album, ArtistSummary, NavTab, PlaylistSummary, Track } from "../types/music";
 import { DownloadGamifyModal } from "./DownloadGamifyModal";
 
-const LIBRARY_ITEMS: { id: NavTab; label: string; icon: typeof Home }[] = [
-  { id: "home", label: "Home", icon: Home },
-  { id: "favorites", label: "Favorites", icon: Heart },
-  { id: "albums", label: "Albums", icon: Disc3 },
-  { id: "tracks", label: "Tracks", icon: Music },
-  { id: "artists", label: "Artists", icon: Mic2 },
-  { id: "playlists", label: "Playlists", icon: ListMusic },
-  { id: "stats", label: "Stats", icon: BarChart3 },
-  { id: "radio", label: "Internet Radio", icon: Radio },
-  { id: "connect", label: "Link & Rooms", icon: Cast },
-];
+interface NavItemDef {
+  id: NavTab;
+  label: string;
+  icon: typeof Home;
+}
+
+/**
+ * Photoshop-style icon-rail flyout button for the "More" group.
+ * Used on both the collapsed Desktop sidebar and LandscapeIconRail so secondary
+ * features pop out cleanly to the right instead of crowding the narrow icon rail.
+ */
+function RailMoreFlyoutButton({
+  items,
+  activeTab,
+  onSelect,
+  jamSessionActive,
+  wsConnected,
+  buttonClassName,
+  testId = "rail-more-flyout-btn",
+}: {
+  items: NavItemDef[];
+  activeTab: NavTab;
+  onSelect: (id: NavTab) => void;
+  jamSessionActive: boolean;
+  wsConnected: boolean;
+  buttonClassName?: string;
+  testId?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number }>({ top: 120, left: 72 });
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const hasActiveChild = items.some((i) => i.id === activeTab);
+
+  const syncPosition = () => {
+    const rect = btnRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const estHeight = Math.min(360, items.length * 40 + 44);
+    const maxTop = Math.max(12, window.innerHeight - estHeight - 16);
+    setPos({
+      top: Math.min(Math.max(12, rect.top - 4), maxTop),
+      left: rect.right + 10,
+    });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    syncPosition();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !btnRef.current?.contains(target) &&
+        !menuRef.current?.contains(target)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    const onResize = () => syncPosition();
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, items.length]);
+
+  if (items.length === 0) return null;
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        data-testid={testId}
+        aria-label="More features"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        title="More"
+        onClick={() => {
+          if (!open) syncPosition();
+          setOpen((v) => !v);
+        }}
+        className={
+          buttonClassName ??
+          `ui-pressable relative flex h-9 w-full items-center justify-center rounded-xl px-0 text-[13px] font-medium ${
+            open || hasActiveChild
+              ? "bg-white/[0.09] text-white ring-1 ring-white/[0.14] backdrop-blur-md"
+              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+          }`
+        }
+      >
+        <LayoutGrid
+          className={`h-4 w-4 shrink-0 ${
+            open || hasActiveChild ? "text-violet-400" : "text-zinc-400"
+          }`}
+        />
+        {/* Photoshop-style bottom-right corner flyout triangle */}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-1 right-1 h-0 w-0 border-b-[5px] border-l-[5px] border-b-zinc-400/75 border-l-transparent"
+        />
+        {(jamSessionActive || wsConnected) && (
+          <span
+            aria-hidden="true"
+            className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${
+              jamSessionActive ? "animate-pulse bg-violet-400" : "bg-emerald-400"
+            }`}
+          />
+        )}
+      </button>
+
+      {open &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            data-testid={`${testId}-popover`}
+            style={{ top: pos.top, left: pos.left }}
+            className="fixed z-50 w-52 overflow-hidden rounded-2xl border border-white/[0.12] bg-[#10111a]/95 p-1.5 shadow-2xl shadow-black/75 backdrop-blur-2xl"
+          >
+            <div className="mb-1 flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              <span>More</span>
+              <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[9px] tabular-nums text-zinc-400">
+                {items.length}
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {items.map(({ id, label, icon: Icon }) => {
+                const active = activeTab === id;
+                const showJamDot = id === "connect" && jamSessionActive;
+                const showWsDot = id === "connect" && !jamSessionActive && wsConnected;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onSelect(id);
+                      setOpen(false);
+                    }}
+                    className={`ui-pressable flex h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[13px] font-medium ${
+                      active
+                        ? "bg-white/[0.1] text-white ring-1 ring-white/[0.12]"
+                        : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                    }`}
+                  >
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${active ? "text-violet-400" : "text-zinc-400"}`}
+                    />
+                    <span className="min-w-0 flex-1 truncate">{label}</span>
+                    {(showJamDot || showWsDot) && (
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          showJamDot ? "animate-pulse bg-violet-400" : "bg-emerald-400"
+                        }`}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
+  );
+}
+
 
 const MOBILE_ITEMS: { id: NavTab; label: string; icon: typeof Home }[] = [
   { id: "home", label: "Home", icon: Home },
@@ -130,36 +306,121 @@ export function SidebarNav() {
     companionConnected ||
     sessionStatus === "demo" ||
     Boolean(jamSession);
-  const visibleLibraryItems = useMemo(() => {
-    const base = hasCompanionFeatures
-      ? LIBRARY_ITEMS
-      : LIBRARY_ITEMS.filter((item) => item.id !== "connect");
-    const extra: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
-    if (!IS_GAMIFY_LITE) {
-      extra.push({ id: "ingest", label: "Discover", icon: Compass });
+  const featureConfig = useFeatureConfig();
+  const backdropMode = useSyncExternalStore(
+    subscribeBackdropPrefs,
+    loadBackdropPrefs,
+    loadBackdropPrefs
+  ).mode;
+  const isFullBleedBackdrop =
+    !IS_GAMIFY_LITE && backdropMode !== "off" && backdropMode !== "album-mesh";
+  const [moreExpanded, setMoreExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("gamify_sidebar_more_expanded_v1") === "true";
+    } catch {
+      return false;
     }
-    if (picardPluginEnabled) {
+  });
+  const toggleMoreExpanded = () => {
+    setMoreExpanded((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("gamify_sidebar_more_expanded_v1", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+  const { primaryNavItems, moreNavItems } = useMemo(() => {
+    const pinnedSet = new Set<string>(featureConfig.pinnedMoreNavIds);
+    const core: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
+      { id: "favorites", label: "Favorites", icon: Heart },
+    ];
+    if (!IS_GAMIFY_LITE) {
+      core.push({ id: "ingest", label: "Discover", icon: Compass });
+    }
+    core.push(
+      { id: "albums", label: "Albums", icon: Disc3 },
+      { id: "artists", label: "Artists", icon: Mic2 },
+      { id: "playlists", label: "Playlists", icon: ListMusic }
+    );
+
+    const moreCandidates: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
+      { id: "tracks", label: "Tracks", icon: Music },
+    ];
+    if (featureConfig.insightsRadio) {
+      moreCandidates.push(
+        { id: "stats", label: "Stats", icon: BarChart3 },
+        { id: "radio", label: "Internet Radio", icon: Radio }
+      );
+    }
+    if (hasCompanionFeatures && featureConfig.socialLive) {
+      moreCandidates.push({ id: "connect", label: "Link & Rooms", icon: Cast });
+    }
+    if (picardPluginEnabled && featureConfig.libraryTools) {
       const slotLabel =
         gamifyPluginRegistry
           .getUiSlots("sidebar-nav")
           .find((s) => s.pluginId === PICARD_TAGGER_PLUGIN_ID || s.navTabId === "tagger")?.label ??
         "Tag Studio";
-      extra.push({ id: "tagger", label: slotLabel, icon: Tag });
+      moreCandidates.push({ id: "tagger", label: slotLabel, icon: Tag });
     }
     for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
-      extra.push({
-        id: `plugin:${p.id}`,
-        label: p.uiView?.navLabel ?? p.name,
-        icon: Plug,
-      });
+      if (isPluginVisibleInExperience(p, featureConfig)) {
+        moreCandidates.push({
+          id: `plugin:${p.id}`,
+          label: p.uiView?.navLabel ?? p.name,
+          icon: Plug,
+        });
+      }
     }
-    if (extra.length === 0) return base;
-    const connectIdx = base.findIndex((item) => item.id === "connect");
-    if (connectIdx >= 0) {
-      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx)];
+
+    const pinned: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
+    const remainingMore: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
+    for (const item of moreCandidates) {
+      if (pinnedSet.has(item.id as MoreNavPinId)) {
+        pinned.push(item);
+      } else {
+        remainingMore.push(item);
+      }
     }
-    return [...base, ...extra];
-  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot]);
+    return {
+      primaryNavItems: sortItemsByNavOrder([...core, ...pinned], featureConfig.libraryNavOrder),
+      moreNavItems: sortItemsByNavOrder(remainingMore, featureConfig.moreNavOrder),
+    };
+  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot, featureConfig]);
+
+  const [dragNavItem, setDragNavItem] = useState<{ section: "library" | "more"; id: string } | null>(
+    null
+  );
+  const [dragOverNavId, setDragOverNavId] = useState<string | null>(null);
+
+  const handleNavDrop = (section: "library" | "more", targetId: string) => {
+    if (!dragNavItem || dragNavItem.section !== section || dragNavItem.id === targetId) {
+      setDragNavItem(null);
+      setDragOverNavId(null);
+      return;
+    }
+    const list = section === "library" ? primaryNavItems : moreNavItems;
+    const ids = list.map((item) => item.id);
+    const fromIdx = ids.indexOf(dragNavItem.id as NavTab);
+    const toIdx = ids.indexOf(targetId as NavTab);
+    if (fromIdx < 0 || toIdx < 0) {
+      setDragNavItem(null);
+      setDragOverNavId(null);
+      return;
+    }
+    const reordered = [...ids];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
+    const updated = setSidebarNavOrder(section, reordered);
+    pushSidebarOrderToServer(updated.libraryNavOrder, updated.moreNavOrder);
+    setDragNavItem(null);
+    setDragOverNavId(null);
+  };
+
+  const showMoreList = moreExpanded;
   const setServerModalOpen = useEmifyStore((s) => s.setServerModalOpen);
   const setSettingsModalOpen = useEmifyStore((s) => s.setSettingsModalOpen);
   const logout = useEmifyStore((s) => s.logout);
@@ -342,7 +603,11 @@ export function SidebarNav() {
         </>
       )}
       <aside
-        className={`flex min-h-0 flex-col overflow-hidden border-r border-white/[0.06] bg-[#0c0d15]/92 backdrop-blur-2xl transition-[width] duration-200 ${
+        className={`emify-shell-chrome emify-shell-left flex min-h-0 flex-col overflow-hidden transition-[width] duration-200 ${
+          isFullBleedBackdrop
+            ? ""
+            : "border-r border-white/[0.06] bg-[#0c0d15]/92 backdrop-blur-2xl"
+        } ${
           isOverlayExpanded
             ? "fixed left-0 top-0 bottom-[76px] z-40 w-[232px] shadow-2xl shadow-black/80"
             : isMediumViewport
@@ -354,7 +619,7 @@ export function SidebarNav() {
       {currentTrack?.coverArtUrl && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
+          className="emify-panel-album-tint pointer-events-none absolute inset-0 -z-10 overflow-hidden"
           style={{
             maskImage: "linear-gradient(to top, black 0%, black 35%, transparent 85%)",
             WebkitMaskImage: "linear-gradient(to top, black 0%, black 35%, transparent 85%)",
@@ -640,16 +905,37 @@ export function SidebarNav() {
         )}
       </div>
 
-      {/* Scrollable Library + Collapsible Playlists Dropdown */}
-      <div className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {/* Library Nav */}
-        <div className="space-y-0.5">
+      {/* Scrollable Home + Core Nav + Collapsible More + Collapsible Playlists */}
+      <div className="flex-1 space-y-3.5 overflow-y-auto px-2.5 py-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {/* Standalone Home */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setActiveTab("home")}
+            title="Home"
+            className={`ui-pressable flex h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13px] font-medium ${
+              activeTab === "home"
+                ? "bg-white/[0.09] text-white ring-1 ring-white/[0.11] backdrop-blur-md"
+                : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+            } ${sidebarCollapsed ? "justify-center px-0" : ""}`}
+          >
+            <Home
+              className={`h-4 w-4 shrink-0 ${
+                activeTab === "home" ? "text-violet-400" : "text-zinc-400"
+              }`}
+            />
+            {!sidebarCollapsed && <span className="truncate">Home</span>}
+          </button>
+        </div>
+
+        {/* Core Must-Have Navigation (Discover, Favorites, Albums, Artists, Playlists + Pinned) */}
+        <div className="space-y-0.5 border-t border-white/[0.06] pt-3">
           {!sidebarCollapsed && (
             <div className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
               Library
             </div>
           )}
-          {visibleLibraryItems.map(({ id, label, icon: Icon }) => {
+          {primaryNavItems.map(({ id, label, icon: Icon }) => {
             const active =
               activeTab === id ||
               (id === "playlists" && activeTab === "playlist_detail") ||
@@ -661,13 +947,39 @@ export function SidebarNav() {
               <button
                 key={id}
                 type="button"
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.effectAllowed = "move";
+                  setDragNavItem({ section: "library", id });
+                }}
+                onDragOver={(e) => {
+                  if (dragNavItem?.section === "library" && dragNavItem.id !== id) {
+                    e.preventDefault();
+                    setDragOverNavId(id);
+                  }
+                }}
+                onDragLeave={() => {
+                  if (dragOverNavId === id) setDragOverNavId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  handleNavDrop("library", id);
+                }}
+                onDragEnd={() => {
+                  setDragNavItem(null);
+                  setDragOverNavId(null);
+                }}
                 onClick={() => setActiveTab(id)}
-                title={label}
-                className={`flex h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13px] font-medium transition ${
+                title={`${label} (drag to reorder)`}
+                className={`ui-pressable flex h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13px] font-medium ${
                   active
                     ? "bg-white/[0.09] text-white ring-1 ring-white/[0.11] backdrop-blur-md"
                     : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-                } ${sidebarCollapsed ? "justify-center px-0" : ""}`}
+                } ${sidebarCollapsed ? "justify-center px-0" : ""} ${
+                  dragOverNavId === id && dragNavItem?.section === "library"
+                    ? "ring-2 ring-violet-400/70"
+                    : ""
+                }`}
               >
                 <Icon className={`h-4 w-4 shrink-0 ${active ? "text-violet-400" : "text-zinc-400"}`} />
                 {!sidebarCollapsed && <span className="truncate">{label}</span>}
@@ -683,6 +995,108 @@ export function SidebarNav() {
             );
           })}
         </div>
+
+        {/* Collapsible "More" Dropdown (Expanded) OR Photoshop-Style Flyout Popout (Collapsed) */}
+        {moreNavItems.length > 0 && (
+          <div className="space-y-0.5 border-t border-white/[0.06] pt-3" data-testid="sidebar-more-section">
+            {sidebarCollapsed ? (
+              <RailMoreFlyoutButton
+                items={moreNavItems}
+                activeTab={activeTab}
+                onSelect={(id) => setActiveTab(id)}
+                jamSessionActive={Boolean(jamSession)}
+                wsConnected={wsStatus === "connected"}
+                testId="sidebar-more-flyout-btn"
+              />
+            ) : (
+              <>
+                <button
+                  type="button"
+                  data-testid="sidebar-more-toggle"
+                  onClick={toggleMoreExpanded}
+                  aria-expanded={showMoreList}
+                  className="ui-pressable mb-1 flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-wider text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-violet-400/50"
+                >
+                  {showMoreList ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                  )}
+                  <span className="truncate">More</span>
+                  <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-zinc-500">
+                    {moreNavItems.length}
+                  </span>
+                  {!showMoreList && (Boolean(jamSession) || wsStatus === "connected") && (
+                    <span
+                      aria-hidden="true"
+                      className={`ml-auto h-2 w-2 shrink-0 rounded-full ${
+                        jamSession ? "animate-pulse bg-violet-400" : "bg-emerald-400"
+                      }`}
+                    />
+                  )}
+                </button>
+                {showMoreList &&
+                  moreNavItems.map(({ id, label, icon: Icon }) => {
+                    const active = activeTab === id;
+                    const showJamDot = id === "connect" && Boolean(jamSession);
+                    const showWsDot = id === "connect" && !jamSession && wsStatus === "connected";
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.effectAllowed = "move";
+                          setDragNavItem({ section: "more", id });
+                        }}
+                        onDragOver={(e) => {
+                          if (dragNavItem?.section === "more" && dragNavItem.id !== id) {
+                            e.preventDefault();
+                            setDragOverNavId(id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverNavId === id) setDragOverNavId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          handleNavDrop("more", id);
+                        }}
+                        onDragEnd={() => {
+                          setDragNavItem(null);
+                          setDragOverNavId(null);
+                        }}
+                        onClick={() => setActiveTab(id)}
+                        title={`${label} (drag to reorder)`}
+                        className={`ui-pressable flex h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13px] font-medium ${
+                          active
+                            ? "bg-white/[0.09] text-white ring-1 ring-white/[0.11] backdrop-blur-md"
+                            : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                        } ${
+                          dragOverNavId === id && dragNavItem?.section === "more"
+                            ? "ring-2 ring-violet-400/70"
+                            : ""
+                        }`}
+                      >
+                        <Icon
+                          className={`h-4 w-4 shrink-0 ${active ? "text-violet-400" : "text-zinc-400"}`}
+                        />
+                        <span className="truncate">{label}</span>
+                        {(showJamDot || showWsDot) && (
+                          <span
+                            aria-hidden="true"
+                            className={`ml-auto h-2 w-2 shrink-0 rounded-full ${
+                              showJamDot ? "animate-pulse bg-violet-400" : "bg-emerald-400"
+                            }`}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+              </>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Playlists Dropdown (Local-First Account-Synced) */}
         {!sidebarCollapsed && (
@@ -970,36 +1384,76 @@ export function LandscapeIconRail({ onOpenSearch }: { onOpenSearch?: () => void 
     companionConnected ||
     sessionStatus === "demo" ||
     Boolean(jamSession);
-  const railItems = useMemo(() => {
-    const base = hasCompanionFeatures
-      ? LIBRARY_ITEMS
-      : LIBRARY_ITEMS.filter((item) => item.id !== "connect");
-    const extra: Array<{ id: NavTab; label: string; icon: typeof Home }> = [];
+  const featureConfig = useFeatureConfig();
+  const { primaryRailItems, moreRailItems } = useMemo(() => {
+    const pinnedSet = new Set<string>(featureConfig.pinnedMoreNavIds);
+    const core: NavItemDef[] = [{ id: "home", label: "Home", icon: Home }];
     if (!IS_GAMIFY_LITE) {
-      extra.push({ id: "ingest", label: "Discover", icon: Compass });
+      core.push({ id: "ingest", label: "Discover", icon: Compass });
     }
-    if (picardPluginEnabled) {
+    core.push(
+      { id: "favorites", label: "Favorites", icon: Heart },
+      { id: "albums", label: "Albums", icon: Disc3 },
+      { id: "artists", label: "Artists", icon: Mic2 },
+      { id: "playlists", label: "Playlists", icon: ListMusic }
+    );
+
+    const moreCandidates: NavItemDef[] = [{ id: "tracks", label: "Tracks", icon: Music }];
+    if (featureConfig.insightsRadio) {
+      moreCandidates.push(
+        { id: "stats", label: "Stats", icon: BarChart3 },
+        { id: "radio", label: "Internet Radio", icon: Radio }
+      );
+    }
+    if (hasCompanionFeatures && featureConfig.socialLive) {
+      moreCandidates.push({ id: "connect", label: "Link & Rooms", icon: Cast });
+    }
+    if (picardPluginEnabled && featureConfig.libraryTools) {
       const slotLabel =
         gamifyPluginRegistry
           .getUiSlots("sidebar-nav")
           .find((s) => s.pluginId === PICARD_TAGGER_PLUGIN_ID || s.navTabId === "tagger")?.label ??
         "Tag Studio";
-      extra.push({ id: "tagger", label: slotLabel, icon: Tag });
+      moreCandidates.push({ id: "tagger", label: slotLabel, icon: Tag });
     }
-    for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
-      extra.push({
-        id: `plugin:${p.id}`,
-        label: p.uiView?.navLabel ?? p.name,
-        icon: Plug,
-      });
+    if (featureConfig.libraryTools) {
+      for (const p of gamifyPluginRegistry.getEnabledUiViewPlugins()) {
+        moreCandidates.push({
+          id: `plugin:${p.id}`,
+          label: p.uiView?.navLabel ?? p.name,
+          icon: Plug,
+        });
+      }
     }
-    if (extra.length === 0) return base;
-    const connectIdx = base.findIndex((item) => item.id === "connect");
-    if (connectIdx >= 0) {
-      return [...base.slice(0, connectIdx), ...extra, ...base.slice(connectIdx)];
+
+    const pinned: NavItemDef[] = [];
+    const remaining: NavItemDef[] = [];
+    for (const item of moreCandidates) {
+      if (pinnedSet.has(item.id as MoreNavPinId)) pinned.push(item);
+      else remaining.push(item);
     }
-    return [...base, ...extra];
-  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot]);
+    return { primaryRailItems: [...core, ...pinned], moreRailItems: remaining };
+  }, [hasCompanionFeatures, picardPluginEnabled, pluginSnapshot, featureConfig]);
+
+  const railScrollRef = useRef<HTMLDivElement>(null);
+  const [railCanScrollUp, setRailCanScrollUp] = useState(false);
+  const [railCanScrollDown, setRailCanScrollDown] = useState(false);
+
+  const syncRailScrollHints = () => {
+    const el = railScrollRef.current;
+    if (!el) return;
+    setRailCanScrollUp(el.scrollTop > 4);
+    setRailCanScrollDown(el.scrollTop + el.clientHeight < el.scrollHeight - 4);
+  };
+
+  useEffect(() => {
+    syncRailScrollHints();
+    const el = railScrollRef.current;
+    if (!el) return;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncRailScrollHints) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [primaryRailItems.length, viewport.height]);
 
   if (viewport.posture === "foldable_unfolded") {
     return null;
@@ -1010,62 +1464,104 @@ export function LandscapeIconRail({ onOpenSearch }: { onOpenSearch?: () => void 
       aria-label="Primary navigation"
       className="landscape-phone-nav-rail flex h-dvh shrink-0 flex-col items-center justify-between border-r border-white/[0.07] bg-[#08090f]/95 py-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.5rem,env(safe-area-inset-left))] pr-1.5 backdrop-blur-2xl"
     >
-      <div className="flex flex-1 flex-col items-center gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {onOpenSearch && (
-          <button
-            type="button"
-            onClick={onOpenSearch}
-            aria-label="Search"
-            title="Search (/)"
-            className="mb-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
+      <div className="relative flex min-h-0 flex-1 flex-col items-center overflow-hidden">
+        {railCanScrollUp && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-5 items-start justify-center bg-gradient-to-b from-[#08090f] via-[#08090f]/80 to-transparent pt-0.5"
           >
-            <Search className="h-4 w-4" />
-          </button>
+            <ChevronUp className="h-3 w-3 text-violet-300/80" />
+          </div>
         )}
-
-        {railItems.map(({ id, label, icon: Icon }) => {
-          const active =
-          activeTab === id ||
-          (id === "albums" && activeTab === "album_detail") ||
-          (id === "playlists" && activeTab === "playlist_detail");
-          const showJamDot = id === "connect" && Boolean(jamSession);
-          const showWsDot = id === "connect" && !jamSession && wsStatus === "connected";
-          return (
+        <div
+          ref={railScrollRef}
+          onScroll={syncRailScrollHints}
+          className="flex flex-1 flex-col items-center gap-1 overflow-y-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {onOpenSearch && (
             <button
-              key={id}
               type="button"
-              onClick={() => setActiveTab(id)}
-              aria-label={label}
-              title={label}
-              className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition ${
-                active
-                  ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/40"
-                  : "text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
-              }`}
+              onClick={onOpenSearch}
+              aria-label="Search"
+              title="Search (/)"
+              className="ui-pressable mb-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-white"
             >
-              <Icon className="h-4 w-4" />
-              {(showJamDot || showWsDot) && (
-                <span
-                  aria-hidden="true"
-                  className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${
-                    showJamDot ? "animate-pulse bg-violet-400" : "bg-emerald-400"
-                  }`}
-                />
-              )}
+              <Search className="h-4 w-4" />
             </button>
-          );
-        })}
+          )}
+
+          {primaryRailItems.map(({ id, label, icon: Icon }) => {
+            const active =
+              activeTab === id ||
+              (id === "albums" && activeTab === "album_detail") ||
+              (id === "artists" && activeTab === "artist_detail") ||
+              (id === "playlists" && activeTab === "playlist_detail");
+            const showJamDot = id === "connect" && Boolean(jamSession);
+            const showWsDot = id === "connect" && !jamSession && wsStatus === "connected";
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                aria-label={label}
+                title={label}
+                className={`ui-pressable relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                  active
+                    ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/40"
+                    : "text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {(showJamDot || showWsDot) && (
+                  <span
+                    aria-hidden="true"
+                    className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${
+                      showJamDot ? "animate-pulse bg-violet-400" : "bg-emerald-400"
+                    }`}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {railCanScrollDown && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-5 items-end justify-center bg-gradient-to-t from-[#08090f] via-[#08090f]/80 to-transparent pb-0.5"
+          >
+            <ChevronDown className="h-3 w-3 text-violet-300/80" />
+          </div>
+        )}
       </div>
 
-      <button
-        type="button"
-        onClick={() => setSettingsModalOpen(true)}
-        aria-label="Settings"
-        title="Settings"
-        className="mt-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-zinc-400 transition hover:bg-white/[0.08] hover:text-zinc-100"
-      >
-        <Settings className="h-4 w-4" />
-      </button>
+      {/* Pinned Footer: More Flyout + Settings (always visible above bottom edge) */}
+      <div className="mt-1 flex shrink-0 flex-col items-center gap-1 border-t border-white/[0.07] pt-1.5">
+        {moreRailItems.length > 0 && (
+          <RailMoreFlyoutButton
+            items={moreRailItems}
+            activeTab={activeTab}
+            onSelect={(id) => setActiveTab(id)}
+            jamSessionActive={Boolean(jamSession)}
+            wsConnected={wsStatus === "connected"}
+            testId="landscape-rail-more-flyout-btn"
+            buttonClassName={`ui-pressable relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+              moreRailItems.some((i) => i.id === activeTab)
+                ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/40"
+                : "text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+            }`}
+          />
+        )}
+
+        <button
+          type="button"
+          onClick={() => setSettingsModalOpen(true)}
+          aria-label="Settings"
+          title="Settings"
+          className="ui-pressable flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+        >
+          <Settings className="h-4 w-4" />
+        </button>
+      </div>
     </nav>
   );
 }

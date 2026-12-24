@@ -253,32 +253,100 @@ export class CastManagerClient {
         },
       };
     }
+    const nativeBridge =
+      typeof window !== "undefined"
+        ? (
+            window as unknown as {
+              __EMIFY_NATIVE__?: {
+                castDiscovery?: {
+                  available?: boolean;
+                  scanLan?: () => Promise<CastScanResult>;
+                };
+              };
+            }
+          ).__EMIFY_NATIVE__
+        : undefined;
+
+    const localScanPromise: Promise<CastScanResult | null> =
+      nativeBridge?.castDiscovery?.available &&
+      typeof nativeBridge.castDiscovery.scanLan === "function"
+        ? nativeBridge.castDiscovery.scanLan().catch(() => null)
+        : Promise.resolve(null);
+
     if (!base) {
+      const localRes = await localScanPromise;
+      if (localRes) return localRes;
       throw new Error("Companion URL is not configured.");
     }
 
-    const res = await fetch(`${base}/api/v1/cast/scan`, {
-      method: "POST",
-      headers: companionAuthHeaders(config),
-    });
-    if (!res.ok) {
-      throw new Error(await parseCompanionHttpError(res));
-    }
+    const companionScanPromise: Promise<CastScanResult | null> = (async () => {
+      const res = await fetch(`${base}/api/v1/cast/scan`, {
+        method: "POST",
+        headers: companionAuthHeaders(config),
+      });
+      if (!res.ok) {
+        throw new Error(await parseCompanionHttpError(res));
+      }
 
-    const body = (await res.json()) as {
-      targets?: CastTarget[];
-      diagnostics?: CastDiagnostics;
-    };
-
-    if (Array.isArray(body?.targets)) {
-      return {
-        targets: body.targets,
-        diagnostics: body.diagnostics ?? null,
+      const body = (await res.json()) as {
+        targets?: CastTarget[];
+        diagnostics?: CastDiagnostics;
       };
+
+      if (Array.isArray(body?.targets)) {
+        return {
+          targets: body.targets,
+          diagnostics: body.diagnostics ?? null,
+        };
+      }
+
+      // Compatibility fallback for mocks returning `{ ok: true }` on /scan
+      return this.listTargets(base, config);
+    })();
+
+    const [companionRes, localRes] = await Promise.all([
+      companionScanPromise,
+      localScanPromise,
+    ]);
+
+    const merged = new Map<string, CastTarget>();
+    for (const t of companionRes?.targets ?? []) {
+      merged.set(`${t.protocol}:${t.host}:${t.port}`, t);
     }
 
-    // Compatibility fallback for mocks returning `{ ok: true }` on /scan
-    return this.listTargets(base, config);
+    // Any TV/speaker found on the local LAN that Companion missed (e.g., Docker bridge or remote LXC)
+    // is registered with Companion so cast control works immediately, and merged into the UI list.
+    for (const localTarget of localRes?.targets ?? []) {
+      const key = `${localTarget.protocol}:${localTarget.host}:${localTarget.port}`;
+      if (!merged.has(key)) {
+        try {
+          const registered = await this.addManualTarget(base, config, {
+            name: localTarget.name,
+            protocol: localTarget.protocol,
+            host: localTarget.host,
+            port: localTarget.port,
+            descriptionUrl: (localTarget as CastTarget & { descriptionUrl?: string }).descriptionUrl,
+          });
+          merged.set(key, registered);
+        } catch {
+          merged.set(key, localTarget);
+        }
+      }
+    }
+
+    const diagnostics =
+      merged.size > 0 && companionRes?.diagnostics?.dockerBridgeSuspected && localRes?.diagnostics
+        ? {
+            ...companionRes.diagnostics,
+            multicastAvailable: true,
+            message: `Local LAN scan discovered ${merged.size} Cast/DLNA device${merged.size === 1 ? "" : "s"} directly from this device.`,
+          }
+        : companionRes?.diagnostics ?? localRes?.diagnostics ?? null;
+
+    return {
+      targets: Array.from(merged.values()),
+      diagnostics,
+    };
   }
 
   async addManualTarget(

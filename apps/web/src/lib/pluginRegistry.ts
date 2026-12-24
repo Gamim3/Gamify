@@ -33,6 +33,47 @@ export type GamifyPluginPermission = "events" | "ui-slots" | "companion-proxy";
 export type GamifyPluginSource = "builtin" | "companion" | "local";
 export type GamifyPluginInstallState = "builtin" | "installed" | "available";
 export type GamifyPluginOrigin = "official" | "custom";
+export type GamifyPluginUiTier = "simple" | "normal" | "custom";
+
+export function normalizePluginUiTiers(raw: unknown): GamifyPluginUiTier[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: GamifyPluginUiTier[] = [];
+  for (const item of raw) {
+    if (
+      (item === "simple" || item === "normal" || item === "custom") &&
+      !out.includes(item)
+    ) {
+      out.push(item);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Gamify API v2 UI-tier visibility check:
+ * - Plugins with `uiTiers: ["simple", "normal", "custom"]` appear in all UI presets.
+ * - Plugins with `uiTiers: ["normal", "custom"]` (or omitted) appear in Normal & Custom, hidden in Simple.
+ * - Plugins with `uiTiers: ["custom"]` are Custom-only opt-in (must be explicitly enabled in Custom mode).
+ */
+export function isPluginVisibleInExperience(
+  manifest: Pick<GamifyPluginManifest, "id" | "uiTiers">,
+  featureConfig: { preset: GamifyPluginUiTier; customEnabledPluginIds?: string[] }
+): boolean {
+  const tiers: GamifyPluginUiTier[] =
+    manifest.uiTiers && manifest.uiTiers.length > 0 ? manifest.uiTiers : ["normal", "custom"];
+  if (featureConfig.preset === "simple") {
+    return tiers.includes("simple");
+  }
+  if (featureConfig.preset === "normal") {
+    return tiers.includes("normal");
+  }
+  // Custom mode
+  const isCustomOnly = tiers.length === 1 && tiers[0] === "custom";
+  if (isCustomOnly) {
+    return Boolean(featureConfig.customEnabledPluginIds?.includes(manifest.id));
+  }
+  return tiers.includes("custom") || tiers.includes("normal") || tiers.includes("simple");
+}
 
 export interface GamifyLyricsProvider {
   id: string;
@@ -204,6 +245,8 @@ export interface GamifyPluginManifest {
   actions?: GamifyPluginAction[];
   /** GamifyAPI v2 declarative full-page plugin view rendered generically (zero JS execution). */
   uiView?: GamifyPluginUiView;
+  /** GamifyAPI v2 UI experience tiers where this plugin may appear (default: ["normal", "custom"]). */
+  uiTiers?: GamifyPluginUiTier[];
   onActivate?: (api: GamifyPluginApi) => void;
   onDeactivate?: () => void;
 }
@@ -226,6 +269,7 @@ export interface CompanionPluginManifestResponse {
   settingsSchema?: GamifyPluginSettingField[];
   actions?: GamifyPluginAction[];
   uiView?: GamifyPluginUiView;
+  uiTiers?: GamifyPluginUiTier[];
 }
 
 export interface CompanionPluginCatalogItem {
@@ -992,6 +1036,7 @@ export class GamifyPluginRegistry {
         const settingsSchema = normalizeSettingsSchema(item.settingsSchema);
         const actions = normalizePluginActions(item.actions);
         const uiView = normalizeUiView(item.uiView);
+        const uiTiers = normalizePluginUiTiers(item.uiTiers);
 
         const existing = this.plugins.get(id);
         if (existing) {
@@ -1022,6 +1067,7 @@ export class GamifyPluginRegistry {
             settingsSchema: settingsSchema ?? existing.settingsSchema,
             actions: actions ?? existing.actions,
             uiView: uiView ?? existing.uiView,
+            uiTiers: uiTiers ?? existing.uiTiers,
           };
           this.plugins.set(id, updated);
           discovered.push(updated);
@@ -1068,6 +1114,7 @@ export class GamifyPluginRegistry {
         settingsSchema: manifest.settingsSchema ?? existing.settingsSchema,
         actions: manifest.actions ?? existing.actions,
         uiView: manifest.uiView ?? existing.uiView,
+        uiTiers: manifest.uiTiers ?? existing.uiTiers,
       };
       this.plugins.set(manifest.id, updated);
       this.notifySubscribers();

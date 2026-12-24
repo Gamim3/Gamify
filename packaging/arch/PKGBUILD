@@ -1,6 +1,6 @@
 # Maintainer: Gamify
 pkgname=gamify-bin
-pkgver=2.7.1
+pkgver=2.8.0
 pkgrel=1
 pkgdesc="Gamify — Modern Self-Hosted & Local Library Music Client (Electron + Native Rust Symphonia/cpal Audio)"
 arch=('x86_64')

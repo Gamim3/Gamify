@@ -40,9 +40,12 @@ import { PublicShareView } from "./components/PublicShareView";
 import { RightPane } from "./components/RightPane";
 import { ServerModal } from "./components/ServerModal";
 import { SettingsModal } from "./components/SettingsModal";
+import { ConfigureGamifyModal } from "./components/ConfigureGamifyModal";
 import { TrackInspectorModal } from "./components/TrackInspectorModal";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useViewportProfile } from "./hooks/useViewportProfile";
+import { markOnboardingCompleted, useFeatureConfig } from "./lib/featurePacks";
+import { getSyncedSort, getSyncedViewMode, syncUiLayoutPrefsWithServer } from "./lib/uiPrefsSync";
 import {
   computeAndroidCrossfadeSec,
   fetchAndroidAutoState,
@@ -762,6 +765,30 @@ export function App() {
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const featureConfig = useFeatureConfig();
+
+  useEffect(() => {
+    if (sessionStatus !== "authenticated") return;
+    void syncUiLayoutPrefsWithServer(serverConfig).then(() => {
+      const st = useEmifyStore.getState();
+      const syncedLibSort = getSyncedSort<string>("library", "");
+      if (syncedLibSort && syncedLibSort.includes(":")) {
+        const [field, direction] = syncedLibSort.split(":");
+        if (field && (direction === "asc" || direction === "desc")) {
+          st.setLibrarySort({
+            field: field as typeof st.librarySort.field,
+            direction,
+          });
+        }
+      }
+      (["tracks", "albums", "artists", "playlists"] as const).forEach((pageKey) => {
+        const syncedView = getSyncedViewMode(pageKey, "");
+        if (syncedView && syncedView !== st.pageLayouts[pageKey]) {
+          st.setPageLayout(pageKey, syncedView as never);
+        }
+      });
+    });
+  }, [sessionStatus, serverConfig]);
   const miniPlayerMode = useSyncExternalStore(
     subscribeDesktopShellState,
     () => getDesktopShellState().miniPlayerMode,
@@ -1508,7 +1535,7 @@ export function App() {
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           {viewport.width >= 740 && !isLandscapePhone && <SidebarNav />}
 
-          <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0b0c12]/30">
+          <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-transparent">
             <UpdateBanner />
             <IosInstallBanner />
             {/* Compact Mobile Header (hidden on landscape phones & unfolded foldables where the left Icon Rail handles navigation) */}
@@ -1666,6 +1693,13 @@ export function App() {
       <EqualizerModal />
       <ServerModal />
       <SettingsModal />
+      <ConfigureGamifyModal
+        open={!featureConfig.hasCompletedOnboarding && sessionStatus === "authenticated"}
+        isFirstBoot
+        onClose={() => {
+          markOnboardingCompleted();
+        }}
+      />
       <SettingsWave4Portal />
       <TrackInspectorModal />
       <ShareTrackModal />

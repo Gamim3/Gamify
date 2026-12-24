@@ -155,14 +155,14 @@ export function ContextualCutsShelf({
         <div
           ref={scrollerRef}
           data-testid="contextual-cuts-grid"
-          className="flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @2xl:grid @2xl:grid-cols-3 @2xl:overflow-visible @2xl:pb-0"
+          className="flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @xl:grid @xl:grid-cols-2 @xl:overflow-visible @xl:pb-0 @4xl:grid-cols-3"
         >
           {visibleCuts.map((cut) => {
             const expanded = expandedId === cut.id;
             const widthClass =
               visibleCuts.length === 1
                 ? "w-full"
-                : "w-[88%] max-w-[380px] @2xl:w-auto @2xl:max-w-none";
+                : "w-[85%] min-w-[270px] max-w-[360px] @xl:w-auto @xl:min-w-0 @xl:max-w-none";
 
             return (
               <div
@@ -174,16 +174,16 @@ export function ContextualCutsShelf({
                     : "border-white/[0.08] hover:border-violet-400/40"
                 }`}
               >
-                <div className="relative z-10 flex items-center gap-3.5 p-3.5">
+                <div className="relative z-10 flex flex-1 items-center gap-3 p-3.5">
                   <MixCollageArt
                     coverUrls={cut.coverUrls}
                     gradient={cut.accentGradient}
                   />
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 overflow-hidden">
                     {cut.contextBadge && (
                       <span
                         data-testid={`contextual-cut-badge-${cut.id}`}
-                        className="mb-1 inline-flex items-center rounded-full border border-violet-300/30 bg-violet-500/20 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-violet-100"
+                        className="mb-1 inline-flex max-w-full items-center truncate whitespace-nowrap rounded-full border border-violet-300/30 bg-violet-500/20 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-violet-100"
                       >
                         {cut.contextBadge}
                       </span>

@@ -1,6 +1,6 @@
 # Gamify — Complete Feature & Roadmap List
 
-> **Current Release:** `v2.7.1` (Full, Released) / `v1.0.0-lite` (Gamify Lite — Frozen Feature Set)  
+> **Current Release:** `v2.8.0` (Full) / `v1.0.0-lite` (Gamify Lite — Frozen Feature Set)  
 > **Distribution:** **Public Build** (clean open-source distribution — zero built-in media downloaders, direct local file upload, and local-only `GamifyAPI` plugin side-loading) · **Flavor Boundary:** All `v2.7.1` existing-system upgrades ship exclusively in **Gamify Full** (and `Gamify DJ+`); **Gamify Lite** remains strictly frozen at `v1.0.0-lite`.  
 > **Status Legend:** `Released` | `In Dev` | `Planned` | `Not Planned`
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Dices,
   GripVertical,
@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { audioEngine } from "../lib/audioEngine";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { loadBackdropPrefs, subscribeBackdropPrefs } from "../lib/themeManager";
 import {
   cycleLyricsSourceForTrack,
   LYRICS_SOURCE_LABELS,
@@ -89,6 +90,13 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
   const [queueActionsOpen, setQueueActionsOpen] = useState(false);
   const queueActionsRef = useRef<HTMLDivElement>(null);
   const setLyricsOffsetSec = useEmifyStore((s) => s.setLyricsOffsetSec);
+  const backdropMode = useSyncExternalStore(
+    subscribeBackdropPrefs,
+    loadBackdropPrefs,
+    loadBackdropPrefs
+  ).mode;
+  const isFullBleedBackdrop =
+    !IS_GAMIFY_LITE && backdropMode !== "off" && backdropMode !== "album-mesh";
 
   useEffect(() => {
     if (!queueActionsOpen) return;
@@ -438,7 +446,7 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
       {currentTrack?.coverArtUrl && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
+          className="emify-panel-album-tint pointer-events-none absolute inset-0 -z-10 overflow-hidden"
           style={{
             maskImage: "linear-gradient(to bottom, black 0%, black 45%, transparent 100%)",
             WebkitMaskImage: "linear-gradient(to bottom, black 0%, black 45%, transparent 100%)",
@@ -1309,7 +1317,13 @@ export function RightPane({ mobileSheet = false }: RightPaneProps) {
   }
 
   return (
-    <aside className="flex h-full min-h-0 w-[308px] shrink-0 flex-col overflow-hidden border-l border-white/[0.06] bg-[#0c0d15]/88 backdrop-blur-2xl xl:w-[320px] 2xl:w-[360px]">
+    <aside
+      className={`emify-shell-chrome emify-shell-right flex h-full min-h-0 w-[308px] shrink-0 flex-col overflow-hidden xl:w-[320px] 2xl:w-[360px] ${
+        isFullBleedBackdrop
+          ? ""
+          : "border-l border-white/[0.06] bg-[#0c0d15]/88 backdrop-blur-2xl"
+      }`}
+    >
       {paneContent}
       <ContextMenu state={ctxMenu} onClose={() => setCtxMenu(null)} />
     </aside>

@@ -8,6 +8,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  Film,
   HardDrive,
   Headphones,
   Keyboard,
@@ -29,6 +30,7 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  Sun,
   Tag,
   Trash2,
   Upload,
@@ -80,13 +82,42 @@ import {
 } from "../lib/androidSystemBridge";
 import {
   ACCENT_PALETTES,
+  THEME_PRESET_LIST,
+  getBackdropCapabilities,
+  getCustomThemeSwatches,
   loadAccentColor,
+  loadBackdropPrefs,
+  loadCustomAccent,
+  loadCustomTheme,
   loadThemeMode,
+  mixHex,
   setAccentColor,
+  setBackdropPrefs,
+  setCustomAccent,
+  setCustomTheme,
   setThemeMode,
+  subscribeBackdropPrefs,
+  type AnimatedBackdropMode,
+  type CustomAccentConfig,
+  type CustomThemeConfig,
   type GamifyAccentColor,
   type GamifyThemeMode,
 } from "../lib/themeManager";
+import {
+  applyExperiencePreset,
+  togglePinnedMoreNav,
+  useFeatureConfig,
+  type GamifyExperiencePreset,
+} from "../lib/featurePacks";
+import { ConfigureGamifyModal } from "./ConfigureGamifyModal";
+import { FullscreenBackdropControls } from "./FullscreenBackdropControls";
+import { SidebarReorderPanel } from "./SidebarReorderPanel";
+import {
+  isThemeSyncEnabled,
+  pullThemeBundleFromServer,
+  pushThemeBundleToServer,
+  setThemeSyncEnabled,
+} from "../lib/uiPrefsSync";
 import {
   clearCustomCss,
   CUSTOM_CSS_MAX_BYTES,
@@ -405,6 +436,18 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   const handleClose = propOnClose ?? (() => setStoreOpen(false));
   const [materialYouEnabled, setMaterialYouEnabled] = useState(() => isMaterialYouThemeEnabled());
   const [themeMode, setThemeModeState] = useState<GamifyThemeMode>(() => loadThemeMode());
+  const [customTheme, setCustomThemeState] = useState<CustomThemeConfig>(() => loadCustomTheme());
+  const [customAccent, setCustomAccentState] = useState<CustomAccentConfig>(() => loadCustomAccent());
+  const [themeSyncOn, setThemeSyncOn] = useState<boolean>(() => isThemeSyncEnabled());
+  const [themeSyncBusy, setThemeSyncBusy] = useState(false);
+  const backdropPrefs = useSyncExternalStore(
+    subscribeBackdropPrefs,
+    loadBackdropPrefs,
+    loadBackdropPrefs
+  );
+  const backdropFileInputRef = useRef<HTMLInputElement>(null);
+  const featureConfig = useFeatureConfig();
+  const [configureOpen, setConfigureOpen] = useState(false);
   const [accentColor, setAccentColorState] = useState<GamifyAccentColor>(() => loadAccentColor());
   const [customCssDraft, setCustomCssDraft] = useState<string>(() => loadCustomCss());
   const [appliedCustomCss, setAppliedCustomCss] = useState<string>(() => loadCustomCss());
@@ -1497,42 +1540,81 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                 title="Theme, Accent & Layout"
               />
 
-              {/* Visual Theme Mode Cards */}
-              <div>
-                <div className="mb-2 text-xs font-semibold text-zinc-300">Theme Mode</div>
-                <div className="grid grid-cols-3 gap-2.5">
+              {/* Experience Preset & Configure Gamify (Simple / Normal / Custom) */}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-zinc-200">
+                      Experience Preset &amp; Navigation
+                    </div>
+                    <div className="text-[11px] text-zinc-400">
+                      Switch between Simple, Normal, or Custom metadata &amp; feature visibility.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="settings-open-configure-gamify"
+                    onClick={() => setConfigureOpen(true)}
+                    className="ui-pressable rounded-full border border-violet-400/40 bg-violet-500/20 px-3 py-1 text-[11px] font-semibold text-violet-100 hover:bg-violet-500/30"
+                  >
+                    Configure Gamify…
+                  </button>
+                </div>
+                <div className="mt-2.5 grid grid-cols-3 gap-2">
                   {(
                     [
-                      {
-                        id: "dark",
-                        label: "Dark Glass",
-                        previewBg: "bg-[#111320]",
-                        previewCard: "bg-white/10",
-                        previewBar: "bg-violet-400/70",
-                      },
-                      {
-                        id: "oled",
-                        label: "OLED Black",
-                        previewBg: "bg-black",
-                        previewCard: "bg-white/[0.08] border border-white/15",
-                        previewBar: "bg-violet-400",
-                      },
-                      {
-                        id: "light",
-                        label: "Light",
-                        previewBg: "bg-[#f1f5f9]",
-                        previewCard: "bg-white border border-slate-200",
-                        previewBar: "bg-violet-500",
-                      },
-                    ] as Array<{
-                      id: GamifyThemeMode;
-                      label: string;
-                      previewBg: string;
-                      previewCard: string;
-                      previewBar: string;
-                    }>
-                  ).map((opt) => {
+                      { id: "simple", label: "Simple" },
+                      { id: "normal", label: "Normal" },
+                      { id: "custom", label: "Custom" },
+                    ] as Array<{ id: GamifyExperiencePreset; label: string }>
+                  ).map((p) => {
+                    const active = featureConfig.preset === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          if (p.id === "custom") {
+                            applyExperiencePreset("custom", true);
+                            setConfigureOpen(true);
+                          } else {
+                            applyExperiencePreset(p.id, true);
+                          }
+                        }}
+                        className={`ui-pressable rounded-lg border px-2.5 py-1.5 text-xs font-semibold ${
+                          active
+                            ? "border-violet-400/60 bg-violet-500/20 text-white"
+                            : "border-white/[0.08] bg-white/[0.02] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5 text-[11px] text-zinc-300">
+                  <span>Pin &ldquo;Tracks&rdquo; above the &ldquo;More&rdquo; dropdown in sidebar</span>
+                  <input
+                    type="checkbox"
+                    checked={featureConfig.pinnedMoreNavIds.includes("tracks")}
+                    onChange={() => togglePinnedMoreNav("tracks")}
+                    className="h-3.5 w-3.5 accent-violet-500"
+                  />
+                </label>
+                <ConfigureGamifyModal
+                  open={configureOpen}
+                  onClose={() => setConfigureOpen(false)}
+                />
+              </div>
+
+              {/* Visual Theme Mode Cards (8 Curated Themes) */}
+              <div>
+                <div className="mb-2 text-xs font-semibold text-zinc-300">Theme Mode</div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {THEME_PRESET_LIST.map((opt) => {
                     const active = themeMode === opt.id;
+                    const [bgHex, cardHex, accentHex] =
+                      opt.id === "custom" ? getCustomThemeSwatches(customTheme) : opt.swatches;
                     return (
                       <button
                         key={opt.id}
@@ -1540,44 +1622,169 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                         onClick={() => {
                           setThemeMode(opt.id);
                           setThemeModeState(opt.id);
+                          if (opt.id === "custom") {
+                            const syncedAccent = setCustomAccent({
+                              primary: customTheme.accent,
+                              highlight: customTheme.highlight,
+                            });
+                            setCustomAccentState(syncedAccent);
+                            setAccentColor("custom");
+                            setAccentColorState("custom");
+                          } else if (opt.id !== "dark" && opt.id !== "oled" && opt.id !== "light") {
+                            setAccentColor(opt.defaultAccent);
+                            setAccentColorState(opt.defaultAccent);
+                          }
                         }}
                         aria-pressed={active}
-                        className={`group flex flex-col gap-2 rounded-2xl border p-2.5 text-left transition ${
+                        title={opt.description}
+                        className={`ui-pressable group flex flex-col gap-2 rounded-2xl border p-2 text-left transition ${
                           active
                             ? "border-violet-400/70 bg-violet-500/15 ring-1 ring-violet-400/40"
                             : "border-white/10 bg-white/[0.025] hover:border-violet-400/35 hover:bg-white/[0.05]"
                         }`}
                       >
                         <div
-                          className={`flex h-11 w-full flex-col justify-between rounded-xl p-2 ${opt.previewBg}`}
+                          className="flex h-10 w-full flex-col justify-between rounded-xl border border-white/10 p-1.5"
+                          style={{ backgroundColor: bgHex }}
                         >
                           <div className="flex items-center gap-1">
-                            <span className={`h-1.5 w-6 rounded-full ${opt.previewBar}`} />
-                            <span className="h-1.5 w-3 rounded-full bg-zinc-500/40" />
+                            <span
+                              className="h-1.5 w-6 rounded-full"
+                              style={{ backgroundColor: accentHex }}
+                            />
+                            <span
+                              className="h-1.5 w-3 rounded-full"
+                              style={{
+                                backgroundColor:
+                                  opt.id === "custom"
+                                    ? customTheme.highlight
+                                    : "rgba(113, 113, 122, 0.4)",
+                              }}
+                            />
                           </div>
-                          <div className={`h-3.5 w-full rounded-md ${opt.previewCard}`} />
+                          <div
+                            className="h-3 w-full rounded-md border border-white/10"
+                            style={{ backgroundColor: cardHex }}
+                          />
                         </div>
                         <div className="flex items-center justify-between gap-1 px-0.5">
                           <span
-                            className={`truncate text-xs font-semibold ${
+                            className={`truncate text-[11px] font-semibold ${
                               active ? "text-violet-200" : "text-zinc-200"
                             }`}
                           >
                             {opt.label}
                           </span>
-                          {active && <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
+                          {active && <Check className="h-3 w-3 shrink-0 text-violet-300" />}
                         </div>
                       </button>
                     );
                   })}
                 </div>
+
+                {themeMode === "custom" && (
+                  <div className="mt-2.5 space-y-3 rounded-xl border border-white/10 bg-white/[0.025] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-zinc-200">
+                        Custom Theme Palette
+                      </span>
+                      <div className="inline-flex rounded-lg border border-white/10 bg-black/25 p-0.5">
+                        {(["dark", "light"] as const).map((b) => (
+                          <button
+                            key={b}
+                            type="button"
+                            onClick={() => {
+                              const next = setCustomTheme({ base: b });
+                              setCustomThemeState(next);
+                            }}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-semibold capitalize transition ${
+                              customTheme.base === b
+                                ? "bg-violet-500/30 text-white"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            {b}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <label className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/20 px-2.5 py-2 text-xs">
+                        <span className="font-medium text-zinc-300">Accent Color</span>
+                        <span className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] uppercase text-zinc-400">
+                            {customTheme.accent}
+                          </span>
+                          <input
+                            type="color"
+                            aria-label="Custom theme accent color"
+                            value={customTheme.accent}
+                            onChange={(e) => {
+                              const next = setCustomTheme({ accent: e.target.value });
+                              setCustomThemeState(next);
+                              if (accentColor === "custom") {
+                                setCustomAccentState(setCustomAccent({ primary: next.accent }));
+                              }
+                            }}
+                            className="h-6 w-8 cursor-pointer rounded border border-white/15 bg-transparent p-0"
+                          />
+                        </span>
+                      </label>
+                      <label className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/20 px-2.5 py-2 text-xs">
+                        <span className="font-medium text-zinc-300">Highlight Color</span>
+                        <span className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] uppercase text-zinc-400">
+                            {customTheme.highlight}
+                          </span>
+                          <input
+                            type="color"
+                            aria-label="Custom theme highlight color"
+                            value={customTheme.highlight}
+                            onChange={(e) => {
+                              const next = setCustomTheme({ highlight: e.target.value });
+                              setCustomThemeState(next);
+                              if (accentColor === "custom") {
+                                setCustomAccentState(setCustomAccent({ highlight: next.highlight }));
+                              }
+                            }}
+                            className="h-6 w-8 cursor-pointer rounded border border-white/15 bg-transparent p-0"
+                          />
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                        Interpolated UI Tones
+                      </div>
+                      <div className="grid h-3.5 grid-cols-5 overflow-hidden rounded-full border border-white/10">
+                        {(() => {
+                          const [bg, surface] = getCustomThemeSwatches(customTheme);
+                          const stops = [
+                            bg,
+                            surface,
+                            mixHex(surface, customTheme.accent, 0.32),
+                            customTheme.accent,
+                            customTheme.highlight,
+                          ];
+                          return stops.map((hex, i) => (
+                            <span key={i} style={{ backgroundColor: hex }} title={hex} />
+                          ));
+                        })()}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Accent Color */}
               <div>
                 <div className="mb-2 text-xs font-semibold text-zinc-300">Accent Color</div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {(Object.keys(ACCENT_PALETTES) as GamifyAccentColor[]).map((key) => {
+                  {(
+                    Object.keys(ACCENT_PALETTES) as Array<Exclude<GamifyAccentColor, "custom">>
+                  ).map((key) => {
                     const p = ACCENT_PALETTES[key];
                     const active = accentColor === key;
                     return (
@@ -1604,7 +1811,504 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccentColor("custom");
+                      setAccentColorState("custom");
+                    }}
+                    aria-label="Accent Custom"
+                    aria-pressed={accentColor === "custom"}
+                    className={`inline-flex min-h-[38px] items-center gap-2 rounded-full border px-3 text-xs font-semibold transition ${
+                      accentColor === "custom"
+                        ? "border-violet-400/70 bg-violet-500/20 text-white"
+                        : "border-white/10 bg-white/[0.03] text-zinc-300 hover:border-violet-400/35 hover:bg-white/[0.08]"
+                    }`}
+                  >
+                    <span
+                      className="h-3.5 w-3.5 rounded-full ring-2 ring-white/25"
+                      style={{
+                        background: `linear-gradient(135deg, ${customAccent.primary}, ${customAccent.highlight})`,
+                      }}
+                    />
+                    <span>Custom</span>
+                  </button>
                 </div>
+
+                {accentColor === "custom" && (
+                  <div className="mt-2.5 space-y-2.5 rounded-xl border border-white/10 bg-white/[0.025] p-3">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <label className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/20 px-2.5 py-2 text-xs">
+                        <span className="font-medium text-zinc-300">Primary Accent</span>
+                        <span className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] uppercase text-zinc-400">
+                            {customAccent.primary}
+                          </span>
+                          <input
+                            type="color"
+                            aria-label="Custom accent primary color"
+                            value={customAccent.primary}
+                            onChange={(e) => {
+                              const next = setCustomAccent({ primary: e.target.value });
+                              setCustomAccentState(next);
+                            }}
+                            className="h-6 w-8 cursor-pointer rounded border border-white/15 bg-transparent p-0"
+                          />
+                        </span>
+                      </label>
+                      <label className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/20 px-2.5 py-2 text-xs">
+                        <span className="font-medium text-zinc-300">Highlight Tint</span>
+                        <span className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] uppercase text-zinc-400">
+                            {customAccent.highlight}
+                          </span>
+                          <input
+                            type="color"
+                            aria-label="Custom accent highlight color"
+                            value={customAccent.highlight}
+                            onChange={(e) => {
+                              const next = setCustomAccent({ highlight: e.target.value });
+                              setCustomAccentState(next);
+                            }}
+                            className="h-6 w-8 cursor-pointer rounded border border-white/15 bg-transparent p-0"
+                          />
+                        </span>
+                      </label>
+                    </div>
+                    <div className="grid h-2.5 grid-cols-5 overflow-hidden rounded-full border border-white/10">
+                      {[
+                        mixHex(customAccent.highlight, "#ffffff", 0.45),
+                        customAccent.highlight,
+                        mixHex(customAccent.primary, customAccent.highlight, 0.4),
+                        customAccent.primary,
+                        mixHex(customAccent.primary, "#000000", 0.35),
+                      ].map((hex, i) => (
+                        <span key={i} style={{ backgroundColor: hex }} title={hex} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Background */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-300">Background</span>
+                  {backdropPrefs.mode !== "off" && (
+                    <span className="inline-flex items-center gap-2 text-[11px] tabular-nums text-zinc-400">
+                      <span>Brightness {Math.round((backdropPrefs.brightness ?? 1) * 100)}%</span>
+                      <span>·</span>
+                      <span>Transparency {Math.round((1 - backdropPrefs.intensity) * 100)}%</span>
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {(
+                    [
+                      { id: "off", label: "Off", animated: false },
+                      { id: "album-mesh", label: "Album Mesh", animated: false },
+                      { id: "aurora", label: "Aurora", animated: true },
+                      { id: "album-aurora", label: "Album Aurora", animated: true },
+                      { id: "starfield", label: "Starfield", animated: true },
+                      { id: "starfield-mesh", label: "Starfield + Mesh", animated: true },
+                      { id: "wave-grid", label: "Wave Grid", animated: true },
+                      {
+                        id: "custom-media",
+                        label: "Custom Media",
+                        animated: backdropPrefs.customMediaKind === "video",
+                      },
+                    ] as Array<{ id: AnimatedBackdropMode; label: string; animated: boolean }>
+                  ).map((opt) => {
+                    const active = backdropPrefs.mode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setBackdropPrefs({ mode: opt.id })}
+                        className={`ui-pressable flex items-center justify-between gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                          active
+                            ? "border-violet-400/70 bg-violet-500/20 text-violet-100"
+                            : "border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]"
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate">{opt.label}</span>
+                          {opt.animated && (
+                            <span
+                              title="Animated background"
+                              aria-label="Animated"
+                              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-md ${
+                                active
+                                  ? "bg-violet-400/25 text-violet-200"
+                                  : "bg-white/[0.07] text-zinc-400"
+                              }`}
+                            >
+                              <Film className="h-2.5 w-2.5" />
+                            </span>
+                          )}
+                        </span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(() => {
+                  const caps = getBackdropCapabilities(backdropPrefs.mode);
+                  return (
+                    <div className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-white/[0.025] p-3 sm:grid-cols-3">
+                      <div
+                        className={`space-y-1.5 transition-opacity ${
+                          caps.brightness ? "" : "opacity-40"
+                        }`}
+                        title={
+                          caps.brightness
+                            ? undefined
+                            : "Brightness is not available for this background mode"
+                        }
+                      >
+                        <div className="flex items-center justify-between text-[11px] font-medium text-zinc-300">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Sun className="h-3 w-3 text-zinc-400" />
+                            Brightness
+                          </span>
+                          <span className="tabular-nums text-zinc-400">
+                            {caps.brightness
+                              ? `${Math.round((backdropPrefs.brightness ?? 1) * 100)}%`
+                              : "N/A"}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background brightness"
+                          disabled={!caps.brightness}
+                          min={30}
+                          max={180}
+                          step={5}
+                          value={Math.round((backdropPrefs.brightness ?? 1) * 100)}
+                          onChange={(e) =>
+                            setBackdropPrefs({ brightness: Number(e.target.value) / 100 })
+                          }
+                          className={`w-full accent-violet-500 ${
+                            caps.brightness ? "cursor-pointer" : "cursor-not-allowed grayscale"
+                          }`}
+                        />
+                      </div>
+                      <div
+                        className={`space-y-1.5 transition-opacity ${
+                          caps.transparency ? "" : "opacity-40"
+                        }`}
+                        title={
+                          caps.transparency
+                            ? undefined
+                            : "Transparency is not available for this background mode"
+                        }
+                      >
+                        <div className="flex items-center justify-between text-[11px] font-medium text-zinc-300">
+                          <span>Transparency</span>
+                          <span className="tabular-nums text-zinc-400">
+                            {caps.transparency
+                              ? `${Math.round((1 - backdropPrefs.intensity) * 100)}%`
+                              : "N/A"}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background transparency"
+                          disabled={!caps.transparency}
+                          min={0}
+                          max={85}
+                          step={5}
+                          value={Math.round((1 - backdropPrefs.intensity) * 100)}
+                          onChange={(e) =>
+                            setBackdropPrefs({ intensity: 1 - Number(e.target.value) / 100 })
+                          }
+                          className={`w-full accent-violet-500 ${
+                            caps.transparency ? "cursor-pointer" : "cursor-not-allowed grayscale"
+                          }`}
+                        />
+                      </div>
+                      <div
+                        className={`space-y-1.5 transition-opacity ${
+                          caps.blur ? "" : "opacity-40"
+                        }`}
+                        title={
+                          caps.blur
+                            ? undefined
+                            : "Glass Blur is not available for this background mode"
+                        }
+                      >
+                        <div className="flex items-center justify-between text-[11px] font-medium text-zinc-300">
+                          <span>Glass Blur</span>
+                          <span className="tabular-nums text-zinc-400">
+                            {caps.blur ? `${Math.round(backdropPrefs.blur ?? 0)}px` : "N/A"}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background glass blur"
+                          disabled={!caps.blur}
+                          min={0}
+                          max={40}
+                          step={2}
+                          value={Math.round(backdropPrefs.blur ?? 0)}
+                          onChange={(e) =>
+                            setBackdropPrefs({ blur: Number(e.target.value) })
+                          }
+                          className={`w-full accent-violet-500 ${
+                            caps.blur ? "cursor-pointer" : "cursor-not-allowed grayscale"
+                          }`}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {backdropPrefs.mode === "custom-media" && (
+                  <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.025] p-3">
+                    <input
+                      ref={backdropFileInputRef}
+                      type="file"
+                      accept="image/*,video/mp4,video/webm,video/quicktime,.gif,.mkv,.mov"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        e.target.value = "";
+                        if (file.size > 40 * 1024 * 1024) {
+                          notify("Background file must be 40 MB or smaller", {
+                            tone: "warning",
+                          });
+                          return;
+                        }
+                        const rawComp = (serverConfig.companionUrl ?? "").trim().replace(/\/+$/, "");
+                        const compBase =
+                          rawComp === "same-origin" && typeof window !== "undefined"
+                            ? window.location.origin
+                            : rawComp ||
+                              (typeof window !== "undefined" &&
+                              serverConfig.navidromeUrl?.trim().replace(/\/+$/, "") ===
+                                window.location.origin
+                                ? window.location.origin
+                                : "");
+
+                        if (compBase && companionConnected) {
+                          notify(
+                            `Uploading & optimizing "${file.name}" to 1080p web format…`,
+                            { tone: "default" }
+                          );
+                          try {
+                            const form = new FormData();
+                            form.append("file", file);
+                            const res = await fetch(`${compBase}/api/v1/preferences/backdrop-media`, {
+                              method: "POST",
+                              headers: companionAuthHeaders(serverConfig),
+                              body: form,
+                            });
+                            if (!res.ok) {
+                              const errTxt = (await res.text().catch(() => "")).trim();
+                              throw new Error(errTxt || `Upload failed (HTTP ${res.status})`);
+                            }
+                            const data = (await res.json()) as {
+                              url: string;
+                              kind: "image" | "video";
+                              originalBytes: number;
+                              optimizedBytes: number;
+                            };
+                            const resolvedUrl = data.url.startsWith("http")
+                              ? data.url
+                              : `${compBase}${data.url}`;
+                            setBackdropPrefs({
+                              customMediaUrl: resolvedUrl,
+                              customMediaKind: data.kind === "video" ? "video" : "image",
+                            });
+                            const origMb = (data.originalBytes / (1024 * 1024)).toFixed(1);
+                            const optMb = (data.optimizedBytes / (1024 * 1024)).toFixed(2);
+                            notify(
+                              `Optimized background (${origMb} MB → ${optMb} MB 1080p ${
+                                data.kind === "video" ? "MP4" : "WebP"
+                              })`,
+                              { tone: "success" }
+                            );
+                          } catch (err) {
+                            notify(
+                              err instanceof Error ? err.message : "Failed to optimize background",
+                              { tone: "warning" }
+                            );
+                          }
+                          return;
+                        }
+
+                        if (file.size > 4 * 1024 * 1024) {
+                          notify(
+                            "Connect Companion for 40 MB server-side 1080p optimization (offline local limit is 4 MB)",
+                            { tone: "warning" }
+                          );
+                          return;
+                        }
+                        const kind = file.type.startsWith("video/") ? "video" : "image";
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          if (typeof reader.result === "string") {
+                            setBackdropPrefs({
+                              customMediaUrl: reader.result,
+                              customMediaKind: kind,
+                            });
+                            notify(`Applied custom ${kind} background`, { tone: "success" });
+                          }
+                        };
+                        reader.readAsDataURL(file);
+                      }}
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="url"
+                        value={
+                          backdropPrefs.customMediaUrl.startsWith("data:")
+                            ? ""
+                            : backdropPrefs.customMediaUrl
+                        }
+                        onChange={(e) => {
+                          const url = e.target.value.trim();
+                          const isVid = /\.(mp4|webm)(\?|$)/i.test(url);
+                          setBackdropPrefs({
+                            customMediaUrl: url,
+                            customMediaKind: isVid ? "video" : "image",
+                          });
+                        }}
+                        placeholder="Paste image, GIF, or MP4/WebM URL…"
+                        className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => backdropFileInputRef.current?.click()}
+                        className="ui-pressable rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.12]"
+                      >
+                        Upload File
+                      </button>
+                      {backdropPrefs.customMediaUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setBackdropPrefs({ customMediaUrl: "" })}
+                          className="ui-pressable rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-zinc-400 hover:bg-rose-500/15 hover:text-rose-200"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Fullscreen Player Background */}
+              <div className="space-y-2.5 border-t border-white/10 pt-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-300">
+                    Fullscreen Player Background
+                  </span>
+                  <span className="text-[11px] text-zinc-500">
+                    Also in Now Playing top bar
+                  </span>
+                </div>
+                <FullscreenBackdropControls />
+              </div>
+
+              {/* Sync Theme Across Devices (Per-User Account on Companion) */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/10 bg-white/[0.025] px-3.5 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Sync Theme Across Devices
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    Saves your theme, custom colors, and backgrounds to your{" "}
+                    <strong className="text-zinc-200">{serverConfig.username || "account"}</strong>{" "}
+                    profile on the server.
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={themeSyncBusy || !companionConnected}
+                    onClick={async () => {
+                      setThemeSyncBusy(true);
+                      try {
+                        const res = await pushThemeBundleToServer(serverConfig);
+                        if (res.ok) {
+                          setThemeSyncEnabled(true);
+                          setThemeSyncOn(true);
+                          notify("Theme synced to your account across devices", {
+                            tone: "success",
+                          });
+                        } else {
+                          notify(res.error || "Failed to sync theme", { tone: "warning" });
+                        }
+                      } finally {
+                        setThemeSyncBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/40 bg-violet-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30 disabled:opacity-45"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${themeSyncBusy ? "animate-spin" : ""}`} />
+                    {themeSyncBusy ? "Syncing…" : "Save & Sync"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={themeSyncBusy || !companionConnected}
+                    onClick={async () => {
+                      setThemeSyncBusy(true);
+                      try {
+                        const res = await pullThemeBundleFromServer(serverConfig);
+                        if (res.ok && res.applied) {
+                          setThemeModeState(loadThemeMode());
+                          setAccentColorState(loadAccentColor());
+                          setCustomThemeState(loadCustomTheme());
+                          setCustomAccentState(loadCustomAccent());
+                          notify("Loaded synced theme from your account", { tone: "success" });
+                        } else if (res.ok) {
+                          notify("No saved theme found on server yet — click Save & Sync first", {
+                            tone: "default",
+                          });
+                        } else {
+                          notify(res.error || "Failed to load theme", { tone: "warning" });
+                        }
+                      } finally {
+                        setThemeSyncBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-[11px] font-semibold text-zinc-200 transition hover:bg-white/[0.12] disabled:opacity-45"
+                  >
+                    Load
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Auto-sync theme across devices"
+                    aria-checked={themeSyncOn}
+                    onClick={() => {
+                      const next = !themeSyncOn;
+                      setThemeSyncEnabled(next);
+                      setThemeSyncOn(next);
+                      if (next && companionConnected) {
+                        void pushThemeBundleToServer(serverConfig);
+                      }
+                    }}
+                    className={`relative h-5 w-9 shrink-0 rounded-full transition ${
+                      themeSyncOn ? "bg-violet-500" : "bg-white/15"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition ${
+                        themeSyncOn ? "left-[18px]" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* Sidebar Layout & Reordering (dynamic: includes pinned items & API v2 plugins) */}
+              <div className="border-t border-white/10 pt-4">
+                <SidebarReorderPanel />
               </div>
 
               {/* Row Density */}

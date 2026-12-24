@@ -6675,17 +6675,40 @@ export class DualDeckAudioEngine {
         return;
       }
 
-      // Zero Dead-Air Gate: hold outgoing deck at full 100% until incoming.play() resolves
-      // (or 1200ms watchdog elapses / outgoing has < 1.2s remaining).
-      if (!this.standbyCorsFailed && step === 0) {
-        const waitedMs = Date.now() - transitionStartedAt;
+      // Zero Dead-Air & Slow-Load Grace Gate:
+      // Never start ramping or prematurely skip while the incoming deck is still actively
+      // buffering a slow track (e.g. lossless FLAC over WAN). Hold outgoing at 100% until
+      // incoming.play() resolves AND has audio data (readyState >= 2), up to 12s grace.
+      const waitedMs = Date.now() - transitionStartedAt;
+      const incomingReady = incomingPlayResolved && incoming.readyState >= 2;
+      const incomingStillLoading =
+        !incomingReady && incoming.networkState !== 3 /* NETWORK_NO_SOURCE */;
+      if (!this.standbyCorsFailed && step === 0 && incomingStillLoading) {
         const outRemaining =
           Number.isFinite(outgoing.duration) && outgoing.duration > 0
             ? outgoing.duration - outgoing.currentTime
             : 10;
-        if (!incomingPlayResolved && waitedMs < 1200 && outRemaining > 1.2) {
+        if (waitedMs < 12_000 && outRemaining > 0.35) {
           return;
         }
+        // If outgoing reached its end while incoming is still buffering, pause outgoing
+        // cleanly and keep waiting up to 15s rather than skipping the slow-loading track.
+        if (waitedMs < 15_000) {
+          if (!outgoing.paused && outRemaining <= 0.35) {
+            outgoing.pause();
+          }
+          return;
+        }
+      }
+
+      // Guard final handoff: do not promote & fire onTrackEnded while incoming still has no data
+      if (
+        !this.standbyCorsFailed &&
+        step >= steps - 1 &&
+        incomingStillLoading &&
+        waitedMs < 15_000
+      ) {
+        return;
       }
 
       step++;

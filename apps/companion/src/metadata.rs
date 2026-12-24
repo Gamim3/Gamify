@@ -638,6 +638,14 @@ from mutagen.oggvorbis import OggVorbis
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TCON, TMOO, TBPM, TDRC, TXXX, APIC
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
+try:
+    from mutagen.wave import WAVE
+except Exception:
+    WAVE = ()
+try:
+    from mutagen.aiff import AIFF
+except Exception:
+    AIFF = ()
 
 COVER_NAMES = {
     "cover.jpg", "cover.jpeg", "cover.png",
@@ -697,7 +705,7 @@ if isinstance(audio, (OggOpus, OggVorbis, FLAC)):
         else:
             audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
     audio.save()
-elif isinstance(audio, MP3):
+elif isinstance(audio, (MP3, WAVE, AIFF)) or isinstance(getattr(audio, "tags", None), ID3):
     if audio.tags is None:
         audio.add_tags()
     tags = audio.tags
@@ -1193,7 +1201,7 @@ def apply_item(data):
     replace_aliases = {str(a).strip().lower() for a in (data.get("replaceAliases") or []) if str(a).strip()}
 
     if exact_restore:
-        if ext == "mp3":
+        if ext in ("mp3", "wav", "aiff", "aif", "dsf"):
             if audio.tags is None:
                 audio.add_tags()
             audio.tags.delall("TIT2")
@@ -1479,7 +1487,7 @@ def apply_item(data):
         bump_mtime(path)
         return os.path.dirname(path)
 
-    if ext == "mp3":
+    if ext in ("mp3", "wav", "aiff", "aif", "dsf"):
         if audio.tags is None:
             audio.add_tags()
         if title:
@@ -2209,7 +2217,7 @@ def read_one(path):
         return snap
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     tags = audio.tags
-    if ext == "mp3":
+    if ext in ("mp3", "wav", "aiff", "aif", "dsf"):
         def id3_text(frame):
             f = tags.get(frame)
             if f and getattr(f, "text", None):

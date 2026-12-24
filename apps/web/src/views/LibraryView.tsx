@@ -13,7 +13,6 @@ import {
   Database,
   Disc3,
   Download,
-  Filter,
   Folder,
   FolderLock,
   FolderOpen,
@@ -42,7 +41,8 @@ import { OfflineStatusControl } from "../components/OfflineStatusControl";
 import { PlayingEqBars } from "../components/PlayingEqBars";
 import {
   SUBPAGE_BTN_CLASS,
-  SUBPAGE_PRIMARY_BTN_CLASS,
+  SUBPAGE_ICON_BTN_CLASS,
+  SUBPAGE_PRIMARY_ICON_BTN_CLASS,
   SUBPAGE_SELECT_CLASS,
   SubpageToolbar,
 } from "../components/SubpageToolbar";
@@ -57,6 +57,7 @@ import {
   type TrackBookmark,
 } from "../lib/bookmarks";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { useFeatureConfig } from "../lib/featurePacks";
 import { getNativeBridge } from "../lib/nativeBridge";
 import {
   countActiveTrackFilters,
@@ -68,6 +69,8 @@ import {
   parsePowerSearchQuery,
   queryTracks,
   sortAlbums,
+  type TrackDurationFilter,
+  type TrackPlayStatusFilter,
   type TrackQueryFilters,
   type TrackSortCriterion,
   type TrackSortField,
@@ -341,7 +344,6 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
   const folderInputRef = useRef<HTMLInputElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
 
-  const [filtersOpen, setFiltersOpen] = useState(false);
   const viewport = useViewportProfile();
   const isCompactMobileList = viewport.width < 768;
   const [selectMode, setSelectMode] = useState(false);
@@ -349,6 +351,11 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
   const [columnsPopoverOpen, setColumnsPopoverOpen] = useState(false);
   const [codecFilter, setCodecFilter] = useState<string | null>(null);
   const [offlineOnly, setOfflineOnly] = useState(false);
+  const [durationFilter, setDurationFilter] = useState<TrackDurationFilter>("any");
+  const [playStatusFilter, setPlayStatusFilter] = useState<TrackPlayStatusFilter>("any");
+  const [camelotKeyFilter, setCamelotKeyFilter] = useState<string | null>(null);
+  const [hiResOnly, setHiResOnly] = useState(false);
+  const [replayGainOnly, setReplayGainOnly] = useState(false);
 
   useEffect(() => {
     if (typeof window !== "undefined" && window.__GAMIFY_PENDING_OFFLINE_FILTER__) {
@@ -622,8 +629,27 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
       offlineOnly,
       favoritesMode: mode === "favorites",
       offlineIds: offlineSet,
+      durationBucket: durationFilter,
+      playStatus: playStatusFilter,
+      camelotKey: camelotKeyFilter,
+      hiResOnly,
+      replayGainOnly,
     }),
-    [libraryFilters, sourceFilter, selectedGenre, deferredSearch, codecFilter, offlineOnly, mode, offlineSet]
+    [
+      libraryFilters,
+      sourceFilter,
+      selectedGenre,
+      deferredSearch,
+      codecFilter,
+      offlineOnly,
+      mode,
+      offlineSet,
+      durationFilter,
+      playStatusFilter,
+      camelotKeyFilter,
+      hiResOnly,
+      replayGainOnly,
+    ]
   );
 
   const sortCriteria: TrackSortCriterion[] = useMemo(
@@ -851,11 +877,15 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
   const endIndex = Math.min(filtered.length, startIndex + visibleCount);
   const virtualRows = filtered.slice(startIndex, endIndex);
 
+  const featureConfig = useFeatureConfig();
   const activeColumns = useMemo(() => {
     const set = new Set(visibleColumns);
     const w = viewport.width || 1280;
     return ALL_COLUMN_ORDER.filter((col) => {
       if (!set.has(col)) return false;
+      // Simple / Custom metadata trimming: hide technical codec/source/bpm columns when disabled
+      if (!featureConfig.showTechMetadata && (col === "codec" || col === "source")) return false;
+      if (!featureConfig.showSonicPills && col === "bpm") return false;
       // Responsive column pruning so rows stay crisp with zero overlap
       if (col === "codec" && w < 1180) return false;
       if (col === "album" && w < 960) return false;
@@ -863,7 +893,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
       if (col === "duration" && w < 660) return false;
       return true;
     }).map((col) => COLUMN_DEFS[col]);
-  }, [visibleColumns, viewport.width]);
+  }, [visibleColumns, viewport.width, featureConfig.showTechMetadata, featureConfig.showSonicPills]);
 
   const showDesktopCheckboxes = !cleanRowsDesktop || selectedIds.size > 0;
   const gridTemplateColumns = useMemo(
@@ -1118,40 +1148,21 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                 ? `${favoriteArtistsList.length} artists`
                 : `${filtered.length} tracks`
         }
-        statsStrip={
-          mode === "favorites" ? (
-            <>
-              <span>{filtered.length.toLocaleString()} Loved Tracks</span>
-              <span aria-hidden="true">·</span>
-              <span>{favoriteAlbumsList.length.toLocaleString()} Albums</span>
-              <span aria-hidden="true">·</span>
-              <span>{favoriteArtistsList.length.toLocaleString()} Artists</span>
-            </>
-          ) : mode === "albums" ? (
-            <span>{filteredAlbums.length.toLocaleString()} Albums</span>
-          ) : (
-            <>
-              <span>{filtered.length.toLocaleString()} Tracks</span>
-              {filtered.length > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{totalDurationLabel}</span>
-                </>
-              )}
-              {offlineStorageBytes > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>Offline: {formatBytes(offlineStorageBytes)}</span>
-                </>
-              )}
-              {localStorageBytes > 0 && getNativeBridge().platform !== "web" && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>Local: {formatBytes(localStorageBytes)}</span>
-                </>
-              )}
-            </>
-          )
+        metaPills={
+          mode === "favorites"
+            ? [
+                `${favoriteAlbumsList.length.toLocaleString()} albums`,
+                `${favoriteArtistsList.length.toLocaleString()} artists`,
+              ]
+            : mode === "albums"
+              ? []
+              : [
+                  ...(filtered.length > 0 ? [totalDurationLabel] : []),
+                  ...(offlineStorageBytes > 0 ? [`Offline ${formatBytes(offlineStorageBytes)}`] : []),
+                  ...(localStorageBytes > 0 && getNativeBridge().platform !== "web"
+                    ? [`Local ${formatBytes(localStorageBytes)}`]
+                    : []),
+                ]
         }
         subtitle={
           (localOnlyMode || liveSearching || liveActive) ? (
@@ -1183,10 +1194,11 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
               <button
                 type="button"
                 onClick={() => playTrack(filtered[0], filtered)}
-                className={SUBPAGE_PRIMARY_BTN_CLASS}
+                title={mode === "favorites" ? "Play All Favorites" : "Play Tracks"}
+                aria-label={mode === "favorites" ? "Play All" : "Play"}
+                className={SUBPAGE_PRIMARY_ICON_BTN_CLASS}
               >
-                <Play className="h-3.5 w-3.5 fill-current" />
-                <span>{mode === "favorites" ? "Play All" : "Play"}</span>
+                <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
               </button>
               <button
                 type="button"
@@ -1196,10 +1208,9 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                 }}
                 title={mode === "favorites" ? "Shuffle Favorites" : "Shuffle Tracks"}
                 aria-label={mode === "favorites" ? "Shuffle Favorites" : "Shuffle Tracks"}
-                className={SUBPAGE_BTN_CLASS}
+                className={SUBPAGE_ICON_BTN_CLASS}
               >
                 <Shuffle className="h-3.5 w-3.5" />
-                <span className="hidden @xl:inline">Shuffle</span>
               </button>
               <button
                 type="button"
@@ -1208,21 +1219,19 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                 }}
                 title="Start Endless Queue"
                 aria-label="Endless Queue"
-                className={SUBPAGE_BTN_CLASS}
+                className={SUBPAGE_ICON_BTN_CLASS}
               >
                 <InfinityIcon className="h-3.5 w-3.5 text-violet-300" />
-                <span>Endless Queue</span>
               </button>
               {mode === "favorites" && (
                 <button
                   type="button"
                   onClick={() => downloadTracksBatch(filtered)}
-                  title="Cache Favorites Offline"
+                  title="Download All Favorites Offline"
                   aria-label="Download All Favorites"
-                  className={SUBPAGE_BTN_CLASS}
+                  className={SUBPAGE_ICON_BTN_CLASS}
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span className="hidden @xl:inline">Download All</span>
                 </button>
               )}
             </>
@@ -1364,106 +1373,384 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
             )}
           </>
         }
-        filters={
-          <>
-            {mode === "albums" && (
-              <select
-                aria-label="Sort albums"
-                value={`${albumSortField}:${albumSortDir}`}
-                onChange={(e) => {
-                  const [f, d] = e.target.value.split(":") as [
-                    "name" | "artist" | "year" | "songCount",
-                    SortDirection,
-                  ];
-                  setAlbumSortField(f);
-                  setAlbumSortDir(d);
-                }}
-                className={SUBPAGE_SELECT_CLASS}
-              >
-                <option value="name:asc">Album A–Z</option>
-                <option value="name:desc">Album Z–A</option>
-                <option value="artist:asc">Artist A–Z</option>
-                <option value="year:desc">Year (Newest)</option>
-                <option value="year:asc">Year (Oldest)</option>
-                <option value="songCount:desc">Most Tracks</option>
-              </select>
-            )}
-            {mode !== "albums" && !(mode === "favorites" && favoritesTab !== "tracks") && (
-              <>
-                <select
-                  aria-label="Sort tracks"
-                  value={`${primarySortField}:${primarySortDir}`}
-                  onChange={(e) => {
-                    const [f, d] = e.target.value.split(":") as [TrackSortField, SortDirection];
-                    setPrimarySortField(f);
-                    setPrimarySortDir(d);
-                    setSecondarySorts([]);
-                    const storeField = SORT_FIELD_TO_STORE[f];
-                    if (storeField) setLibrarySort({ field: storeField, direction: d });
-                  }}
-                  className={SUBPAGE_SELECT_CLASS}
-                >
-                  <option value="title:asc">Title (A–Z)</option>
-                  <option value="artist:asc">Artist (A–Z)</option>
-                  <option value="album:asc">Album (A–Z)</option>
-                  <option value="dateAdded:desc">Recently Added</option>
-                  <option value="plays:desc">Most Played</option>
-                  <option value="rating:desc">Highest Rated</option>
-                  <option value="year:desc">Year (Newest)</option>
-                  <option value="duration:desc">Longest</option>
-                </select>
+        sortControl={
+          mode === "albums" ? (
+            <select
+              aria-label="Sort albums"
+              value={`${albumSortField}:${albumSortDir}`}
+              onChange={(e) => {
+                const [f, d] = e.target.value.split(":") as [
+                  "name" | "artist" | "year" | "songCount",
+                  SortDirection,
+                ];
+                setAlbumSortField(f);
+                setAlbumSortDir(d);
+              }}
+              className={SUBPAGE_SELECT_CLASS}
+            >
+              <option value="name:asc">Album A–Z</option>
+              <option value="name:desc">Album Z–A</option>
+              <option value="artist:asc">Artist A–Z</option>
+              <option value="year:desc">Year (Newest)</option>
+              <option value="year:asc">Year (Oldest)</option>
+              <option value="songCount:desc">Most Tracks</option>
+            </select>
+          ) : !(mode === "favorites" && favoritesTab !== "tracks") ? (
+            <select
+              aria-label="Sort tracks"
+              value={`${primarySortField}:${primarySortDir}`}
+              onChange={(e) => {
+                const [f, d] = e.target.value.split(":") as [TrackSortField, SortDirection];
+                setPrimarySortField(f);
+                setPrimarySortDir(d);
+                setSecondarySorts([]);
+                const storeField = SORT_FIELD_TO_STORE[f];
+                if (storeField) setLibrarySort({ field: storeField, direction: d });
+              }}
+              className={SUBPAGE_SELECT_CLASS}
+            >
+              <option value="title:asc">Title (A–Z)</option>
+              <option value="artist:asc">Artist (A–Z)</option>
+              <option value="album:asc">Album (A–Z)</option>
+              <option value="dateAdded:desc">Recently Added</option>
+              <option value="plays:desc">Most Played</option>
+              <option value="rating:desc">Highest Rated</option>
+              <option value="year:desc">Year (Newest)</option>
+              <option value="duration:desc">Longest</option>
+            </select>
+          ) : undefined
+        }
+        secondaryFiltersWide
+        activeSecondaryFilterCount={
+          mode !== "albums" && !(mode === "favorites" && favoritesTab !== "tracks")
+            ? activeFilterCount
+            : 0
+        }
+        secondaryFilters={
+          mode !== "albums" && !(mode === "favorites" && favoritesTab !== "tracks") ? (
+            <div className="space-y-3 text-left">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Genre
+                  </label>
+                  <select
+                    aria-label="Filter tracks by genre"
+                    value={selectedGenre ?? ""}
+                    onChange={(e) => setSelectedGenre(e.target.value || null)}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="" className="bg-[#12131e] text-zinc-100">All Genres</option>
+                    {(genres.length > 0 ? genres.map((g) => g.name) : availableGenres).map((g) => (
+                      <option key={g} value={g} className="bg-[#12131e] text-zinc-100">
+                        {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-                <select
-                  aria-label="Filter tracks by genre"
-                  value={selectedGenre ?? ""}
-                  onChange={(e) => setSelectedGenre(e.target.value || null)}
-                  className={`${SUBPAGE_SELECT_CLASS} hidden @2xl:block`}
-                >
-                  <option value="">All Genres</option>
-                  {(genres.length > 0 ? genres.map((g) => g.name) : availableGenres).map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Mood
+                  </label>
+                  <select
+                    aria-label="Filter by mood"
+                    value={libraryFilters.mood}
+                    onChange={(e) => setLibraryFilters({ mood: e.target.value as MoodFilter })}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    {MOOD_OPTIONS.map((m) => (
+                      <option key={m} value={m} className="bg-[#12131e] text-zinc-100">
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Codec
+                  </label>
+                  <select
+                    aria-label="Filter by codec"
+                    value={codecFilter ?? ""}
+                    onChange={(e) => setCodecFilter(e.target.value || null)}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="" className="bg-[#12131e] text-zinc-100">All Codecs</option>
+                    {availableCodecs.map((c) => (
+                      <option key={c} value={c} className="bg-[#12131e] text-zinc-100">
+                        {c.toUpperCase()}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Min Rating
+                  </label>
+                  <select
+                    aria-label="Filter by minimum rating"
+                    value={String(libraryFilters.minRating)}
+                    onChange={(e) => setLibraryFilters({ minRating: Number(e.target.value) })}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="0" className="bg-[#12131e] text-zinc-100">Any Rating</option>
+                    <option value="1" className="bg-[#12131e] text-zinc-100">1+ Stars</option>
+                    <option value="2" className="bg-[#12131e] text-zinc-100">2+ Stars</option>
+                    <option value="3" className="bg-[#12131e] text-zinc-100">3+ Stars</option>
+                    <option value="4" className="bg-[#12131e] text-zinc-100">4+ Stars</option>
+                    <option value="5" className="bg-[#12131e] text-zinc-100">5 Stars</option>
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Duration
+                  </label>
+                  <select
+                    aria-label="Filter by duration"
+                    value={durationFilter}
+                    onChange={(e) => setDurationFilter(e.target.value as TrackDurationFilter)}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="any">Any Length</option>
+                    <option value="short">Short (&lt; 2 min)</option>
+                    <option value="standard">Standard (2–5 min)</option>
+                    <option value="long">Long (5–10 min)</option>
+                    <option value="epic">Epic (10+ min)</option>
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Play Status
+                  </label>
+                  <select
+                    aria-label="Filter by play status"
+                    value={playStatusFilter}
+                    onChange={(e) => setPlayStatusFilter(e.target.value as TrackPlayStatusFilter)}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="any">Any Plays</option>
+                    <option value="unplayed">Unplayed (0)</option>
+                    <option value="played">Played (1+)</option>
+                    <option value="heavy">Heavy Rotation (10+)</option>
+                    <option value="recent30d">Added Last 30 Days</option>
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Musical Key
+                  </label>
+                  <select
+                    aria-label="Filter by musical key"
+                    value={camelotKeyFilter ?? ""}
+                    onChange={(e) => setCamelotKeyFilter(e.target.value || null)}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="">All Keys</option>
+                    {[
+                      "1A","2A","3A","4A","5A","6A","7A","8A","9A","10A","11A","12A",
+                      "1B","2B","3B","4B","5B","6B","7B","8B","9B","10B","11B","12B",
+                    ].map((k) => (
+                      <option key={k} value={k}>
+                        Camelot {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Source
+                  </label>
+                  <select
+                    aria-label="Filter by source"
+                    value={sourceFilter}
+                    onChange={(e) => setSourceFilter(e.target.value as "all" | TrackSource)}
+                    className="min-h-[34px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-[#151624] px-2.5 py-1 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60"
+                  >
+                    <option value="all">All Sources</option>
+                    <option value="navidrome">Server / Navidrome</option>
+                    <option value="downloaded">Downloaded</option>
+                    <option value="local_private">Local Files</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="min-w-0">
+                    <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      BPM Min
+                    </label>
+                    <input
+                      type="number"
+                      placeholder="60"
+                      value={libraryFilters.bpmMin ?? ""}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setLibraryFilters({
+                          bpmMin: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
+                        });
+                      }}
+                      className="min-h-[34px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-2 py-1 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624]"
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      BPM Max
+                    </label>
+                    <input
+                      type="number"
+                      placeholder="180"
+                      value={libraryFilters.bpmMax ?? ""}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setLibraryFilters({
+                          bpmMax: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
+                        });
+                      }}
+                      className="min-h-[34px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-2 py-1 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624]"
+                    />
+                  </div>
+                </div>
+
+                <div className="col-span-2 grid grid-cols-2 gap-1.5 sm:col-span-1">
+                  <div className="min-w-0">
+                    <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Year Min
+                    </label>
+                    <input
+                      type="number"
+                      placeholder="1990"
+                      value={libraryFilters.yearMin ?? ""}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setLibraryFilters({
+                          yearMin: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
+                        });
+                      }}
+                      className="min-h-[34px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-2 py-1 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624]"
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Year Max
+                    </label>
+                    <input
+                      type="number"
+                      placeholder="2026"
+                      value={libraryFilters.yearMax ?? ""}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setLibraryFilters({
+                          yearMax: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
+                        });
+                      }}
+                      className="min-h-[34px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-2 py-1 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLibraryFilters({ starredOnly: !libraryFilters.starredOnly })}
+                    className={`ui-pressable rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                      libraryFilters.starredOnly
+                        ? "border-violet-400/55 bg-violet-500/20 text-violet-100"
+                        : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                    }`}
+                  >
+                    Starred
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryFilters({ losslessOnly: !libraryFilters.losslessOnly })}
+                    className={`ui-pressable rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                      libraryFilters.losslessOnly
+                        ? "border-emerald-400/55 bg-emerald-500/20 text-emerald-100"
+                        : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                    }`}
+                  >
+                    Lossless
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHiResOnly((v) => !v)}
+                    className={`ui-pressable rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                      hiResOnly
+                        ? "border-amber-400/55 bg-amber-500/20 text-amber-100"
+                        : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                    }`}
+                  >
+                    Hi-Res 24-bit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOfflineOnly((v) => !v)}
+                    className={`ui-pressable rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                      offlineOnly
+                        ? "border-sky-400/55 bg-sky-500/20 text-sky-100"
+                        : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                    }`}
+                  >
+                    Offline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReplayGainOnly((v) => !v)}
+                    className={`ui-pressable rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                      replayGainOnly
+                        ? "border-fuchsia-400/55 bg-fuchsia-500/20 text-fuchsia-100"
+                        : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                    }`}
+                  >
+                    ReplayGain
+                  </button>
+                </div>
 
                 <button
                   type="button"
-                  onClick={() => setFiltersOpen((v) => !v)}
-                  aria-expanded={filtersOpen}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
-                    filtersOpen || activeFilterCount > 0
-                      ? "border-violet-500/50 bg-violet-500/15 text-violet-200"
-                      : "border-white/[0.09] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.09]"
-                  }`}
+                  onClick={() => {
+                    resetLibraryFilters();
+                    setCodecFilter(null);
+                    setOfflineOnly(false);
+                    setDurationFilter("any");
+                    setPlayStatusFilter("any");
+                    setCamelotKeyFilter(null);
+                    setHiResOnly(false);
+                    setReplayGainOnly(false);
+                  }}
+                  className="ui-pressable rounded-full border border-white/[0.09] bg-white/[0.05] px-2.5 py-1 text-[11px] font-semibold text-zinc-300 hover:bg-white/[0.12] hover:text-white"
                 >
-                  <Filter className="h-3.5 w-3.5" />
-                  <span>Filters</span>
-                  {activeFilterCount > 0 && (
-                    <span className="rounded-full bg-violet-500/35 px-1.5 text-[10px] font-bold text-white">
-                      {activeFilterCount}
-                    </span>
-                  )}
+                  Reset
                 </button>
+              </div>
+            </div>
+          ) : undefined
+        }
+        filters={
+          <>
+            {mode !== "albums" && !(mode === "favorites" && favoritesTab !== "tracks") && (
+              <>
 
-                {trackDisplayMode === "table" && isCompactMobileList && (
+                {trackDisplayMode === "table" && isCompactMobileList && selectMode && (
                   <button
                     type="button"
                     onClick={() => {
-                      setSelectMode((v) => {
-                        if (v) setSelectedIds(new Set());
-                        return !v;
-                      });
+                      setSelectMode(false);
+                      setSelectedIds(new Set());
                     }}
-                    title={selectMode ? "Exit multi-select" : "Select multiple tracks"}
-                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
-                      selectMode
-                        ? "border-violet-500/50 bg-violet-500/15 text-violet-200"
-                        : "border-white/[0.09] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.09]"
-                    }`}
+                    title="Exit multi-select"
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-violet-500/50 bg-violet-500/15 px-2.5 text-xs font-medium text-violet-200 transition"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    <span>{selectMode ? "Done" : "Select"}</span>
+                    <span>Done</span>
                   </button>
                 )}
 
@@ -1592,205 +1879,6 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
             </div>
           </div>
         )}
-
-      {/* Collapsible Advanced Filters */}
-      {mode !== "albums" && filtersOpen && (
-        <div className="space-y-3.5 rounded-2xl border border-white/[0.09] bg-[#10111a]/92 p-4 shadow-xl shadow-black/50 backdrop-blur-2xl">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="min-w-0">
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Genre
-              </label>
-              <select
-                value={selectedGenre ?? ""}
-                onChange={(e) => setSelectedGenre(e.target.value || null)}
-                className="min-h-[40px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              >
-                <option value="" className="bg-[#12131e] text-zinc-100">All Genres</option>
-                {availableGenres.map((g) => (
-                  <option key={g} value={g} className="bg-[#12131e] text-zinc-100">
-                    {g}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="min-w-0">
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Mood
-              </label>
-              <select
-                value={libraryFilters.mood}
-                onChange={(e) => setLibraryFilters({ mood: e.target.value as MoodFilter })}
-                className="min-h-[40px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              >
-                {MOOD_OPTIONS.map((m) => (
-                  <option key={m} value={m} className="bg-[#12131e] text-zinc-100">
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="min-w-0">
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Codec
-              </label>
-              <select
-                value={codecFilter ?? ""}
-                onChange={(e) => setCodecFilter(e.target.value || null)}
-                className="min-h-[40px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              >
-                <option value="" className="bg-[#12131e] text-zinc-100">All Codecs</option>
-                {availableCodecs.map((c) => (
-                  <option key={c} value={c} className="bg-[#12131e] text-zinc-100">
-                    {c.toUpperCase()}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="min-w-0">
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Minimum Rating
-              </label>
-              <select
-                value={String(libraryFilters.minRating)}
-                onChange={(e) => setLibraryFilters({ minRating: Number(e.target.value) })}
-                className="min-h-[40px] w-full min-w-0 max-w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-100 outline-none transition hover:border-white/[0.16] focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              >
-                <option value="0" className="bg-[#12131e] text-zinc-100">Any Rating</option>
-                <option value="1" className="bg-[#12131e] text-zinc-100">1+ Stars</option>
-                <option value="2" className="bg-[#12131e] text-zinc-100">2+ Stars</option>
-                <option value="3" className="bg-[#12131e] text-zinc-100">3+ Stars</option>
-                <option value="4" className="bg-[#12131e] text-zinc-100">4+ Stars</option>
-                <option value="5" className="bg-[#12131e] text-zinc-100">5 Stars</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div>
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                BPM Min
-              </label>
-              <input
-                type="number"
-                placeholder="60"
-                value={libraryFilters.bpmMin ?? ""}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  setLibraryFilters({
-                    bpmMin: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
-                  });
-                }}
-                className="min-h-[40px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                BPM Max
-              </label>
-              <input
-                type="number"
-                placeholder="180"
-                value={libraryFilters.bpmMax ?? ""}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  setLibraryFilters({
-                    bpmMax: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
-                  });
-                }}
-                className="min-h-[40px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Year Min
-              </label>
-              <input
-                type="number"
-                placeholder="1990"
-                value={libraryFilters.yearMin ?? ""}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  setLibraryFilters({
-                    yearMin: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
-                  });
-                }}
-                className="min-h-[40px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Year Max
-              </label>
-              <input
-                type="number"
-                placeholder="2026"
-                value={libraryFilters.yearMax ?? ""}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  setLibraryFilters({
-                    yearMax: e.target.value === "" || !Number.isFinite(n) ? undefined : n,
-                  });
-                }}
-                className="min-h-[40px] w-full rounded-xl border border-white/[0.09] bg-white/[0.05] px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-400/60 focus:bg-[#151624] xl:min-h-[34px]"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setLibraryFilters({ starredOnly: !libraryFilters.starredOnly })}
-                className={`min-h-[38px] rounded-full border px-3.5 py-1 text-xs font-semibold transition xl:min-h-[30px] ${
-                  libraryFilters.starredOnly
-                    ? "border-violet-400/55 bg-violet-500/20 text-violet-100 ring-1 ring-violet-400/30"
-                    : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
-                }`}
-              >
-                Starred Only
-              </button>
-              <button
-                type="button"
-                onClick={() => setLibraryFilters({ losslessOnly: !libraryFilters.losslessOnly })}
-                className={`min-h-[38px] rounded-full border px-3.5 py-1 text-xs font-semibold transition xl:min-h-[30px] ${
-                  libraryFilters.losslessOnly
-                    ? "border-emerald-400/55 bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400/30"
-                    : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
-                }`}
-              >
-                Lossless Only
-              </button>
-              <button
-                type="button"
-                onClick={() => setOfflineOnly((v) => !v)}
-                className={`min-h-[38px] rounded-full border px-3.5 py-1 text-xs font-semibold transition xl:min-h-[30px] ${
-                  offlineOnly
-                    ? "border-sky-400/55 bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/30"
-                    : "border-white/[0.09] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
-                }`}
-              >
-                Offline Cached Only
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                resetLibraryFilters();
-                setCodecFilter(null);
-                setOfflineOnly(false);
-              }}
-              className="min-h-[38px] rounded-full border border-white/[0.09] bg-white/[0.05] px-3.5 py-1 text-xs font-semibold text-zinc-300 transition hover:bg-white/[0.12] hover:text-white xl:min-h-[30px]"
-            >
-              Reset Filters
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Active Offline Batch Download Progress */}
       {downloadProgress.active && (
@@ -2797,8 +2885,8 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                               );
                             case "title":
                               return (
-                                <div key={col.id} className="min-w-0 px-2">
-                                  <div className="flex items-center gap-2.5">
+                                <div key={col.id} className="min-w-0 overflow-hidden px-2">
+                                  <div className="flex min-w-0 items-center gap-2.5">
                                     {density !== "compact" && (
                                       <img
                                         src={track.coverArtUrl}
@@ -2806,7 +2894,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                                         className="h-8 w-8 shrink-0 rounded object-cover"
                                       />
                                     )}
-                                    <div className="min-w-0">
+                                    <div className="min-w-0 flex-1 overflow-hidden">
                                       <div
                                         className={`truncate font-medium ${
                                           active ? "text-violet-300" : "text-zinc-100"
@@ -2820,7 +2908,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                                           e.stopPropagation();
                                           openArtist(track.artist, track.artistId);
                                         }}
-                                        className="truncate text-[11px] text-zinc-500 hover:text-zinc-300 hover:underline"
+                                        className="block max-w-full truncate text-left text-[11px] text-zinc-500 hover:text-zinc-300 hover:underline"
                                       >
                                         {track.artist}
                                       </button>
@@ -2830,14 +2918,14 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                               );
                             case "artist":
                               return (
-                                <div key={col.id} className="min-w-0 truncate px-2 text-zinc-300">
+                                <div key={col.id} className="min-w-0 overflow-hidden px-2 text-zinc-300">
                                   <button
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       openArtist(track.artist, track.artistId);
                                     }}
-                                    className="truncate hover:text-violet-300 hover:underline"
+                                    className="block max-w-full truncate text-left hover:text-violet-300 hover:underline"
                                   >
                                     {track.artist}
                                   </button>
@@ -2845,7 +2933,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                               );
                             case "album":
                               return (
-                                <div key={col.id} className="min-w-0 truncate px-2 text-zinc-400">
+                                <div key={col.id} className="min-w-0 overflow-hidden px-2 text-zinc-400">
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -2855,7 +2943,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
                                       );
                                       if (alb) openAlbum(alb);
                                     }}
-                                    className="truncate hover:text-violet-300 hover:underline"
+                                    className="block max-w-full truncate text-left hover:text-violet-300 hover:underline"
                                   >
                                     {track.album}
                                   </button>

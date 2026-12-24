@@ -16,12 +16,14 @@ import { AlbumCdShelf } from "../components/AlbumCdShelf";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
 import {
   SUBPAGE_BTN_CLASS,
-  SUBPAGE_PRIMARY_BTN_CLASS,
+  SUBPAGE_ICON_BTN_CLASS,
+  SUBPAGE_PRIMARY_ICON_BTN_CLASS,
   SUBPAGE_SELECT_CLASS,
   SubpageToolbar,
 } from "../components/SubpageToolbar";
 import type { AlbumListType } from "../lib/subsonic";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { setSyncedSort } from "../lib/uiPrefsSync";
 import { groupAlbumEditions } from "../lib/libraryTools";
 import type { Track } from "../types/music";
 import { getActiveSubsonicClient } from "../store/clientContext";
@@ -295,10 +297,6 @@ export function AlbumsView() {
     ? visibleAlbums.length.toLocaleString()
     : `${displayedTotalAlbums.toLocaleString()}${albumsHasMore && totalAlbumCount <= visibleAlbums.length ? "+" : ""}`;
 
-  const activeAlbumQuickTab =
-    albumListType === "starred" || albumListType === "newest" || albumListType === "frequent"
-      ? albumListType
-      : "all";
 
   return (
     <div className={`@container min-w-0 space-y-4 ${displayMode === "shelf" ? "pb-0" : "pb-8"}`}>
@@ -306,23 +304,12 @@ export function AlbumsView() {
         eyebrow="LIBRARY · ALBUMS"
         title="Albums"
         countLabel={toolbarCountLabel}
-        statsStrip={
-          <>
-            <span>{displayedTotalAlbums.toLocaleString()} Albums</span>
-            {genres.length > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>{genres.length} Genres</span>
-              </>
-            )}
-            {!IS_GAMIFY_LITE && groupEditions && editionCountByAlbumId.size > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>{editionCountByAlbumId.size} Multi-Edition</span>
-              </>
-            )}
-          </>
-        }
+        metaPills={[
+          ...(genres.length > 0 ? [`${genres.length} genres`] : []),
+          ...(!IS_GAMIFY_LITE && groupEditions && editionCountByAlbumId.size > 0
+            ? [`${editionCountByAlbumId.size} multi-edition`]
+            : []),
+        ]}
         primaryActions={
           <>
             <button
@@ -333,10 +320,11 @@ export function AlbumsView() {
                 const pick = displayAlbums[Math.floor(Math.random() * displayAlbums.length)];
                 if (pick) void loadAlbumAndPlay(pick);
               }}
-              className={SUBPAGE_PRIMARY_BTN_CLASS}
+              title="Play Random Album"
+              aria-label="Play Random"
+              className={SUBPAGE_PRIMARY_ICON_BTN_CLASS}
             >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              <span>Play Random</span>
+              <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
             </button>
             <button
               type="button"
@@ -348,10 +336,11 @@ export function AlbumsView() {
                   void startRadio(seed, "Blend", { fallbackTracks: tracks, label: "Albums" });
                 }
               }}
-              className={`${SUBPAGE_BTN_CLASS} disabled:opacity-45`}
+              title="Start Endless Queue"
+              aria-label="Endless Queue"
+              className={SUBPAGE_ICON_BTN_CLASS}
             >
               <InfinityIcon className="h-3.5 w-3.5 text-violet-300" />
-              <span>Endless Queue</span>
             </button>
             {!IS_GAMIFY_LITE && (
               <button
@@ -369,32 +358,19 @@ export function AlbumsView() {
                   });
                 }}
                 aria-pressed={groupEditions}
+                aria-label="Group Editions"
                 title="Collapse Deluxe, Remaster & multi-codec editions into one album card"
-                className={`${SUBPAGE_BTN_CLASS} ${
+                className={`${SUBPAGE_ICON_BTN_CLASS} ${
                   groupEditions
-                    ? "border-violet-400/40 bg-violet-500/15 text-violet-200"
+                    ? "border-violet-400/45 bg-violet-500/20 text-violet-200"
                     : ""
                 }`}
               >
                 <Layers className="h-3.5 w-3.5" />
-                <span className="hidden @xl:inline">Group Editions</span>
               </button>
             )}
           </>
         }
-        underlineTabs={[
-          { id: "all", label: "All Albums" },
-          { id: "starred", label: "Favorites" },
-          { id: "newest", label: "Recently Added" },
-          { id: "frequent", label: "Most Played" },
-        ]}
-        activeTabId={activeAlbumQuickTab}
-        onTabChange={(tabId) => {
-          const nextType: AlbumListType =
-            tabId === "all" ? "alphabeticalByName" : (tabId as AlbumListType);
-          void loadAlbums(nextType, { append: false });
-        }}
-        tabsAriaLabel="Album quick filters"
         searchValue={searchQuery}
         onSearchChange={setSearchQuery}
         searchPlaceholder="Search albums…"
@@ -421,7 +397,7 @@ export function AlbumsView() {
               className={`${SUBPAGE_BTN_CLASS} disabled:opacity-50`}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingAlbums ? "animate-spin text-violet-400" : ""}`} />
-              <span className="hidden @xl:inline">Resync</span>
+              <span className="hidden @2xl:inline">Resync</span>
             </button>
             <div className="flex h-8 items-center rounded-lg border border-white/[0.08] bg-white/[0.04] p-0.5">
               <button
@@ -460,11 +436,15 @@ export function AlbumsView() {
             </div>
           </>
         }
-        filters={
+        sortControl={
           <select
             aria-label="Sort albums"
             value={albumListType}
-            onChange={(e) => void loadAlbums(e.target.value as AlbumListType, { append: false })}
+            onChange={(e) => {
+              const next = e.target.value as AlbumListType;
+              setSyncedSort("albums", next);
+              void loadAlbums(next, { append: false });
+            }}
             className={SUBPAGE_SELECT_CLASS}
           >
             {FEISHIN_ALBUM_SORTS.map((opt) => (

@@ -20,7 +20,9 @@ import {
   X,
 } from "lucide-react";
 import { AlbumContextMenu, type AlbumContextMenuState } from "../components/AlbumContextMenu";
+import { ArtistContextMenu, type ArtistContextMenuState } from "../components/ArtistContextMenu";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { PlaylistContextMenu, type PlaylistContextMenuState } from "../components/PlaylistContextMenu";
 import { anchorDailyCutFlow, MixCollageArt } from "../components/DiscoverMixesSection";
 import { FavoriteTracksCanvas } from "../components/FavoriteTracksCanvas";
 import { LookbackSceneLayer } from "../components/LookbackSceneLayer";
@@ -173,6 +175,8 @@ export function HomeView() {
   const [refreshingRediscover, setRefreshingRediscover] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [albumMenu, setAlbumMenu] = useState<AlbumContextMenuState | null>(null);
+  const [playlistMenu, setPlaylistMenu] = useState<PlaylistContextMenuState | null>(null);
+  const [artistMenu, setArtistMenu] = useState<ArtistContextMenuState | null>(null);
   const [isDraggingRandom, setIsDraggingRandom] = useState(false);
 
   const randomPosRef = useRef(0);
@@ -1206,8 +1210,10 @@ export function HomeView() {
                     contextList: lastPlayedTracks,
                   });
                 }}
-                className={`group flex cursor-pointer items-center gap-2.5 rounded-lg p-1.5 transition hover:bg-white/[0.07] ${
-                  active ? "bg-violet-500/[0.10]" : ""
+                className={`ui-pressable group flex cursor-pointer items-center gap-2.5 rounded-xl border p-1.5 backdrop-blur-sm transition ${
+                  active
+                    ? "border-violet-400/35 bg-violet-500/[0.16] shadow-sm shadow-violet-950/30"
+                    : "border-white/[0.07] bg-white/[0.045] hover:border-white/[0.16] hover:bg-white/[0.095]"
                 }`}
               >
                 <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-md bg-white/[0.05] ring-1 ring-white/10">
@@ -1421,6 +1427,16 @@ export function HomeView() {
                 <div
                   key={`home-pl-${pl.id}`}
                   onClick={() => openLocalPlaylist(local)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setPlaylistMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      playlist: pl,
+                      local,
+                      onOpen: () => openLocalPlaylist(local),
+                    });
+                  }}
                   className="group relative flex w-36 shrink-0 cursor-pointer snap-start flex-col text-left sm:w-44"
                 >
                   <div className="relative mb-2 aspect-square w-full overflow-hidden rounded-xl bg-gradient-to-br from-violet-950/60 via-slate-900 to-zinc-950 ring-1 ring-white/[0.08]">
@@ -1525,6 +1541,10 @@ export function HomeView() {
                 key={`home-artist-${artist.id}`}
                 type="button"
                 onClick={() => openArtist(artist.name, artist.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setArtistMenu({ x: e.clientX, y: e.clientY, artist });
+                }}
                 className="group flex w-28 shrink-0 snap-start flex-col items-center text-center sm:w-32"
               >
                 <div className="relative mb-2 h-24 w-24 overflow-hidden rounded-full bg-gradient-to-br from-violet-900/50 to-slate-900 ring-1 ring-white/10 transition group-hover:ring-violet-400/60 sm:h-28 sm:w-28">
@@ -1748,6 +1768,8 @@ export function HomeView() {
 
       <ContextMenu state={contextMenu} onClose={() => setContextMenu(null)} />
       <AlbumContextMenu state={albumMenu} onClose={() => setAlbumMenu(null)} />
+      <PlaylistContextMenu state={playlistMenu} onClose={() => setPlaylistMenu(null)} />
+      <ArtistContextMenu state={artistMenu} onClose={() => setArtistMenu(null)} />
     </div>
   );
 }

@@ -654,7 +654,11 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         val title = meta?.title?.toString().orEmpty()
         val artist = meta?.artist?.toString().orEmpty()
         val album = meta?.albumTitle?.toString().orEmpty()
-        val artworkUri = meta?.artworkUri?.toString()
+        val artworkUriObj = meta?.artworkUri
+        if (artworkUriObj != null && artworkUriObj.scheme == "content") {
+            grantArtworkUriReadPermissions(artworkUriObj)
+        }
+        val artworkUri = artworkUriObj?.toString()
         val isPlaying = exo.isPlaying
         val isStarred = trackId.isNotEmpty() && stateStore.isStarred(trackId)
         val shuffleEnabled = exo.shuffleModeEnabled
@@ -983,16 +987,22 @@ class GamifyMediaLibraryService : MediaLibraryService() {
 
     private fun resolveTargetIndexForDelta(exo: ExoPlayer, delta: Int): Int {
         if (exo.mediaItemCount == 0 || delta == 0) return C.INDEX_UNSET
-        val cur = exo.currentMediaItemIndex.coerceAtLeast(0)
-        if (delta == 1 && exo.hasNextMediaItem()) {
+        // When skipping while a dual-deck crossfade is already active, advance relative to
+        // crossfadeTargetIndex (the incoming song) so skipping never replays the mixed-in song!
+        val baseIndex = if (crossfadeActive && crossfadeTargetIndex in 0 until exo.mediaItemCount) {
+            crossfadeTargetIndex
+        } else {
+            exo.currentMediaItemIndex.coerceAtLeast(0)
+        }
+        if (!crossfadeActive && delta == 1 && exo.hasNextMediaItem()) {
             val next = exo.nextMediaItemIndex
             if (next in 0 until exo.mediaItemCount) return next
         }
-        if (delta == -1 && exo.hasPreviousMediaItem()) {
+        if (!crossfadeActive && delta == -1 && exo.hasPreviousMediaItem()) {
             val prev = exo.previousMediaItemIndex
             if (prev in 0 until exo.mediaItemCount) return prev
         }
-        val raw = cur + delta
+        val raw = baseIndex + delta
         return when {
             raw in 0 until exo.mediaItemCount -> raw
             exo.repeatMode == Player.REPEAT_MODE_ALL ->
@@ -1124,8 +1134,11 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         clearPendingSmartSkip()
         if (crossfadeActive && crossfadeTargetIndex in 0 until exo.mediaItemCount) {
             val targetIdx = crossfadeTargetIndex
+            val standbyPosMs = standbyPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
             cancelCrossfade(resetPrimaryVolume = true)
-            exo.seekTo(targetIdx, 0L)
+            // Preserve the standby deck's live playback position instead of resetting to 0L
+            // so interrupting/completing a mix never replays the incoming song from the start.
+            exo.seekTo(targetIdx, standbyPosMs)
             if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
                 exo.prepare()
             }
@@ -1512,8 +1525,24 @@ class GamifyMediaLibraryService : MediaLibraryService() {
             if (durationSec > 0) {
                 metaBuilder.setDurationMs(durationSec * 1000L)
             }
-            if (coverUrl.isNotEmpty()) {
-                metaBuilder.setArtworkUri(Uri.parse(coverUrl))
+            val resolvedArtworkUri = resolveAutoArtworkUri(coverUrl, id)
+            if (resolvedArtworkUri != null) {
+                metaBuilder.setArtworkUri(resolvedArtworkUri)
+                grantArtworkUriReadPermissions(resolvedArtworkUri)
+            }
+            val cachedArt = if (id.isNotEmpty() && resolvedArtworkUri != null) {
+                artworkCache.resolveCachedArtwork(id, resolvedArtworkUri.toString())
+            } else {
+                null
+            }
+            val cachedFile = cachedArt?.filePath?.let { java.io.File(it) }
+            if (cachedFile != null && cachedFile.exists() && cachedFile.length() in 128L..(512L * 1024L)) {
+                runCatching {
+                    metaBuilder.setArtworkData(
+                        cachedFile.readBytes(),
+                        MediaMetadata.PICTURE_TYPE_FRONT_COVER
+                    )
+                }
             }
             val mediaId = "${AutoBrowseTree.PREFIX_TRACK}$id"
             val mi = MediaItem.Builder()
@@ -1875,6 +1904,51 @@ class GamifyMediaLibraryService : MediaLibraryService() {
         Player.REPEAT_MODE_ONE -> "one"
         Player.REPEAT_MODE_ALL -> "all"
         else -> "off"
+    }
+
+    private fun resolveAutoArtworkUri(rawCoverUrl: String, fallbackTrackId: String): Uri? {
+        val trimmed = rawCoverUrl.trim()
+        if (trimmed.startsWith("content://")) {
+            return runCatching { Uri.parse(trimmed) }.getOrNull()
+        }
+        if (trimmed.isNotEmpty()) {
+            // Rewrite Subsonic getCoverArt URLs to our local ContentProvider URI so Android Auto
+            // never hits cleartext HTTP blocks or credential leaks.
+            val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+            val coverId = parsed?.getQueryParameter("id")?.trim().orEmpty()
+            if (coverId.isNotEmpty()) {
+                val proxy = GamifyArtworkContentProvider.buildUri(packageName, coverId)
+                if (!proxy.isNullOrBlank()) {
+                    return runCatching { Uri.parse(proxy) }.getOrNull()
+                }
+            }
+            if (parsed != null && !GamifyArtworkContentProvider.containsSubsonicCredentials(trimmed)) {
+                return parsed
+            }
+        }
+        if (fallbackTrackId.isNotBlank()) {
+            val proxy = GamifyArtworkContentProvider.buildUri(packageName, fallbackTrackId)
+            if (!proxy.isNullOrBlank()) {
+                return runCatching { Uri.parse(proxy) }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun grantArtworkUriReadPermissions(uri: Uri) {
+        if (uri.scheme != "content") return
+        val targets = linkedSetOf(
+            "com.google.android.projection.gearhead",
+            "com.google.android.gms",
+            "com.android.systemui"
+        )
+        targets.addAll(TRUSTED_CONTROLLER_PACKAGES)
+        for (pkg in targets) {
+            if (pkg.isBlank() || pkg == packageName) continue
+            runCatching {
+                grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
     }
 
     private fun isTrustedMediaController(controller: MediaSession.ControllerInfo): Boolean {

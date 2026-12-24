@@ -24,6 +24,9 @@ export interface TrackSortCriterion {
   direction: SortDirection;
 }
 
+export type TrackDurationFilter = "any" | "short" | "standard" | "long" | "epic";
+export type TrackPlayStatusFilter = "any" | "unplayed" | "played" | "heavy" | "recent30d";
+
 export interface TrackQueryFilters extends Partial<LibraryFilters> {
   query?: string;
   offlineOnly?: boolean;
@@ -31,6 +34,11 @@ export interface TrackQueryFilters extends Partial<LibraryFilters> {
   favoritesMode?: boolean;
   offlineIds?: ReadonlySet<string>;
   nowMs?: number;
+  durationBucket?: TrackDurationFilter;
+  playStatus?: TrackPlayStatusFilter;
+  camelotKey?: string | null;
+  hiResOnly?: boolean;
+  replayGainOnly?: boolean;
 }
 
 export const LOSSLESS_CODECS = new Set([
@@ -796,6 +804,38 @@ export function filterTracks(
     if (yearMax !== null && (year === null || year > yearMax)) {
       return false;
     }
+    if (filters.hiResOnly) {
+      const bits = finiteOrNull(t.bitDepth) ?? 0;
+      const sr = finiteOrNull(t.sampleRateHz) ?? 0;
+      if (bits < 24 && sr < 88200) return false;
+    }
+    if (filters.replayGainOnly) {
+      const hasRg =
+        finiteOrNull(t.replayGainTrackDb) !== null ||
+        finiteOrNull(t.replayGainAlbumDb) !== null;
+      if (!hasRg) return false;
+    }
+    if (filters.durationBucket && filters.durationBucket !== "any") {
+      const dur = finiteOrNull(t.durationSecs) ?? 0;
+      if (filters.durationBucket === "short" && !(dur > 0 && dur < 120)) return false;
+      if (filters.durationBucket === "standard" && !(dur >= 120 && dur < 300)) return false;
+      if (filters.durationBucket === "long" && !(dur >= 300 && dur < 600)) return false;
+      if (filters.durationBucket === "epic" && dur < 600) return false;
+    }
+    if (filters.playStatus && filters.playStatus !== "any") {
+      const playsVal = finiteOrNull(t.plays) ?? 0;
+      if (filters.playStatus === "unplayed" && playsVal !== 0) return false;
+      if (filters.playStatus === "played" && playsVal < 1) return false;
+      if (filters.playStatus === "heavy" && playsVal < 10) return false;
+      if (filters.playStatus === "recent30d") {
+        const ts = t.dateAdded ? Date.parse(t.dateAdded) : Number.NaN;
+        if (!Number.isFinite(ts) || (nowMs - ts) / 86_400_000 > 30) return false;
+      }
+    }
+    if (filters.camelotKey) {
+      const trackKey = inferCamelotKey(t).toUpperCase();
+      if (trackKey !== filters.camelotKey.toUpperCase()) return false;
+    }
 
     // Structured Power Search inline tokens (Gamify Full exclusive)
     if (parsed && parsed.hasTokens) {
@@ -1018,5 +1058,10 @@ export function countActiveTrackFilters(filters: TrackQueryFilters): number {
   if (finiteOrNull(filters.bpmMax) !== null) count++;
   if (finiteOrNull(filters.yearMin) !== null) count++;
   if (finiteOrNull(filters.yearMax) !== null) count++;
+  if (filters.durationBucket && filters.durationBucket !== "any") count++;
+  if (filters.playStatus && filters.playStatus !== "any") count++;
+  if (filters.camelotKey) count++;
+  if (filters.hiResOnly) count++;
+  if (filters.replayGainOnly) count++;
   return count;
 }

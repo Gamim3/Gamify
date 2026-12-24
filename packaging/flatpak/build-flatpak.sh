@@ -89,6 +89,7 @@ flatpak build-finish "${SCRIPT_DIR}/build-dir" \
   --socket=fallback-x11 \
   --socket=wayland \
   --socket=pulseaudio \
+  --filesystem=xdg-run/pipewire-0:ro \
   --device=dri \
   --filesystem=xdg-music:ro \
   --filesystem=xdg-run/discord-ipc-0 \

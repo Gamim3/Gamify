@@ -22,6 +22,7 @@ import { ArtistLinks } from "./ArtistLinks";
 import { LocalizedText } from "./LocalizedText";
 import { OfflineStatusControl } from "./OfflineStatusControl";
 import { PlayingEqBars } from "./PlayingEqBars";
+import { SwipeableTrackRow } from "./SwipeableTrackRow";
 
 function formatTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -291,6 +292,19 @@ export function UnifiedTrackTable({
                     Disc {discNum}
                   </div>
                 )}
+                <SwipeableTrackRow
+                  track={track}
+                  className="rounded-none"
+                  onLongPressContextMenu={(x, y) =>
+                    onOpenContextMenu({
+                      x,
+                      y,
+                      tracks: isSelected && selectedTracks.length > 1 ? selectedTracks : [track],
+                      contextList: queueContext,
+                      playlistId,
+                    })
+                  }
+                >
                 <div
                   style={{ gridTemplateColumns }}
                   onClick={(e) => {
@@ -621,6 +635,7 @@ export function UnifiedTrackTable({
                     </div>
                   </div>
                 </div>
+                </SwipeableTrackRow>
               </Fragment>
             );
           })}

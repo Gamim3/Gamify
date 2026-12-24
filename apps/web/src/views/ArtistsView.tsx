@@ -8,6 +8,8 @@ import {
 import { filterArtists } from "../lib/trackQuery";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { SUBPAGE_SELECT_CLASS, SubpageToolbar } from "../components/SubpageToolbar";
+import { ArtistContextMenu, type ArtistContextMenuState } from "../components/ArtistContextMenu";
+import { getSyncedSort, setSyncedSort } from "../lib/uiPrefsSync";
 import type { Track } from "../types/music";
 
 const ARTIST_RENDER_BATCH = 60;
@@ -25,7 +27,10 @@ export function ArtistsView() {
   const setPageLayout = useEmifyStore((s) => s.setPageLayout);
 
   const deferredSearch = useDeferredValue(searchQuery);
-  const [sortOrder, setSortOrder] = useState<"name_asc" | "name_desc" | "albums_desc" | "plays_desc">("name_asc");
+  const [sortOrder, setSortOrder] = useState<"name_asc" | "name_desc" | "albums_desc" | "plays_desc">(() =>
+    getSyncedSort("artists", "name_asc")
+  );
+  const [artistMenu, setArtistMenu] = useState<ArtistContextMenuState | null>(null);
   const [letterFilter, setLetterFilter] = useState<string>("All");
   const [genreFilter, setGenreFilter] = useState<string>("");
   const [extraFilter, setExtraFilter] = useState<"all" | "loved" | "2plus" | "5plus">("all");
@@ -192,13 +197,7 @@ export function ArtistsView() {
         eyebrow="LIBRARY · ARTISTS"
         title="Artists"
         countLabel={`${filtered.length} / ${mergedArtists.length}`}
-        statsStrip={
-          <>
-            <span>{mergedArtists.length.toLocaleString()} Artists</span>
-            <span aria-hidden="true">·</span>
-            <span>{albums.length.toLocaleString()} Albums</span>
-          </>
-        }
+        metaPills={[`${albums.length.toLocaleString()} albums`]}
         searchValue={searchQuery}
         onSearchChange={setSearchQuery}
         searchPlaceholder="Filter artists…"
@@ -230,15 +229,15 @@ export function ArtistsView() {
             </button>
           </div>
         }
-        filters={
+        sortControl={
           <select
             aria-label="Sort artists"
             value={sortOrder}
-            onChange={(e) =>
-              setSortOrder(
-                e.target.value as "name_asc" | "name_desc" | "albums_desc" | "plays_desc"
-              )
-            }
+            onChange={(e) => {
+              const next = e.target.value as "name_asc" | "name_desc" | "albums_desc" | "plays_desc";
+              setSortOrder(next);
+              setSyncedSort("artists", next);
+            }}
             className={SUBPAGE_SELECT_CLASS}
           >
             <option value="name_asc">Name (A–Z)</option>
@@ -310,6 +309,10 @@ export function ArtistsView() {
               <div
                 key={artist.id}
                 onClick={() => void openArtist(artist.name, artist.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setArtistMenu({ x: e.clientX, y: e.clientY, artist });
+                }}
                 style={{ contentVisibility: "auto", containIntrinsicSize: "160px 190px" }}
                 className="glass-card group relative flex cursor-pointer flex-col items-center rounded-xl p-4 text-center transition hover:bg-white/[0.08]"
               >
@@ -364,6 +367,10 @@ export function ArtistsView() {
                 <tr
                   key={artist.id}
                   onClick={() => void openArtist(artist.name, artist.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setArtistMenu({ x: e.clientX, y: e.clientY, artist });
+                  }}
                   className="cursor-pointer transition hover:bg-white/[0.045]"
                 >
                   <td className="px-4 py-2 tabular-nums text-zinc-500">{idx + 1}</td>
@@ -400,6 +407,7 @@ export function ArtistsView() {
           </button>
         </div>
       )}
+      <ArtistContextMenu state={artistMenu} onClose={() => setArtistMenu(null)} />
     </div>
   );
 }

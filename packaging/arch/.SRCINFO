@@ -1,6 +1,6 @@
 pkgbase = gamify-bin
 	pkgdesc = Gamify — Modern Self-Hosted & Local Library Music Client (Electron + Native Rust Symphonia/cpal Audio)
-	pkgver = 2.7.1
+	pkgver = 2.8.0
 	pkgrel = 1
 	url = https://github.com/Gamim3/Gamify
 	arch = x86_64

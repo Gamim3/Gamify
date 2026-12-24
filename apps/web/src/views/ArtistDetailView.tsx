@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { splitArtistString } from "../lib/artistSplitter";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { useFeatureConfig } from "../lib/featurePacks";
 import { gamifyPluginRegistry } from "../lib/pluginRegistry";
 import { runDeclarativePluginAction } from "../lib/pluginSidecarClient";
 import type { Album, Track } from "../types/music";
@@ -305,6 +306,7 @@ export function ArtistDetailView() {
     qobuzUrl: string;
     youtubeSearchUrl: string;
   }
+  const featureConfig = useFeatureConfig();
   const [missingAlbums, setMissingAlbums] = useState<MissingAlbumRelease[]>([]);
   const [dontRecVersion, setDontRecVersion] = useState(0);
   const [quickPicardOpen, setQuickPicardOpen] = useState(false);
@@ -1410,7 +1412,7 @@ export function ArtistDetailView() {
       )}
 
       {/* Missing Albums (not yet in Navidrome) */}
-      {missingAlbums.length > 0 && (
+      {featureConfig.showExtendedArtistSections && missingAlbums.length > 0 && (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1428,7 +1430,7 @@ export function ArtistDetailView() {
               return (
                 <div
                   key={rel.id}
-                  className="group flex flex-col justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] p-2.5 transition hover:border-violet-400/30 hover:bg-white/[0.05]"
+                  className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.025] p-2.5 transition hover:border-violet-400/30 hover:bg-white/[0.05]"
                 >
                   <div>
                     <div className="relative mb-2 aspect-square w-full overflow-hidden rounded-lg bg-white/[0.05]">
@@ -1459,7 +1461,7 @@ export function ArtistDetailView() {
                         .join(" · ")}
                     </div>
                   </div>
-                  <div className="mt-2 flex items-center gap-1.5">
+                  <div className="mt-2 flex min-w-0 items-center gap-1.5 overflow-hidden">
                     {missingReleaseActions.length > 0 ? (
                       missingReleaseActions.slice(0, 1).map(({ plugin, action }) => (
                         <button
@@ -1495,24 +1497,24 @@ export function ArtistDetailView() {
                               setBusyMissingId(null);
                             }
                           }}
-                          className="inline-flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30 disabled:opacity-50"
+                          className="inline-flex min-h-[32px] min-w-0 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30 disabled:opacity-50"
                         >
                           {busyMissingId === rel.id ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                           ) : (
-                            <Plug className="h-3 w-3" />
+                            <Plug className="h-3 w-3 shrink-0" />
                           )}
-                          {action.label}
+                          <span className="truncate">{action.label}</span>
                         </button>
                       ))
                     ) : (
                       <button
                         type="button"
                         onClick={() => handleLookupMissingRelease(rel)}
-                        className="inline-flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30"
+                        className="inline-flex min-h-[32px] min-w-0 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[11px] font-semibold text-violet-100 transition hover:bg-violet-500/30"
                       >
-                        <ExternalLink className="h-3 w-3" />
-                        Release Info
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                        <span className="truncate">Release Info</span>
                       </button>
                     )}
                     <a

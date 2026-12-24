@@ -1,6 +1,19 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Cast, Check, Copy, ExternalLink, Laptop, Lock, Smartphone, Speaker, Users, X } from "lucide-react";
+import {
+  Cast,
+  Check,
+  Copy,
+  ExternalLink,
+  Laptop,
+  Lock,
+  RefreshCw,
+  Smartphone,
+  Speaker,
+  Tv,
+  Users,
+  X,
+} from "lucide-react";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 import type { CastProtocol } from "../types/music";
@@ -48,6 +61,8 @@ export function ConnectJamPopover({
   const devices = useEmifyStore((s) => s.devices);
   const localDeviceId = useEmifyStore((s) => s.localDeviceId);
   const castTargets = useEmifyStore((s) => s.castTargets);
+  const castScanning = useEmifyStore((s) => s.castScanning);
+  const scanCastTargets = useEmifyStore((s) => s.scanCastTargets);
   const activeCastTargetId = useEmifyStore((s) => s.activeCastTargetId);
   const castControl = useEmifyStore((s) => s.castControl);
   const currentTrack = useEmifyStore((s) => s.currentTrack);
@@ -59,6 +74,12 @@ export function ConnectJamPopover({
   const setActiveTab = useEmifyStore((s) => s.setActiveTab);
 
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (open && castTargets.length === 0 && !castScanning) {
+      void scanCastTargets();
+    }
+  }, [open, castTargets.length, castScanning, scanCastTargets]);
 
   if (!open) return null;
 
@@ -103,21 +124,31 @@ export function ConnectJamPopover({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`relative max-h-[85dvh] w-full max-w-sm space-y-4 overflow-y-auto border text-xs shadow-2xl shadow-black/85 ${
+        className={`relative w-full max-w-md overflow-hidden border text-xs shadow-2xl shadow-black/85 ${
           isTopCenter
-            ? "rounded-3xl border-white/[0.12] bg-[#0c0d16]/85 p-4 backdrop-blur-3xl sm:p-5"
-            : "rounded-2xl border-white/15 bg-[#141520]/95 p-4 backdrop-blur-2xl"
+            ? "rounded-3xl border-white/[0.12] bg-[#0c0d16]/88 backdrop-blur-3xl"
+            : "rounded-2xl border-white/15 bg-[#141520]/95 backdrop-blur-2xl"
         }`}
       >
-        {/* Subtle atmospheric album-art glow matching the Fullscreen Player */}
+        {/* Subtle atmospheric album-art glow clipped cleanly so it never creates scrollbars */}
         {isTopCenter && currentTrack?.coverArtUrl && (
-          <img
-            src={currentTrack.coverArtUrl}
-            alt=""
+          <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 -z-10 h-full w-full scale-125 object-cover opacity-[0.16] blur-3xl saturate-150"
-          />
+            className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[inherit]"
+          >
+            <img
+              src={currentTrack.coverArtUrl}
+              alt=""
+              className="h-full w-full scale-125 object-cover opacity-[0.16] blur-3xl saturate-150"
+            />
+          </div>
         )}
+
+        <div
+          className={`max-h-[85dvh] space-y-4 overflow-x-hidden overflow-y-auto [scrollbar-width:thin] ${
+            isTopCenter ? "p-4 sm:p-5" : "p-4"
+          }`}
+        >
 
         <div className="flex items-center justify-between border-b border-white/[0.08] pb-2.5">
           <div className="flex items-center gap-2 font-bold text-white">
@@ -270,13 +301,25 @@ export function ConnectJamPopover({
           </div>
         </div>
 
-        {/* Cast Speakers (Chromecast / DLNA / Sonos / AirPlay) */}
-        {castTargets.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Cast Speakers ({castTargets.length})
+        {/* TV & Cast Speakers (Chromecast / Google TV / DLNA / Sonos / AirPlay) */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              <Tv className="h-3.5 w-3.5 text-violet-400" />
+              TV &amp; Speakers ({castTargets.length})
             </div>
-            <div className="max-h-44 space-y-1.5 overflow-y-auto">
+            <button
+              type="button"
+              onClick={() => void scanCastTargets()}
+              disabled={castScanning}
+              className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-50"
+            >
+              <RefreshCw className={`h-2.5 w-2.5 ${castScanning ? "animate-spin" : ""}`} />
+              {castScanning ? "Scanning…" : "Scan"}
+            </button>
+          </div>
+          {castTargets.length > 0 ? (
+            <div className="max-h-44 space-y-1.5 overflow-x-hidden overflow-y-auto">
               {castTargets.map((target) => {
                 const proto = castProtocolMeta(target.protocol);
                 const isActive =
@@ -345,8 +388,28 @@ export function ConnectJamPopover({
                 );
               })}
             </div>
-          </div>
-        )}
+          ) : (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2 text-[11px] text-zinc-400">
+              <span className="min-w-0">
+                {castScanning
+                  ? "Searching local network for Chromecast, Google TV, DLNA & Sonos…"
+                  : "No TVs or speakers found yet."}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  useEmifyStore.getState().setNowPlayingOpen(false);
+                  setActiveTab("connect");
+                }}
+                className="shrink-0 rounded-lg border border-white/10 bg-white/[0.06] px-2 py-1 text-[10px] font-semibold text-zinc-200 hover:bg-white/[0.12] hover:text-white"
+              >
+                Add by IP
+              </button>
+            </div>
+          )}
+        </div>
+        </div>
       </div>
     </div>
   );

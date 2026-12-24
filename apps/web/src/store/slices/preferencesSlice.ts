@@ -10,6 +10,7 @@ import {
   saveRemoteCompanionBackup,
   waitForGciHealth,
 } from "../../lib/gciToolset";
+import { setSyncedViewMode } from "../../lib/uiPrefsSync";
 import { getNativeBridge } from "../../lib/nativeBridge";
 import {
   loadSmartQueueMode,
@@ -822,6 +823,7 @@ export const createPreferencesSlice: EmifySliceCreator<PreferencesSlice> = (set,
         [page]: mode,
       };
       persistPageLayouts(next);
+      setSyncedViewMode(String(page), String(mode));
       set({ pageLayouts: next });
     },
     updateDiscordRpcConfig: (patch) => {

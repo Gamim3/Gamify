@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SwipeableTrackRow } from "../components/SwipeableTrackRow";
@@ -43,7 +43,7 @@ describe("v2.3.0 Mobile & Cross-Platform UX Polish", () => {
     expect(isTouchSheetViewport()).toBe(true);
   });
 
-  it("arms SwipeableTrackRow after brief hold (~220ms) and commits Play Next on right swipe & Add to Queue on left swipe", () => {
+  it("ignores vertical scrolls and commits Play Next on right swipe & Last in Queue on left swipe", () => {
     const trackA = DEMO_TRACKS[0];
     const trackB = DEMO_TRACKS[1];
     useEmifyStore.getState().playTrack(trackA, [trackA]);
@@ -57,33 +57,26 @@ describe("v2.3.0 Mobile & Cross-Platform UX Polish", () => {
     );
     const wrapper = container.firstElementChild as HTMLElement;
 
-    // 1) Quick swipe WITHOUT holding should NOT trigger Play Next
+    // 1) Vertical scroll should NOT trigger Play Next or Add to Queue
     fireEvent.pointerDown(wrapper, { pointerId: 1, clientX: 50, clientY: 50, button: 0, pointerType: "touch" });
-    fireEvent.pointerMove(wrapper, { pointerId: 1, clientX: 160, clientY: 50 });
-    fireEvent.pointerUp(wrapper, { pointerId: 1, clientX: 160, clientY: 50 });
+    fireEvent.pointerMove(wrapper, { pointerId: 1, clientX: 55, clientY: 160 });
+    fireEvent.pointerUp(wrapper, { pointerId: 1, clientX: 55, clientY: 160 });
     expect(useEmifyStore.getState().queue.length).toBe(1);
 
-    // 2) Hold 230ms -> swipe right -> Play Next
+    // 2) Direct horizontal right swipe -> Play Next (next in queue)
     fireEvent.pointerDown(wrapper, { pointerId: 2, clientX: 50, clientY: 50, button: 0, pointerType: "touch" });
-    act(() => {
-      vi.advanceTimersByTime(240);
-    });
-    fireEvent.pointerMove(wrapper, { pointerId: 2, clientX: 150, clientY: 50 });
-    fireEvent.pointerUp(wrapper, { pointerId: 2, clientX: 150, clientY: 50 });
+    fireEvent.pointerMove(wrapper, { pointerId: 2, clientX: 160, clientY: 52 });
+    fireEvent.pointerUp(wrapper, { pointerId: 2, clientX: 160, clientY: 52 });
     expect(useEmifyStore.getState().queue.some((t) => t.id === trackB.id)).toBe(true);
   });
 
-  it("renders compact zero-horizontal-scroll LibraryView without checkboxes by default on phones, toggling them with Select", () => {
+  it("renders compact zero-horizontal-scroll LibraryView without checkboxes or Select button clutter on phones", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 390 });
     Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 844 });
 
     render(createElement(LibraryView, { mode: "tracks" }));
-    // No checkboxes rendered by default on compact mobile list
+    // No checkboxes or Select button rendered by default on compact mobile list
     expect(screen.queryAllByRole("checkbox").length).toBe(0);
-
-    // Click "Select" button to reveal checkboxes
-    const selectBtn = screen.getByRole("button", { name: /^Select$/i });
-    fireEvent.click(selectBtn);
-    expect(screen.queryAllByRole("checkbox").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /^Select$/i })).not.toBeInTheDocument();
   });
 });

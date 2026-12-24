@@ -16,6 +16,7 @@ import {
   Search,
   Sparkles,
   Tag,
+  Upload,
   Users,
   Wand2,
   X,
@@ -38,6 +39,7 @@ import {
   type WriteTrackTagsItem,
 } from "../lib/libraryTools";
 import { detectSplitAlbums } from "../plugins/picardTaggerPlugin";
+import { bumpCoverArtCacheVersion } from "../lib/subsonic";
 import { companionAuthHeaders, getActiveSubsonicClient } from "../store/clientContext";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
@@ -47,6 +49,7 @@ export interface QuickPicardModalProps {
   open: boolean;
   onClose: () => void;
   mode: "album" | "track" | "artist";
+  initialAlbumTab?: "picard" | "bulk";
   album?: Album | null;
   track?: Track | null;
   artist?: ArtistSummary | null;
@@ -130,8 +133,8 @@ async function resyncAfterQuickWrite(
 ): Promise<void> {
   const client = getActiveSubsonicClient();
   if (client) {
-    const deadline = Date.now() + 8_000;
-    await new Promise<void>((r) => setTimeout(r, 300));
+    const deadline = Date.now() + 2_500;
+    await new Promise<void>((r) => setTimeout(r, 250));
     while (Date.now() < deadline) {
       try {
         const status = await client.getScanStatus();
@@ -139,20 +142,55 @@ async function resyncAfterQuickWrite(
       } catch {
         break;
       }
-      await new Promise<void>((r) => setTimeout(r, 500));
+      await new Promise<void>((r) => setTimeout(r, 400));
     }
   }
-  try {
-    await resyncLibrary({ triggerServerScan: false });
-  } catch {
+  // Kick off background catalog resync without stalling the modal for large libraries
+  void Promise.resolve(resyncLibrary({ triggerServerScan: false })).catch(() => {
     // non-fatal
+  });
+}
+
+function optimizeCoverDataUrl(rawDataUrl: string, maxDim = 1400): Promise<string> {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return Promise.resolve(rawDataUrl);
   }
+  // Already small enough (< 900 KB base64) — keep original bytes untouched
+  if (rawDataUrl.length < 900_000) {
+    return Promise.resolve(rawDataUrl);
+  }
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const compressed = canvas.toDataURL("image/jpeg", 0.92);
+        resolve(compressed && compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
 }
 
 export function QuickPicardModal({
   open,
   onClose,
   mode,
+  initialAlbumTab = "picard",
   album,
   track,
   artist,
@@ -173,6 +211,7 @@ export function QuickPicardModal({
   const activeTrack = track ?? tracks[0] ?? null;
 
   // Album mode state
+  const [albumTab, setAlbumTab] = useState<"picard" | "bulk">(initialAlbumTab);
   const [albumTracks, setAlbumTracks] = useState<Track[]>([]);
   const [albumQueryTitle, setAlbumQueryTitle] = useState("");
   const [albumQueryArtist, setAlbumQueryArtist] = useState("");
@@ -181,6 +220,19 @@ export function QuickPicardModal({
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
   const [embedCoverOnApply, setEmbedCoverOnApply] = useState(true);
   const [splitArtistsOnApply, setSplitArtistsOnApply] = useState(false);
+
+  // Bulk Album Editor state
+  const [bulkAlbumTitle, setBulkAlbumTitle] = useState("");
+  const [bulkAlbumArtist, setBulkAlbumArtist] = useState("");
+  const [bulkArtistMode, setBulkArtistMode] = useState<"keep" | "add" | "replace">("keep");
+  const [bulkTrackArtist, setBulkTrackArtist] = useState("");
+  const [bulkYear, setBulkYear] = useState("");
+  const [bulkGenre, setBulkGenre] = useState("");
+
+  // Custom Cover Art (upload / drop / Ctrl+V paste)
+  const [customCoverDataUrl, setCustomCoverDataUrl] = useState<string | null>(null);
+  const [customCoverName, setCustomCoverName] = useState<string | null>(null);
+  const coverFileInputRef = useRef<HTMLInputElement>(null);
 
   // Track mode state
   const [trackTitle, setTrackTitle] = useState("");
@@ -252,6 +304,9 @@ export function QuickPicardModal({
     setAcoustIdMessage(null);
     setAcoustIdAvailable(null);
     setSelectedTrackCoverUrl(null);
+    setCustomCoverDataUrl(null);
+    setCustomCoverName(null);
+    setAlbumTab(initialAlbumTab);
 
     if (mode === "track" && activeTrack) {
       setTrackTitle(activeTrack.title ?? "");
@@ -274,11 +329,17 @@ export function QuickPicardModal({
     }
   }, [open, mode, activeTrack?.id, artistName]);
 
-  // Sync album query fields & auto-run Picard lookup in Album Mode
+  // Sync album query fields, bulk editor fields & auto-run Picard lookup in Album Mode
   useEffect(() => {
     if (!open || IS_GAMIFY_LITE || effectiveMode !== "album" || !activeAlbum) return;
     setAlbumQueryTitle(activeAlbum.name);
     setAlbumQueryArtist(activeAlbum.artist);
+    setBulkAlbumTitle(activeAlbum.name ?? "");
+    setBulkAlbumArtist(activeAlbum.artist ?? "");
+    setBulkArtistMode("keep");
+    setBulkTrackArtist("");
+    setBulkYear(activeAlbum.year ? String(activeAlbum.year) : "");
+    setBulkGenre(activeAlbum.genre ?? "");
     setDryRunDiffs(null);
     setErrors([]);
     setStatusMessage(null);
@@ -441,6 +502,49 @@ export function QuickPicardModal({
     }
     return ids;
   }, [mode, artistAlbumsList, artistCatalogTracks]);
+
+  const handleCustomCoverFile = (file: File) => {
+    if (!file.type.startsWith("image/")) {
+      notify("Please choose a JPEG, PNG, or WebP image file", { tone: "warning" });
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      notify("Cover image must be 8 MB or smaller", { tone: "warning" });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        void optimizeCoverDataUrl(reader.result).then((optimized) => {
+          setCustomCoverDataUrl(optimized);
+          setCustomCoverName(file.name || "Pasted image");
+          notify(`Loaded cover art: ${file.name || "Clipboard image"}`, { tone: "success" });
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Support Ctrl+V clipboard image paste anywhere while the modal is open
+  useEffect(() => {
+    if (!open || IS_GAMIFY_LITE) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            handleCustomCoverFile(file);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [open]);
 
   if (!open || IS_GAMIFY_LITE) return null;
 
@@ -628,21 +732,205 @@ export function QuickPicardModal({
     }
   };
 
-  const embedCoverArt = async (imageUrl: string, trackPaths: string[]) => {
-    if (!companionBase || !imageUrl || trackPaths.length === 0) return 0;
+  const embedCoverArt = async (
+    source: { imageUrl?: string; imageDataUrl?: string },
+    trackPaths: string[]
+  ) => {
+    if (!companionBase || (!source.imageUrl && !source.imageDataUrl) || trackPaths.length === 0) {
+      return 0;
+    }
     const res = await fetch(`${companionBase}/api/v1/library/embed-cover`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...companionAuthHeaders(serverConfig),
       },
-      body: JSON.stringify({ imageUrl, trackPaths }),
+      body: JSON.stringify({
+        ...(source.imageDataUrl ? { imageDataUrl: source.imageDataUrl } : { imageUrl: source.imageUrl }),
+        trackPaths,
+      }),
     });
     if (!res.ok) {
       throw new Error((await res.text().catch(() => "")) || `Cover embed HTTP ${res.status}`);
     }
     const data = (await res.json()) as { updated?: number };
-    return data.updated ?? trackPaths.length;
+    const count = data.updated ?? trackPaths.length;
+    if (count > 0) {
+      bumpCoverArtCacheVersion();
+    }
+    return count;
+  };
+
+  const buildBulkAlbumItems = (): WriteTrackTagsItem[] => {
+    const cleanTitle = bulkAlbumTitle.trim();
+    const cleanAlbumArtist = bulkAlbumArtist.trim();
+    const albumArtistsList = parseMultiArtistsInput(cleanAlbumArtist);
+    const normalizedAlbumArtist =
+      albumArtistsList.length > 0 ? albumArtistsList.join("; ") : cleanAlbumArtist;
+    const cleanGenre = bulkGenre.trim();
+    const parsedYear = bulkYear.trim() ? Number.parseInt(bulkYear.trim(), 10) : undefined;
+    const validYear = parsedYear !== undefined && Number.isFinite(parsedYear) ? parsedYear : undefined;
+    const extraArtists = parseMultiArtistsInput(bulkTrackArtist);
+
+    return albumTracks
+      .filter((t) => Boolean(t.path && t.path.trim()))
+      .map((t) => {
+        const item: WriteTrackTagsItem = {
+          path: t.path!,
+          ...(cleanTitle ? { album: cleanTitle, clearAlbumMbid: true } : {}),
+          ...(normalizedAlbumArtist
+            ? {
+                albumArtist: normalizedAlbumArtist,
+                ...(albumArtistsList.length > 0 ? { albumArtistsList } : {}),
+                clearAlbumMbid: true,
+              }
+            : {}),
+          ...(cleanGenre ? { genre: cleanGenre } : {}),
+          ...(validYear !== undefined ? { year: validYear } : {}),
+        };
+
+        if (bulkArtistMode === "replace" && extraArtists.length > 0) {
+          item.artist = extraArtists.join("; ");
+          item.artistsList = extraArtists;
+          item.clearArtistMbid = true;
+        } else if (bulkArtistMode === "add" && extraArtists.length > 0) {
+          const existing =
+            Array.isArray(t.artists) && t.artists.length > 0
+              ? t.artists.map((a) => a.name).filter(Boolean)
+              : splitArtistString(t.artist);
+          const seen = new Set<string>();
+          const merged: string[] = [];
+          for (const name of [...existing, ...extraArtists]) {
+            const clean = name.trim();
+            if (!clean) continue;
+            const low = clean.toLowerCase();
+            if (!seen.has(low)) {
+              seen.add(low);
+              merged.push(clean);
+            }
+          }
+          if (merged.length > 0) {
+            item.artist = merged.join("; ");
+            item.artistsList = merged;
+            item.clearArtistMbid = true;
+          }
+        }
+        return item;
+      });
+  };
+
+  const handleApplyBulkAlbum = async () => {
+    if (!companionConnected) {
+      notify("Connect Gamify Companion to write tags to disk", { tone: "warning" });
+      return;
+    }
+    const items = buildBulkAlbumItems();
+    const trackPaths = items.map((i) => i.path);
+    if (trackPaths.length === 0) {
+      notify("No tracks with server file paths available to write", { tone: "warning" });
+      return;
+    }
+    const hasTagFields = Boolean(
+      bulkAlbumTitle.trim() ||
+        bulkAlbumArtist.trim() ||
+        bulkGenre.trim() ||
+        bulkYear.trim() ||
+        (bulkArtistMode !== "keep" && bulkTrackArtist.trim())
+    );
+    if (!hasTagFields && !customCoverDataUrl) {
+      notify("Enter at least one tag field or choose a cover image to apply", { tone: "warning" });
+      return;
+    }
+
+    setApplying(true);
+    setErrors([]);
+    setStatusMessage(hasTagFields ? "Writing bulk album tags to disk…" : "Updating album cover art…");
+    try {
+      let updatedTracks = 0;
+      let batchId = makeQuickBatchId("bulk-album");
+      if (hasTagFields) {
+        const summary = `Bulk Edit Album '${bulkAlbumTitle.trim() || activeAlbum?.name || "Album"}'`;
+        const res = await writeTrackTagsRemote(serverConfig, items, { batchId, summary });
+        updatedTracks = res.updated;
+        if (res.batchId) batchId = res.batchId;
+        if (res.errors.length > 0) setErrors(res.errors);
+      }
+
+      let coverEmbedded = 0;
+      if (customCoverDataUrl) {
+        setStatusMessage("Saving custom cover art…");
+        try {
+          coverEmbedded = await embedCoverArt({ imageDataUrl: customCoverDataUrl }, trackPaths);
+        } catch (coverErr) {
+          setErrors((prev) => [
+            ...prev,
+            coverErr instanceof Error ? coverErr.message : "Cover art save failed",
+          ]);
+        }
+      }
+
+      if (updatedTracks > 0 || coverEmbedded > 0) {
+        setDryRunDiffs(null);
+        // Optimistically update in-memory store so the album page reflects tag & cover changes immediately
+        const itemByPath = new Map(items.map((it) => [it.path, it]));
+        const nextAlbumName = bulkAlbumTitle.trim();
+        const nextAlbumArtist = bulkAlbumArtist.trim();
+        const nextGenre = bulkGenre.trim();
+        const nextYear = bulkYear.trim() ? Number.parseInt(bulkYear.trim(), 10) : undefined;
+        const nextCover = coverEmbedded > 0 && customCoverDataUrl ? customCoverDataUrl : undefined;
+        useEmifyStore.setState((s) => ({
+          albums: s.albums.map((a) =>
+            activeAlbum && a.id === activeAlbum.id
+              ? {
+                  ...a,
+                  ...(nextAlbumName ? { name: nextAlbumName } : {}),
+                  ...(nextAlbumArtist ? { artist: nextAlbumArtist } : {}),
+                  ...(nextGenre ? { genre: nextGenre } : {}),
+                  ...(nextYear !== undefined && Number.isFinite(nextYear) ? { year: nextYear } : {}),
+                  ...(nextCover ? { coverArtUrl: nextCover } : {}),
+                }
+              : a
+          ),
+          tracks: s.tracks.map((t) => {
+            const patch = t.path ? itemByPath.get(t.path) : undefined;
+            if (!patch) return t;
+            return {
+              ...t,
+              ...(patch.album ? { album: patch.album } : {}),
+              ...(patch.albumArtist ? { albumArtist: patch.albumArtist } : {}),
+              ...(patch.artist ? { artist: patch.artist } : {}),
+              ...(patch.artistsList
+                ? { artists: patch.artistsList.map((name) => ({ name })) }
+                : {}),
+              ...(patch.genre ? { genre: patch.genre } : {}),
+              ...(patch.year !== undefined ? { year: patch.year } : {}),
+              ...(nextCover ? { coverArtUrl: nextCover } : {}),
+            };
+          }),
+        }));
+
+        setStatusMessage("Syncing Navidrome in background…");
+        await resyncAfterQuickWrite(resyncLibrary);
+        const msg =
+          updatedTracks > 0 && coverEmbedded > 0
+            ? `Updated ${updatedTracks} track(s) & saved custom cover art`
+            : coverEmbedded > 0
+              ? `Saved custom cover art for ${coverEmbedded} track(s)`
+              : `Updated ${updatedTracks} track(s) (Undo batch ${batchId})`;
+        setStatusMessage(msg);
+        notify(msg, { tone: "success" });
+      } else {
+        setStatusMessage(null);
+        notify("No changes written", { tone: "warning" });
+      }
+    } catch (err) {
+      setStatusMessage(null);
+      const msg = err instanceof Error ? err.message : "Failed to apply bulk album edits";
+      setErrors([msg]);
+      notify(msg, { tone: "warning" });
+    } finally {
+      setApplying(false);
+    }
   };
 
   const handleApplyAlbumMatch = async () => {
@@ -666,11 +954,24 @@ export function QuickPicardModal({
       if (res.errors.length > 0) setErrors(res.errors);
 
       let coverEmbedded = 0;
-      if (embedCoverOnApply && selectedCandidate.coverUrl) {
+      if (customCoverDataUrl) {
+        setStatusMessage("Saving custom cover art…");
+        try {
+          coverEmbedded = await embedCoverArt(
+            { imageDataUrl: customCoverDataUrl },
+            items.map((i) => i.path)
+          );
+        } catch (coverErr) {
+          setErrors((prev) => [
+            ...prev,
+            coverErr instanceof Error ? coverErr.message : "Cover art embed failed",
+          ]);
+        }
+      } else if (embedCoverOnApply && selectedCandidate.coverUrl) {
         setStatusMessage("Embedding high-res cover art…");
         try {
           coverEmbedded = await embedCoverArt(
-            selectedCandidate.coverUrl,
+            { imageUrl: selectedCandidate.coverUrl },
             items.map((i) => i.path)
           );
         } catch (coverErr) {
@@ -844,9 +1145,18 @@ export function QuickPicardModal({
       if (res.errors.length > 0) setErrors(res.errors);
 
       let coverEmbedded = 0;
-      if (selectedTrackCoverUrl) {
+      if (customCoverDataUrl) {
         try {
-          coverEmbedded = await embedCoverArt(selectedTrackCoverUrl, [item.path]);
+          coverEmbedded = await embedCoverArt({ imageDataUrl: customCoverDataUrl }, [item.path]);
+        } catch (coverErr) {
+          setErrors((prev) => [
+            ...prev,
+            coverErr instanceof Error ? coverErr.message : "Cover art embed failed",
+          ]);
+        }
+      } else if (selectedTrackCoverUrl) {
+        try {
+          coverEmbedded = await embedCoverArt({ imageUrl: selectedTrackCoverUrl }, [item.path]);
         } catch (coverErr) {
           setErrors((prev) => [
             ...prev,
@@ -916,9 +1226,65 @@ export function QuickPicardModal({
     }
   };
 
+  const renderCustomCoverPicker = (fallbackCoverUrl?: string) => (
+    <div
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        const file = e.dataTransfer?.files?.[0];
+        if (file) handleCustomCoverFile(file);
+      }}
+      className="flex flex-wrap items-center gap-3 rounded-2xl border border-dashed border-white/15 bg-white/[0.025] p-3"
+    >
+      <div className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/10">
+        {customCoverDataUrl ? (
+          <img src={customCoverDataUrl} alt="Custom cover preview" className="h-full w-full object-cover" />
+        ) : fallbackCoverUrl ? (
+          <img src={fallbackCoverUrl} alt="Current cover" className="h-full w-full object-cover opacity-75" />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center">
+            <Image className="h-5 w-5 text-zinc-600" />
+          </div>
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="text-xs font-semibold text-white">
+          {customCoverDataUrl ? `Custom Cover: ${customCoverName ?? "Pasted image"}` : "Custom Cover Art"}
+        </div>
+        <p className="text-[11px] text-zinc-400">
+          Drop an image, upload a file, or press <kbd className="rounded bg-white/10 px-1 py-0.5 text-[10px] text-zinc-200">Ctrl+V</kbd> to paste from clipboard.
+        </p>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => coverFileInputRef.current?.click()}
+          className="ui-pressable inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.12]"
+        >
+          <Upload className="h-3.5 w-3.5 text-violet-300" />
+          Upload
+        </button>
+        {customCoverDataUrl && (
+          <button
+            type="button"
+            onClick={() => {
+              setCustomCoverDataUrl(null);
+              setCustomCoverName(null);
+            }}
+            className="ui-pressable inline-flex items-center rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-zinc-400 hover:bg-rose-500/15 hover:text-rose-200"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
   const modalTitle =
     effectiveMode === "album"
-      ? "Quick Picard Album Fix"
+      ? albumTab === "bulk"
+        ? "Edit Album Tags"
+        : "Quick Picard Album Fix"
       : effectiveMode === "track"
         ? "Quick Picard & Fingerprint Fix"
         : "Quick Artist Tag & Picard Fix";
@@ -991,6 +1357,17 @@ export function QuickPicardModal({
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          <input
+            ref={coverFileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) handleCustomCoverFile(file);
+              e.target.value = "";
+            }}
+          />
           {!companionConnected && (
             <div className="flex items-center gap-2 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
@@ -1003,6 +1380,159 @@ export function QuickPicardModal({
           {/* ===================== ALBUM MODE ===================== */}
           {effectiveMode === "album" && activeAlbum && (
             <div className="space-y-4" data-testid="quick-picard-album-view">
+              {/* Album Mode Tabs: Picard Match vs Bulk Edit Album */}
+              <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlbumTab("picard");
+                    setDryRunDiffs(null);
+                  }}
+                  className={`ui-pressable flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    albumTab === "picard"
+                      ? "bg-violet-600 text-white shadow"
+                      : "text-zinc-400 hover:bg-white/[0.06] hover:text-white"
+                  }`}
+                >
+                  Picard Match
+                </button>
+                <button
+                  type="button"
+                  data-testid="quick-picard-bulk-tab"
+                  onClick={() => {
+                    setAlbumTab("bulk");
+                    setDryRunDiffs(null);
+                  }}
+                  className={`ui-pressable flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    albumTab === "bulk"
+                      ? "bg-violet-600 text-white shadow"
+                      : "text-zinc-400 hover:bg-white/[0.06] hover:text-white"
+                  }`}
+                >
+                  Bulk Edit Album ({albumTracks.length} tracks)
+                </button>
+              </div>
+
+              {albumTab === "bulk" && (
+                <div className="space-y-4" data-testid="quick-picard-bulk-album-editor">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Album Title</label>
+                      <input
+                        type="text"
+                        aria-label="Bulk Album Title"
+                        value={bulkAlbumTitle}
+                        onChange={(e) => setBulkAlbumTitle(e.target.value)}
+                        placeholder={activeAlbum.name}
+                        className="w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Album Artist</label>
+                      <input
+                        type="text"
+                        aria-label="Bulk Album Artist"
+                        value={bulkAlbumArtist}
+                        onChange={(e) => setBulkAlbumArtist(e.target.value)}
+                        placeholder={activeAlbum.artist}
+                        className="w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Track Artists Action</label>
+                      <select
+                        aria-label="Bulk Track Artists Action"
+                        value={bulkArtistMode}
+                        onChange={(e) => setBulkArtistMode(e.target.value as "keep" | "add" | "replace")}
+                        className="w-full rounded-xl border border-white/10 bg-[#151624] px-3 py-2 text-xs text-white outline-none focus:border-violet-400"
+                      >
+                        <option value="keep">Keep existing per-track artists</option>
+                        <option value="add">Add artist(s) to every track (keep existing)</option>
+                        <option value="replace">Replace artist on every track</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">
+                        {bulkArtistMode === "add"
+                          ? "Artist(s) to Add (semicolon-separated)"
+                          : bulkArtistMode === "replace"
+                            ? "New Track Artist(s) (semicolon-separated)"
+                            : "Track Artist(s)"}
+                      </label>
+                      <input
+                        type="text"
+                        aria-label="Bulk Track Artist"
+                        disabled={bulkArtistMode === "keep"}
+                        value={bulkTrackArtist}
+                        onChange={(e) => setBulkTrackArtist(e.target.value)}
+                        placeholder={
+                          bulkArtistMode === "keep"
+                            ? "Select Add or Replace to edit track artists"
+                            : "e.g. Indie Game OST; Composer Name"
+                        }
+                        className="w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-400 disabled:opacity-40"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Year</label>
+                      <input
+                        type="number"
+                        aria-label="Bulk Album Year"
+                        value={bulkYear}
+                        onChange={(e) => setBulkYear(e.target.value)}
+                        placeholder="2024"
+                        className="w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Genre</label>
+                      <input
+                        type="text"
+                        aria-label="Bulk Album Genre"
+                        value={bulkGenre}
+                        onChange={(e) => setBulkGenre(e.target.value)}
+                        placeholder="Soundtrack, Electronic, etc."
+                        className="w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-400"
+                      />
+                    </div>
+                  </div>
+
+                  {renderCustomCoverPicker(activeAlbum.coverArtUrl)}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={previewingDiff || applying || !companionConnected}
+                      onClick={() => void runDryRunPreview(buildBulkAlbumItems())}
+                      className="ui-pressable inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.12] disabled:opacity-40"
+                    >
+                      {previewingDiff ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5 text-cyan-300" />
+                      )}
+                      Preview Diff
+                    </button>
+                    <button
+                      type="button"
+                      disabled={applying || !companionConnected}
+                      onClick={() => void handleApplyBulkAlbum()}
+                      data-testid="quick-picard-bulk-apply-btn"
+                      className="ui-pressable inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-violet-600/25 hover:bg-violet-500 disabled:opacity-40"
+                    >
+                      {applying ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                      Apply to All {albumTracks.length} Tracks
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {albumTab === "picard" && (
+                <>
               {/* Search bar */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
                 <input
@@ -1209,6 +1739,8 @@ export function QuickPicardModal({
                     Split Multi-Artist Credits
                   </button>
                 </div>
+              )}
+                </>
               )}
             </div>
           )}
@@ -1435,6 +1967,8 @@ export function QuickPicardModal({
                   </div>
                 </div>
               </div>
+
+              {renderCustomCoverPicker(selectedTrackCoverUrl ?? activeTrack.coverArtUrl)}
 
               {/* Track Action Buttons */}
               <div className="flex flex-wrap items-center gap-2">

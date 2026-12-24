@@ -1,4 +1,5 @@
 import { sendAutoFavorite } from "../../lib/androidAutoBridge";
+import { setSyncedSort } from "../../lib/uiPrefsSync";
 import {
   applyGamifyTagsToAlbum,
   applyGamifyTagsToAlbums,
@@ -1021,7 +1022,10 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
         sourceFilter: "all",
       }),
 
-    setLibrarySort: (librarySort) => set({ librarySort }),
+    setLibrarySort: (librarySort) => {
+      setSyncedSort("library", `${librarySort.field}:${librarySort.direction}`);
+      set({ librarySort });
+    },
 
     loadAlbumAndPlay: async (album) => {
       const provider = getActiveMusicProvider();

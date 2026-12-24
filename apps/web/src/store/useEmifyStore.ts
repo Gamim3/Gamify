@@ -128,8 +128,19 @@ audioEngine.setOnTrackEnded(() => {
     if (s.jamRole === "host") {
       s.jamPlaybackCommand("next");
     } else {
-      audioEngine.pause();
-      useEmifyStore.setState({ isPlaying: false });
+      // If the listener's Myxer/AutoMix already handed off smoothly into the next Jam queue
+      // track, let it keep playing smoothly until the host's jam_state_sync confirms position.
+      const nextJamTrack = s.queue[1] ?? null;
+      if (nextJamTrack && audioEngine.isHandedOffTrack(nextJamTrack.id)) {
+        useEmifyStore.setState({
+          currentTrack: nextJamTrack,
+          queueIndex: 1,
+          isPlaying: true,
+        });
+      } else {
+        audioEngine.pause();
+        useEmifyStore.setState({ isPlaying: false });
+      }
     }
     return;
   }
