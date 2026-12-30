@@ -1,6 +1,6 @@
 {
   "name": "@emify/desktop-electron",
-  "version": "2.8.2-dev",
+  "version": "2.8.2",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Gamify — Full Chromium Desktop Client with Native Rust Symphonia + cpal Audio Engine",

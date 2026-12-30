@@ -34,8 +34,8 @@ describe("Discover (ingest) always-visible on Full public builds", () => {
     expect(screen.queryByLabelText("Search YouTube Music or paste URL")).not.toBeInTheDocument();
   });
 
-  it("exposes synchronized 2.8.2-dev Full version", () => {
+  it("exposes synchronized 2.8.2 Full version", () => {
     expect(IS_GAMIFY_LITE).toBe(false);
-    expect(APP_VERSION).toBe("2.8.2-dev");
+    expect(APP_VERSION).toBe("2.8.2");
   });
 });

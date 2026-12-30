@@ -877,7 +877,7 @@ async function createWindow() {
       height: 860,
       minWidth: 960,
       minHeight: 640,
-      title: "Gamify Dev (2.8.2-dev)",
+      title: "Gamify",
       icon: fs.existsSync(iconPath) ? iconPath : undefined,
       frame: false,
       backgroundColor: "#0a0b10",

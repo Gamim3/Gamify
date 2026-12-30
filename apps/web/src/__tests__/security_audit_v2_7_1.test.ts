@@ -275,10 +275,10 @@ describe("v2.7.1 Security Audit (M13 Companion Session Token & Release Sync)", (
     expect(isInsecureRemoteCompanionUrl("")).toBe(false);
   });
 
-  it("synchronizes clean v2.8.2-dev version between appFlavor and @emify/web package.json", () => {
-    expect(webPkg.version).toBe("2.8.2-dev");
+  it("synchronizes clean v2.8.2 version between appFlavor and @emify/web package.json", () => {
+    expect(webPkg.version).toBe("2.8.2");
     if (!IS_GAMIFY_LITE) {
-      expect(APP_VERSION).toBe("2.8.2-dev");
+      expect(APP_VERSION).toBe("2.8.2");
     }
   });
 });

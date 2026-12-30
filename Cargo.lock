@@ -1055,7 +1055,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
 name = "emify-app"
-version = "2.8.2-dev"
+version = "2.8.2"
 dependencies = [
  "emify-audio",
  "emify-core",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "emify-audio"
-version = "2.8.2-dev"
+version = "2.8.2"
 dependencies = [
  "cpal",
  "dbus",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "emify-companion"
-version = "2.8.2-dev"
+version = "2.8.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "emify-core"
-version = "2.8.2-dev"
+version = "2.8.2"
 dependencies = [
  "emify-protocol",
  "md5",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "emify-protocol"
-version = "2.8.2-dev"
+version = "2.8.2"
 dependencies = [
  "chrono",
  "serde",
