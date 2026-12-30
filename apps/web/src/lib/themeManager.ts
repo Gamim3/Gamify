@@ -1,3 +1,4 @@
+import { IS_GAMIFY_LITE } from "./appFlavor";
 import type { ShaderPresetId } from "./webglShaders";
 
 export type GamifyThemeMode =
@@ -27,6 +28,7 @@ export interface CustomAccentConfig {
 
 export type AnimatedBackdropMode =
   | "off"
+  | "static-song"
   | "album-mesh"
   | "aurora"
   | "album-aurora"
@@ -142,7 +144,7 @@ export function getBackdropCapabilities(mode: AnimatedBackdropMode): BackdropCap
   if (mode === "off") {
     return { brightness: false, transparency: false, blur: false };
   }
-  if (mode === "album-mesh" || mode === "aurora" || mode === "album-aurora") {
+  if (mode === "static-song" || mode === "album-mesh" || mode === "aurora" || mode === "album-aurora") {
     return { brightness: true, transparency: true, blur: false };
   }
   return { brightness: true, transparency: true, blur: true };
@@ -151,6 +153,7 @@ export function getBackdropCapabilities(mode: AnimatedBackdropMode): BackdropCap
 const VALID_THEME_MODES = new Set<string>(THEME_PRESET_LIST.map((t) => t.id));
 const VALID_BACKDROP_MODES = new Set<string>([
   "off",
+  "static-song",
   "album-mesh",
   "aurora",
   "album-aurora",
@@ -163,6 +166,7 @@ const VALID_BACKDROP_MODES = new Set<string>([
 const THEME_MODE_KEY = "gamify_theme_mode_v1";
 const ACCENT_COLOR_KEY = "gamify_accent_color_v1";
 const BACKDROP_PREFS_KEY = "gamify_backdrop_prefs_v1";
+const LITE_GLASS_KEY = "gamify_lite_glass_v1";
 const CUSTOM_THEME_KEY = "gamify_custom_theme_v1";
 const CUSTOM_ACCENT_KEY = "gamify_custom_accent_v1";
 
@@ -543,6 +547,11 @@ export function applyThemePreferences(
   root.dataset.theme = mode;
   root.dataset.accent = accent;
   root.dataset.backdrop = loadBackdropPrefs().mode;
+  if (loadLiteGlassEnabled()) {
+    root.dataset.liteGlass = "true";
+  } else {
+    delete root.dataset.liteGlass;
+  }
   if (mode === "custom") {
     root.dataset.customBase = customTheme.base;
     const accentHex = customTheme.accent;
@@ -631,13 +640,66 @@ export function setAccentColor(accent: GamifyAccentColor): void {
 }
 
 const DEFAULT_BACKDROP_PREFS: BackdropPrefs = {
-  mode: "album-mesh",
+  mode: "static-song",
   intensity: 0.75,
   brightness: 1.0,
   blur: 0,
   customMediaUrl: "",
   customMediaKind: "image",
 };
+
+let cachedLiteGlassEnabled: boolean | null = null;
+const liteGlassListeners = new Set<() => void>();
+
+export function loadLiteGlassEnabled(): boolean {
+  if (IS_GAMIFY_LITE) return false;
+  if (cachedLiteGlassEnabled !== null) return cachedLiteGlassEnabled;
+  if (typeof localStorage === "undefined") return true;
+  try {
+    const raw = localStorage.getItem(LITE_GLASS_KEY);
+    if (raw === "false" || raw === "0") {
+      cachedLiteGlassEnabled = false;
+      return false;
+    }
+    if (raw === "true" || raw === "1") {
+      cachedLiteGlassEnabled = true;
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  cachedLiteGlassEnabled = true;
+  return true;
+}
+
+export function saveLiteGlassEnabled(enabled: boolean): boolean {
+  const next = IS_GAMIFY_LITE ? false : Boolean(enabled);
+  cachedLiteGlassEnabled = next;
+  try {
+    localStorage.setItem(LITE_GLASS_KEY, next ? "true" : "false");
+  } catch {
+    // ignore
+  }
+  if (typeof document !== "undefined") {
+    if (next) {
+      document.documentElement.dataset.liteGlass = "true";
+    } else {
+      delete document.documentElement.dataset.liteGlass;
+    }
+  }
+  liteGlassListeners.forEach((fn) => fn());
+  return next;
+}
+
+export function subscribeLiteGlassEnabled(listener: () => void): () => void {
+  liteGlassListeners.add(listener);
+  return () => liteGlassListeners.delete(listener);
+}
+
+export function resetLiteGlassCacheForTests(): void {
+  cachedLiteGlassEnabled = null;
+  cachedBackdropPrefs = null;
+}
 
 let cachedBackdropPrefs: BackdropPrefs | null = null;
 const backdropListeners = new Set<() => void>();

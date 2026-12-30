@@ -15,6 +15,7 @@ import {
   analyzeTrackPcmForMyxer,
   computeMyxerPlan,
   getCachedMyxerAnalysis,
+  hydrateCachedMyxerAnalysis,
   loadSavedMyxerPreset,
   loadSavedMyxerTuning,
   sanitizeMyxerTuning,
@@ -84,6 +85,7 @@ export interface AutoMixTelemetry {
   myxerMove?: MyxerMoveKind;
   myxerLabel?: string;
   preset?: MyxerStylePreset;
+  mode?: TransitionMode;
 }
 
 export const SWEET_FADE_INTRO_THRESHOLD_DB = -24;
@@ -1753,6 +1755,7 @@ export type EngineListener = (state: {
   duration: number;
   isPlaying: boolean;
   isTransitioning: boolean;
+  isPreparingTransition?: boolean;
   activeDeck: "A" | "B";
   autoMixStatus: AutoMixTelemetry | null;
   nextMyxerPreview?: MyxerPreviewBadge | null;
@@ -1809,7 +1812,7 @@ export class DualDeckAudioEngine {
   private isTransitioning = false;
   private standbyCorsFailed = false;
   private repeatMode: RepeatMode = "off";
-  private transitionMode: TransitionMode = "auto_mix";
+  private transitionMode: TransitionMode = IS_GAMIFY_LITE ? "auto_mix" : "myxer";
   private autoMixDurationSec = 7;
   private playPauseFadeEnabled = true;
   private playPauseFadeMs = 320;
@@ -1876,7 +1879,7 @@ export class DualDeckAudioEngine {
   private shuffleEnabled = false;
   private nextMyxerPlan: MyxerTransitionPlan | null = null;
   private myxerProbeInFlight = new Set<string>();
-  private myxerOutroBuffers = new Map<string, AudioBuffer>();
+  private myxerOutroBuffers = new Map<string, { buffer: AudioBuffer; offsetSec: number }>();
   private myxerLoopSource: AudioBufferSourceNode | null = null;
   private myxerLoopGain: GainNode | null = null;
   private myxerLiveTrackId: string | null = null;
@@ -1936,6 +1939,7 @@ export class DualDeckAudioEngine {
   // Native Rust (symphonia + cpal) playback controller (Desktop Electron & Tauri)
   private nativeAudio: NativeAudioController;
   private usingNativeRust = false;
+  private trayAttachedNative = false;
   private nativePositionSec = 0;
   private nativeDurationSec = 0;
   private nativeLastState: NativeAudioStateSnapshot | null = null;
@@ -1982,6 +1986,12 @@ export class DualDeckAudioEngine {
         if (this.repeatMode === "one" && this.currentTrack) {
           void this.nativeAudio.seek(0).then(() => this.nativeAudio.play());
           return;
+        }
+        if (this.trayAttachedNative && !this.shouldUseNativeAudio()) {
+          this.trayAttachedNative = false;
+          this.usingNativeRust = false;
+          this.handedOffTrackId = null;
+          this.nativeAudio.detachLiveTraySession();
         }
         this.isPlaying = false;
         this.emit();
@@ -2375,7 +2385,7 @@ export class DualDeckAudioEngine {
   }
 
   getFftSource(): "native_rust" | "android_visualizer" | "web_analyser" | "synthetic" {
-    if (this.nativeAudio.isActive() && this.nativeAudio.getLatestFft()) {
+    if ((this.nativeAudio.isSessionActive() || this.usingNativeRust) && this.nativeAudio.getLatestFft()) {
       return "native_rust";
     }
     if (this.readAndroidVisualizerFft()) {
@@ -2389,7 +2399,7 @@ export class DualDeckAudioEngine {
 
   getFrequencyData(): Uint8Array | null {
     // 1. Native Rust `emify-audio` real-time 32-band FFT spectrum
-    if (this.nativeAudio.isActive()) {
+    if (this.nativeAudio.isSessionActive() || this.usingNativeRust) {
       const nativeFft = this.nativeAudio.getLatestFft();
       if (nativeFft) return nativeFft;
     }
@@ -3621,13 +3631,33 @@ export class DualDeckAudioEngine {
     this.onTrackEndedCallback = cb;
   }
 
+  private shouldUseNativeAudio(): boolean {
+    if (!this.nativeAudio.isActive()) return false;
+    // Never hijack Myxer v3 into Native Rust audio unless user explicitly enabled
+    // Bit-Perfect or Exclusive DAC mode.
+    if (
+      this.transitionMode === "myxer" &&
+      !this.nativeAudio.isBitPerfect() &&
+      !this.nativeAudio.isExclusiveMode()
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   setTransitionMode(mode: TransitionMode) {
     const resolved: TransitionMode = IS_GAMIFY_LITE && mode === "myxer" ? "auto_mix" : mode;
     this.transitionMode = resolved;
-    this.nativeAudio.setTransition(
-      resolved === "myxer" ? "auto_mix" : resolved,
-      this.autoMixDurationSec
-    );
+    if (
+      resolved !== "myxer" ||
+      this.nativeAudio.isBitPerfect() ||
+      this.nativeAudio.isExclusiveMode()
+    ) {
+      this.nativeAudio.setTransition(
+        resolved === "myxer" ? "auto_mix" : resolved,
+        this.autoMixDurationSec
+      );
+    }
     this.refreshNextMyxerPlan();
     this.emit();
   }
@@ -3796,7 +3826,9 @@ export class DualDeckAudioEngine {
         return;
       }
     }
-    const cached = getCachedMyxerAnalysis(track.id, track.durationSecs || 0);
+    const cached =
+      getCachedMyxerAnalysis(track.id, track.durationSecs || 0) ??
+      (await hydrateCachedMyxerAnalysis(track.id, track.durationSecs || 0));
     if (cached && (!cached.abruptEnding || this.myxerOutroBuffers.has(track.id))) {
       return;
     }
@@ -3829,7 +3861,20 @@ export class DualDeckAudioEngine {
       saveCachedMyxerAnalysis(analysis);
 
       if (analysis.abruptEnding) {
-        this.myxerOutroBuffers.set(track.id, decoded);
+        // Crop to only the final 10 seconds so loop-out uses ~3.5 MiB instead of full-track PCM
+        const tailFrames = Math.min(decoded.length, Math.ceil(decoded.sampleRate * 10));
+        const startFrame = Math.max(0, decoded.length - tailFrames);
+        const tailBuf = ctx.createBuffer(
+          decoded.numberOfChannels,
+          tailFrames,
+          decoded.sampleRate
+        );
+        for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+          const srcData = decoded.getChannelData(ch);
+          tailBuf.copyToChannel(srcData.subarray(startFrame, startFrame + tailFrames), ch, 0);
+        }
+        const offsetSec = startFrame / decoded.sampleRate;
+        this.myxerOutroBuffers.set(track.id, { buffer: tailBuf, offsetSec });
         if (this.myxerOutroBuffers.size > 6) {
           const oldestKey = this.myxerOutroBuffers.keys().next().value;
           if (oldestKey) this.myxerOutroBuffers.delete(oldestKey);
@@ -3885,7 +3930,7 @@ export class DualDeckAudioEngine {
         const nativeDevs = await nativeAudioApi.listOutputDevices();
         if (nativeDevs.length > 0) {
           return nativeDevs.map((d) => ({
-            deviceId: d.isDefault ? "default" : d.id,
+            deviceId: d.id,
             label: d.isDefault ? `${d.name} (Default)` : d.name,
           }));
         }
@@ -4615,7 +4660,7 @@ export class DualDeckAudioEngine {
     this.setStandbyDeckTrack(track);
     this.applyReplayGainToDecks();
 
-    if (this.nativeAudio.isActive() && isNativeRustPlayableUrl(track?.streamUrl)) {
+    if (this.shouldUseNativeAudio() && isNativeRustPlayableUrl(track?.streamUrl)) {
       void this.nativeAudio.preloadNext(track!);
       return;
     }
@@ -4724,6 +4769,59 @@ export class DualDeckAudioEngine {
     el.addEventListener("loadedmetadata", onMeta, { once: true });
   }
 
+  getCurrentTime(): number {
+    if (!this.currentTrack || !this.isPlaying) return Number.NaN;
+    if (this.usingNativeRust) {
+      return Number.isFinite(this.nativePositionSec) && this.nativePositionSec >= 0
+        ? this.nativePositionSec
+        : 0;
+    }
+    if (this.currentTrack.streamUrl) {
+      const t = this.getActiveElement().currentTime;
+      return Number.isFinite(t) && t >= 0 ? t : 0;
+    }
+    return Number.isFinite(this.demoCurrentTime) && this.demoCurrentTime >= 0
+      ? this.demoCurrentTime
+      : 0;
+  }
+
+  /**
+   * Zero-blip reopen from Electron True Tray Destroy:
+   * Attaches the UI controls, progress bar, seek/volume, and FFT to the already-playing
+   * `emify-audio-daemon` track without restarting or interrupting audio. As soon as the track
+   * ends or the user starts another track, `DualDeckAudioEngine` releases back to WebAudio
+   * Myxer v3 (unless Bit-Perfect/Exclusive mode is explicitly enabled).
+   */
+  isUsingNativeRust(): boolean {
+    return this.usingNativeRust;
+  }
+
+  attachToLiveNativeTrayPlayback(track: Track, positionSecs: number, isPlaying: boolean): void {
+    this.playbackOpId++;
+    this.stopDemoTimer();
+    this.clearFadeTimer();
+    this.clearSeekMixTimers(false);
+    this.clearPlayPauseFade();
+    this.silenceNonActiveDecks("none");
+    this.usingFallbackDeck = false;
+    this.isTransitioning = false;
+    this.transitioningIntoTrackId = null;
+    this.autoMixStatus = null;
+    this.trayAttachedNative = true;
+    this.usingNativeRust = true;
+    this.handedOffTrackId = track.id;
+    this.currentTrack = track;
+    this.setActiveDeckTrack(track);
+    this.isPlaying = Boolean(isPlaying);
+    this.wantsPlay = Boolean(isPlaying);
+    this.nativePositionSec =
+      Number.isFinite(positionSecs) && positionSecs >= 0 ? positionSecs : 0;
+    this.nativeDurationSec = track.durationSecs || 0;
+    this.nativeAudio.attachToLiveTraySession(Boolean(isPlaying));
+    this.updateMediaSession(track, this.nativePositionSec);
+    this.emit();
+  }
+
   private async loadAndPlayWebAudioFallback(track: Track, autoPlay = true) {
     return this.loadAndPlay(track, autoPlay, true);
   }
@@ -4742,9 +4840,27 @@ export class DualDeckAudioEngine {
     const opId = ++this.playbackOpId;
     this.wantsPlay = autoPlay;
 
+    // If we are already attached to a live tray daemon session for this exact track, keep playing seamlessly!
+    if (
+      !skipNative &&
+      this.trayAttachedNative &&
+      this.usingNativeRust &&
+      autoPlay &&
+      this.handedOffTrackId === track.id
+    ) {
+      this.handedOffTrackId = null;
+      this.currentTrack = track;
+      this.setActiveDeckTrack(track);
+      this.isPlaying = true;
+      this.updateMediaSession(track, this.nativePositionSec);
+      this.emit();
+      return;
+    }
+
     // Native Rust (symphonia + cpal) playback path on Desktop Electron & Tauri
-    if (!skipNative && this.nativeAudio.isActive() && isNativeRustPlayableUrl(track.streamUrl)) {
+    if (!skipNative && this.shouldUseNativeAudio() && isNativeRustPlayableUrl(track.streamUrl)) {
       const isNativeHandoff = autoPlay && this.handedOffTrackId === track.id && this.usingNativeRust;
+      this.trayAttachedNative = false;
       this.handedOffTrackId = null;
       this.stopDemoTimer();
       this.clearFadeTimer();
@@ -4785,7 +4901,10 @@ export class DualDeckAudioEngine {
       // If native daemon failed to load, gracefully fall through to Web Audio!
       this.usingNativeRust = false;
     } else if (this.usingNativeRust) {
+      this.trayAttachedNative = false;
       this.usingNativeRust = false;
+      this.handedOffTrackId = null;
+      this.nativeAudio.detachLiveTraySession();
       void this.nativeAudio.stop();
     }
 
@@ -4811,6 +4930,8 @@ export class DualDeckAudioEngine {
       this.syncUntaggedLoudnessState(true);
       this.demoCurrentTime = 0;
       this.silenceNonActiveDecks(this.activeDeck);
+      this.setDeckCrossfadeGain(this.activeDeck, 1.0);
+      this.assertDeckNeutral(this.activeDeck);
       this.applyReplayGainToDecks();
 
       activeDeckEl.volume = this.getDeckNominalVolume();
@@ -4863,6 +4984,8 @@ export class DualDeckAudioEngine {
     const active = this.getActiveDeckElement();
     const standby = this.getStandbyElement();
     this.silenceNonActiveDecks(this.activeDeck);
+    this.setDeckCrossfadeGain(this.activeDeck, 1.0);
+    this.assertDeckNeutral(this.activeDeck);
     this.resetDeckFilters();
 
     if (track.streamUrl) {
@@ -4970,7 +5093,7 @@ export class DualDeckAudioEngine {
     }
     const canMixSkip =
       autoPlay &&
-      (this.dynamicSkipEnabled || this.smartSkipEnabled) &&
+      (this.dynamicSkipEnabled || this.smartSkipEnabled || this.transitionMode === "myxer") &&
       this.isPlaying &&
       !this.usingNativeRust &&
       !this.usingFallbackDeck &&
@@ -5212,6 +5335,19 @@ export class DualDeckAudioEngine {
       this.isTransitioning = false;
       this.transitioningIntoTrackId = null;
       this.autoMixStatus = null;
+      const deferredNext = this.pendingPreloadAfterTransition;
+      this.pendingPreloadAfterTransition = null;
+      if (errName !== "NotAllowedError") {
+        // Recover from transient standby AbortError / media stall by falling back directly to loadAndPlay
+        // instead of stalling silently on the newly selected track!
+        this.silenceNonActiveDecks("none");
+        this.resetDeckFilters();
+        await this.loadAndPlay(track, true, false, 0);
+        if (deferredNext) {
+          this.preloadNext(deferredNext);
+        }
+        return;
+      }
       this.silenceNonActiveDecks(outgoingDeckId);
       this.resetDeckFilters();
       this.isPlaying = false;
@@ -5223,6 +5359,24 @@ export class DualDeckAudioEngine {
     this.activeDeck = incomingDeckId;
     this.setActiveDeckTrack(track);
     this.isTransitioning = true;
+    const isMyxerMode = this.transitionMode === "myxer";
+    this.autoMixStatus = {
+      outgoingBpm: outgoingTrack?.bpm,
+      incomingBpm: track.bpm,
+      stretchRatio: cuePlan.stretchRatio,
+      progressPct: 0,
+      eqSweep,
+      compatibilityScore: cuePlan.compatibilityScore,
+      cueInSec: cuePlan.cueInSec,
+      loudnessDeltaDb: cuePlan.loudnessDeltaDb,
+      mode: this.transitionMode,
+      ...(isMyxerMode
+        ? {
+            myxerLabel: "Quick Mix",
+            preset: this.myxerPreset,
+          }
+        : {}),
+    };
     this.emit();
 
     const steps = Math.max(12, Math.round(crossfadeSecs * 15));
@@ -5264,6 +5418,13 @@ export class DualDeckAudioEngine {
         compatibilityScore: cuePlan.compatibilityScore,
         cueInSec: cuePlan.cueInSec,
         loudnessDeltaDb: cuePlan.loudnessDeltaDb,
+        mode: this.transitionMode,
+        ...(isMyxerMode
+          ? {
+              myxerLabel: "Quick Mix",
+              preset: this.myxerPreset,
+            }
+          : {}),
       };
       this.emit();
 
@@ -5317,6 +5478,10 @@ export class DualDeckAudioEngine {
       return;
     }
     if (this.currentTrack.streamUrl) {
+      if (!this.isPlaying && !this.getActiveElement().getAttribute("src")) {
+        await this.loadAndPlay(this.currentTrack, true, false, this.nativePositionSec);
+        return;
+      }
       if (this.isPlaying) {
         this.wantsPlay = false;
         this.clearSeekMixTimers(false);
@@ -5482,6 +5647,12 @@ export class DualDeckAudioEngine {
     if (this.usingNativeRust) {
       this.silenceNonActiveDecks("none");
       void this.nativeAudio.pause();
+      if (this.trayAttachedNative && !this.shouldUseNativeAudio()) {
+        this.trayAttachedNative = false;
+        this.usingNativeRust = false;
+        this.handedOffTrackId = null;
+        this.nativeAudio.detachLiveTraySession();
+      }
       this.isPlaying = false;
       this.emit();
       return;
@@ -5533,8 +5704,10 @@ export class DualDeckAudioEngine {
     this.demoCurrentTime = 0;
     this.usingFallbackDeck = false;
     this.syncUntaggedLoudnessState(true);
-    if (this.usingNativeRust) {
+    if (this.usingNativeRust || this.trayAttachedNative) {
+      this.trayAttachedNative = false;
       this.usingNativeRust = false;
+      this.nativeAudio.detachLiveTraySession();
       void this.nativeAudio.stop();
     }
     this.nativePositionSec = 0;
@@ -6541,12 +6714,18 @@ export class DualDeckAudioEngine {
       this.audioCtx &&
       this.vocalStage
     ) {
-      const outroBuf = this.myxerOutroBuffers.get(outgoingTrack.id);
-      if (outroBuf && outroBuf.duration > 3) {
+      const outroEntry = this.myxerOutroBuffers.get(outgoingTrack.id);
+      const outroBuf = outroEntry?.buffer;
+      if (outroEntry && outroBuf && outroBuf.duration > 3) {
         try {
           const bpm = plan.outgoingBpm ?? 120;
           const loopLen = Math.min(4.0, Math.max(1.2, (60 / bpm) * plan.loopBeatCount));
-          const loopEnd = Math.max(loopLen + 0.1, outroBuf.duration - 0.15);
+          const fullDur = outroEntry.offsetSec + outroBuf.duration;
+          const fullLoopEnd = Math.max(outroEntry.offsetSec + loopLen + 0.1, fullDur - 0.15);
+          const loopEnd = Math.min(
+            outroBuf.duration,
+            Math.max(loopLen + 0.1, fullLoopEnd - outroEntry.offsetSec)
+          );
           const loopStart = Math.max(0, loopEnd - loopLen);
           const src = this.audioCtx.createBufferSource();
           src.buffer = outroBuf;
@@ -7078,6 +7257,7 @@ export class DualDeckAudioEngine {
         duration,
         isPlaying: this.isPlaying,
         isTransitioning: this.isTransitioning,
+        isPreparingTransition: Boolean(this.transitioningIntoTrackId),
         activeDeck: this.activeDeck,
         autoMixStatus: this.autoMixStatus,
         nextMyxerPreview: this.getNextMyxerPreview(),

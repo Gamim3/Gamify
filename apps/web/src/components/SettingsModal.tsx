@@ -89,14 +89,17 @@ import {
   loadBackdropPrefs,
   loadCustomAccent,
   loadCustomTheme,
+  loadLiteGlassEnabled,
   loadThemeMode,
   mixHex,
+  saveLiteGlassEnabled,
   setAccentColor,
   setBackdropPrefs,
   setCustomAccent,
   setCustomTheme,
   setThemeMode,
   subscribeBackdropPrefs,
+  subscribeLiteGlassEnabled,
   type AnimatedBackdropMode,
   type CustomAccentConfig,
   type CustomThemeConfig,
@@ -445,6 +448,11 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
     loadBackdropPrefs,
     loadBackdropPrefs
   );
+  const liteGlassEnabled = useSyncExternalStore(
+    subscribeLiteGlassEnabled,
+    loadLiteGlassEnabled,
+    loadLiteGlassEnabled
+  );
   const backdropFileInputRef = useRef<HTMLInputElement>(null);
   const featureConfig = useFeatureConfig();
   const [configureOpen, setConfigureOpen] = useState(false);
@@ -671,6 +679,28 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
   const nativeBridge = getNativeBridge();
   const nativeOfflineDiskAvailable = nativeBridge.offlineFs.available;
   const gciPlatformSupported = isGciPlatformSupported(nativeBridge.platform);
+  const supportsCloseToTray =
+    nativeBridge.isDesktop && typeof nativeBridge.desktop?.setCloseToTray === "function";
+  const [closeToTray, setCloseToTray] = useState(true);
+
+  useEffect(() => {
+    if (!isOpen || !supportsCloseToTray) return;
+    let cancelled = false;
+    void nativeBridge.desktop?.getPrefs?.().then((prefs) => {
+      if (!cancelled && typeof prefs?.closeToTray === "boolean") {
+        setCloseToTray(prefs.closeToTray);
+      }
+    });
+    const unsubPrefs = nativeBridge.desktop?.onPrefsChanged?.((prefs) => {
+      if (!cancelled && typeof prefs?.closeToTray === "boolean") {
+        setCloseToTray(prefs.closeToTray);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubPrefs?.();
+    };
+  }, [isOpen, supportsCloseToTray, nativeBridge]);
 
   const setServerModalOpen = useEmifyStore((s) => s.setServerModalOpen);
   const setEqModalOpen = useEmifyStore((s) => s.setEqModalOpen);
@@ -1890,6 +1920,44 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                 )}
               </div>
 
+              {/* Lite Glass (Once-Per-Song) */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-zinc-100">
+                    Lite Glass (Once-Per-Song)
+                  </div>
+                  <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
+                    Bakes one pre-blurred album backdrop per song change and replaces live GPU{" "}
+                    <code className="text-zinc-300">backdrop-filter</code> passes with tinted glass
+                    surfaces to save RAM &amp; GPU power.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={liteGlassEnabled}
+                  aria-label="Lite Glass (Once-Per-Song)"
+                  data-testid="lite-glass-toggle"
+                  onClick={() => {
+                    const next = saveLiteGlassEnabled(!liteGlassEnabled);
+                    if (next && backdropPrefs.mode !== "off" && backdropPrefs.mode !== "custom-media") {
+                      setBackdropPrefs({ mode: "static-song" });
+                    }
+                  }}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition ${
+                    liteGlassEnabled
+                      ? "border-violet-400/60 bg-violet-500/80"
+                      : "border-white/15 bg-white/10"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      liteGlassEnabled ? "translate-x-5" : "translate-x-1"
+                    }`}
+                  />
+                </button>
+              </div>
+
               {/* Background */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -1906,6 +1974,7 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                   {(
                     [
                       { id: "off", label: "Off", animated: false },
+                      { id: "static-song", label: "Lite Glass (Once-Per-Song)", animated: false },
                       { id: "album-mesh", label: "Album Mesh", animated: false },
                       { id: "aurora", label: "Aurora", animated: true },
                       { id: "album-aurora", label: "Album Aurora", animated: true },
@@ -2450,6 +2519,61 @@ export function SettingsModal({ open: propOpen, onClose: propOnClose }: Settings
                   );
                 })}
               </div>
+
+              {supportsCloseToTray && (
+                <div className="gamify-settings-inset mt-2 space-y-2.5 rounded-xl px-3.5 py-3">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Window Close Button Behavior
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+                        Choose whether clicking the window close button minimizes Gamify into the
+                        system tray (~180 MiB RAM, keeps Myxer v3 &amp; Endless Queue playing) or
+                        quits Gamify completely.
+                      </p>
+                    </div>
+                    <div className="inline-flex shrink-0 rounded-lg border border-white/10 bg-black/25 p-0.5 text-[11px] font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (closeToTray) return;
+                          setCloseToTray(true);
+                          void nativeBridge.desktop?.setCloseToTray?.(true);
+                          notify("Window close will minimize Gamify to the system tray", {
+                            tone: "success",
+                          });
+                        }}
+                        className={`rounded-md px-2.5 py-1 transition ${
+                          closeToTray
+                            ? "bg-violet-500/30 text-violet-100 shadow-sm"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Close to Tray
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!closeToTray) return;
+                          setCloseToTray(false);
+                          void nativeBridge.desktop?.setCloseToTray?.(false);
+                          notify("Window close will quit Gamify completely", {
+                            tone: "default",
+                          });
+                        }}
+                        className={`rounded-md px-2.5 py-1 transition ${
+                          !closeToTray
+                            ? "bg-rose-500/25 text-rose-100 shadow-sm"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Quit Completely
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* 1b2. Language & Accessibility (Romanized Lyrics & Translated Metadata) */}

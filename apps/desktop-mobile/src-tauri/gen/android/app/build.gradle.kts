@@ -23,8 +23,8 @@ android {
         applicationId = "dev.emify.client"
         minSdk = 24
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "2008002").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "2.8.2-dev")
     }
     buildTypes {
         getByName("debug") {

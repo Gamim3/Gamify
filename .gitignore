@@ -44,6 +44,7 @@ gamify_auto_config.json
 .directory
 Thumbs.db
 dist-electron/
+apps/desktop-electron/dist-headless/
 backups/
 
 # Private local plugins

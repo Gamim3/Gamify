@@ -239,21 +239,47 @@ impl ResolvedMedia {
         let trimmed = uri.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let client = reqwest::blocking::Client::builder()
+                .http1_only()
+                .user_agent("Gamify/2.8.2")
+                .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .map_err(|e| DecodeError::Http(e.to_string()))?;
 
-            let mut resp = client
-                .get(trimmed)
-                .send()
-                .map_err(|e| DecodeError::Http(e.to_string()))?;
-
-            if !resp.status().is_success() {
-                return Err(DecodeError::Http(format!(
-                    "HTTP {} fetching audio stream",
-                    resp.status()
-                )));
+            const MAX_HTTP_ATTEMPTS: u32 = 3;
+            let mut resp_opt = None;
+            let mut last_err = String::new();
+            for attempt in 1..=MAX_HTTP_ATTEMPTS {
+                match client.get(trimmed).send() {
+                    Ok(r) => {
+                        let status = r.status();
+                        if status.is_success() {
+                            resp_opt = Some(r);
+                            break;
+                        }
+                        let code = status.as_u16();
+                        last_err = format!("HTTP {status} fetching audio stream");
+                        if matches!(code, 502 | 503 | 504) && attempt < MAX_HTTP_ATTEMPTS {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                250 * u64::from(attempt),
+                            ));
+                            continue;
+                        }
+                        return Err(DecodeError::Http(last_err));
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        if attempt < MAX_HTTP_ATTEMPTS {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                250 * u64::from(attempt),
+                            ));
+                            continue;
+                        }
+                        return Err(DecodeError::Http(last_err));
+                    }
+                }
             }
+            let mut resp = resp_opt.ok_or_else(|| DecodeError::Http(last_err))?;
 
             let content_type = resp
                 .headers()
@@ -876,6 +902,7 @@ pub struct StereoResampler {
     prev_l: f32,
     prev_r: f32,
     initialized: bool,
+    target_rate: Option<u32>,
 }
 
 impl Default for StereoResampler {
@@ -891,7 +918,30 @@ impl StereoResampler {
             prev_l: 0.0,
             prev_r: 0.0,
             initialized: false,
+            target_rate: None,
         }
+    }
+
+    pub fn with_target_rate(target_sr: u32) -> Self {
+        Self {
+            frac_pos: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            initialized: false,
+            target_rate: Some(target_sr),
+        }
+    }
+
+    pub fn set_target_rate(&mut self, target_sr: u32) {
+        if self.target_rate != Some(target_sr) {
+            self.target_rate = Some(target_sr);
+            self.frac_pos = 0.0;
+            self.initialized = false;
+        }
+    }
+
+    pub fn target_rate(&self) -> Option<u32> {
+        self.target_rate
     }
 
     pub fn reset(&mut self) {

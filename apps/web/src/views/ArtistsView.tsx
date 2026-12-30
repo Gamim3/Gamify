@@ -6,6 +6,7 @@ import {
   type MergedArtistSummary,
 } from "../lib/smartQueueFlowEngine";
 import { filterArtists } from "../lib/trackQuery";
+import { isThinViewEnabled, thinQueryArtistsPage } from "../lib/thinViewBridge";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { SUBPAGE_SELECT_CLASS, SubpageToolbar } from "../components/SubpageToolbar";
 import { ArtistContextMenu, type ArtistContextMenuState } from "../components/ArtistContextMenu";
@@ -18,6 +19,11 @@ export function ArtistsView() {
   const artists = useEmifyStore((s) => s.artists);
   const albums = useEmifyStore((s) => s.albums);
   const tracks = useEmifyStore((s) => s.tracks);
+  const totalArtistCount = useEmifyStore((s) => s.totalArtistCount);
+  const totalAlbumCount = useEmifyStore((s) => s.totalAlbumCount);
+  const thinViewActive = useEmifyStore((s) => s.thinViewActive);
+  const demoMode = useEmifyStore((s) => s.serverConfig.demoMode);
+  const getCatalogServerKey = useEmifyStore((s) => s.getCatalogServerKey);
   const genres = useEmifyStore((s) => s.genres);
   const searchQuery = useEmifyStore((s) => s.searchQuery);
   const setSearchQuery = useEmifyStore((s) => s.setSearchQuery);
@@ -36,15 +42,47 @@ export function ArtistsView() {
   const [extraFilter, setExtraFilter] = useState<"all" | "loved" | "2plus" | "5plus">("all");
   const [renderCount, setRenderCount] = useState(ARTIST_RENDER_BATCH);
   const [locTick, setLocTick] = useState(0);
+  const [thinArtists, setThinArtists] = useState<typeof artists>([]);
+  const [thinArtistTotal, setThinArtistTotal] = useState(0);
   const sentinelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!thinViewActive || demoMode || !isThinViewEnabled()) {
+      setThinArtists([]);
+      setThinArtistTotal(0);
+      return;
+    }
+    let cancelled = false;
+    void thinQueryArtistsPage(getCatalogServerKey(), {
+      query: deferredSearch.trim() || undefined,
+      sort: sortOrder,
+      offset: 0,
+      limit: Math.max(renderCount + ARTIST_RENDER_BATCH, 120),
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setThinArtists(res.artists);
+          setThinArtistTotal(res.total);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [thinViewActive, demoMode, deferredSearch, sortOrder, renderCount, getCatalogServerKey]);
 
   useEffect(() => subscribeLocalizationCache(() => setLocTick((n) => n + 1)), []);
 
   // Merge duplicate / translated artist entries (e.g. "初音ミク" + "Hatsune Miku") into a single card
-  const mergedArtists = useMemo<MergedArtistSummary[]>(
-    () => mergeTranslatedArtistSummaries(artists),
-    [artists, locTick]
-  );
+  const mergedArtists = useMemo<MergedArtistSummary[]>(() => {
+    if (thinArtists.length === 0) return mergeTranslatedArtistSummaries(artists);
+    const seen = new Set(artists.map((a) => a.name.toLowerCase()));
+    const combined = [
+      ...artists,
+      ...thinArtists.filter((a) => !seen.has(a.name.toLowerCase())),
+    ];
+    return mergeTranslatedArtistSummaries(combined);
+  }, [artists, thinArtists, locTick]);
 
   // Pre-index tracks by artistId and lowercase artist name once in O(M) instead of O(N*M) per render
   const { artistMeta, tracksByArtistId, tracksByArtistName } = useMemo(() => {
@@ -196,8 +234,14 @@ export function ArtistsView() {
       <SubpageToolbar
         eyebrow="LIBRARY · ARTISTS"
         title="Artists"
-        countLabel={`${filtered.length} / ${mergedArtists.length}`}
-        metaPills={[`${albums.length.toLocaleString()} albums`]}
+        countLabel={`${filtered.length} / ${
+          thinViewActive
+            ? Math.max(mergedArtists.length, thinArtistTotal, totalArtistCount)
+            : mergedArtists.length
+        }`}
+        metaPills={[
+          `${(thinViewActive && totalAlbumCount > 0 ? totalAlbumCount : albums.length).toLocaleString()} albums`,
+        ]}
         searchValue={searchQuery}
         onSearchChange={setSearchQuery}
         searchPlaceholder="Filter artists…"

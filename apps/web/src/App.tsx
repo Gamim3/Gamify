@@ -65,6 +65,8 @@ import { realtimeClient } from "./lib/realtimeClient";
 import { applyCustomCss } from "./lib/customCssTheme";
 import { IS_GAMIFY_LITE } from "./lib/appFlavor";
 import { audioEngine } from "./lib/audioEngine";
+import { getMemorySaverSnapshot, useMemorySaver } from "./lib/memorySaver";
+import { getLastBakedBackdropUrl, revokeStaticSongBackdrop } from "./lib/staticSongBackdrop";
 import { applyThemePreferences } from "./lib/themeManager";
 import {
   hydrateLocalizationCacheFromCompanion,
@@ -90,7 +92,7 @@ import { setLyricsPlusSidecarContext } from "./lib/lyricsPlusClient";
 import { companionAuthHeaders, getActiveSubsonicClient } from "./store/clientContext";
 import { useEmifyStore } from "./store/useEmifyStore";
 import { notify } from "./store/useToastStore";
-import type { LyricLine } from "./types/music";
+import type { LyricLine, Track } from "./types/music";
 import { SettingsWave4Portal } from "./views/SettingsView";
 import { AlbumDetailView } from "./views/AlbumDetailView";
 import { AlbumsView } from "./views/AlbumsView";
@@ -765,7 +767,179 @@ export function App() {
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shellMinimizedParked, setShellMinimizedParked] = useState(false);
+  const memorySaver = useMemorySaver();
   const featureConfig = useFeatureConfig();
+
+  // Tier 1A — Wayland Unfocused / Covered (15s timer, window stays visually intact!):
+  // Pauses heavy visual effects & purges Blink/V8 caches after 15s unfocused (repeating every 60s)
+  // WITHOUT setting shellMinimizedParked so a visible window on a second monitor never turns black.
+  useEffect(() => {
+    const isUnfocusedVisible =
+      memorySaver.enabled &&
+      memorySaver.unfocused &&
+      !memorySaver.minimizedHidden &&
+      !memorySaver.hidden;
+    if (!isUnfocusedVisible) {
+      return;
+    }
+    let repeatTimer: number | null = null;
+    let pausedByTimer = false;
+    const initialTimer = window.setTimeout(() => {
+      pausedByTimer = true;
+      if (typeof document !== "undefined") {
+        document.documentElement.dataset.effectsPaused = "true";
+      }
+      try {
+        void getNativeBridge().desktop?.purgeRendererMemory?.();
+      } catch {
+        // ignore
+      }
+      repeatTimer = window.setInterval(() => {
+        try {
+          void getNativeBridge().desktop?.purgeRendererMemory?.();
+        } catch {
+          // ignore
+        }
+      }, 60_000);
+    }, 15_000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      if (repeatTimer !== null) window.clearInterval(repeatTimer);
+      if (
+        pausedByTimer &&
+        typeof document !== "undefined" &&
+        !getMemorySaverSnapshot().shouldPauseEffects
+      ) {
+        delete document.documentElement.dataset.effectsPaused;
+      }
+    };
+  }, [
+    memorySaver.enabled,
+    memorySaver.unfocused,
+    memorySaver.minimizedHidden,
+    memorySaver.hidden,
+  ]);
+
+  // Tier 1B — Myxer-Safe Minimize (1.5s timer): after 1500ms minimized/hidden, unmount heavy React
+  // shell views and purge Chromium/WebKit image caches + V8 heap WITHOUT navigating to about:blank
+  // or touching DualDeckAudioEngine, so live WebAudio Myxer v3 DJ mixes stay uninterrupted.
+  useEffect(() => {
+    const isHiddenForMinimize =
+      memorySaver.minimizedHidden || (memorySaver.hidden && memorySaver.enabled);
+    if (!isHiddenForMinimize) {
+      setShellMinimizedParked(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShellMinimizedParked(true);
+      revokeStaticSongBackdrop(getLastBakedBackdropUrl());
+      try {
+        void getNativeBridge().desktop?.purgeRendererMemory?.();
+      } catch {
+        // ignore
+      }
+    }, 1500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [memorySaver.minimizedHidden, memorySaver.hidden, memorySaver.enabled]);
+
+  // Tier 2 — Electron True Tray Destroy Snapshot Handoff:
+  // Serializes live playback/queue/Myxer state and pauses WebAudio right as main process hands off
+  // to headless emify-audio-daemon so there is zero double audio.
+  useEffect(() => {
+    const desktop = getNativeBridge().desktop;
+    if (!desktop?.onPrepareTrayHandoff) return;
+    return desktop.onPrepareTrayHandoff((reqId) => {
+      const st = useEmifyStore.getState();
+      const engineTime = audioEngine.getCurrentTime();
+      const positionSecs =
+        Number.isFinite(engineTime) && engineTime >= 0 ? engineTime : st.currentTime || 0;
+      const nativeAudioAlreadyActive = audioEngine.isUsingNativeRust();
+      const snapshot: Record<string, unknown> = {
+        currentTrack: st.currentTrack,
+        queue: st.queue,
+        queueIndex: st.queueIndex,
+        positionSecs,
+        isPlaying: st.isPlaying,
+        nativeAudioAlreadyActive,
+        volume: st.volume,
+        muted: st.volume <= 0,
+        playbackSpeed: st.eqSettings.playbackSpeed,
+        eqSettings: st.eqSettings,
+        replayGainMode: st.eqSettings.replayGain,
+        karaokeSettings: {
+          enabled: st.karaokeEnabled,
+          attenuation: st.vocalAttenuation,
+        },
+        transitionMode: st.transitionMode,
+        myxerPreset: st.myxerPreset,
+        myxerTuning: st.myxerTuning,
+        infiniteQueue: st.infiniteQueue,
+        smartQueueMode: st.smartQueueMode,
+        repeatMode: st.repeatMode,
+        shuffle: st.shuffle,
+        serverKey: st.getCatalogServerKey?.() ?? "",
+      };
+      if (!nativeAudioAlreadyActive) {
+        audioEngine.pause();
+      }
+      desktop.sendTrayHandoffSnapshot?.(reqId, snapshot);
+    });
+  }, []);
+
+  // Zero-Blip Reopen From Tray: once authenticated, check if emify-audio-daemon is actively playing
+  // a headless tray session and attach DualDeckAudioEngine to it with 0ms audio interruption.
+  const traySessionConsumedRef = useRef(false);
+  useEffect(() => {
+    if (traySessionConsumedRef.current) return;
+    if (sessionStatus !== "authenticated" && sessionStatus !== "demo") return;
+    const consumeTraySession = getNativeBridge().desktop?.consumeTraySession;
+    if (!consumeTraySession) return;
+    traySessionConsumedRef.current = true;
+    void consumeTraySession()
+      .then((session) => {
+        if (!session || !session.active || !session.currentTrack) return;
+        const track = session.currentTrack as Track;
+        const queue =
+          Array.isArray(session.queue) && session.queue.length > 0
+            ? (session.queue as Track[])
+            : [track];
+        const queueIndex =
+          typeof session.queueIndex === "number" &&
+          session.queueIndex >= 0 &&
+          session.queueIndex < queue.length
+            ? session.queueIndex
+            : Math.max(0, queue.findIndex((t) => t.id === track.id));
+        const positionSecs =
+          typeof session.positionSecs === "number" &&
+          Number.isFinite(session.positionSecs) &&
+          session.positionSecs >= 0
+            ? session.positionSecs
+            : 0;
+        const playing = Boolean(session.isPlaying);
+        useEmifyStore.setState({
+          queue,
+          queueIndex,
+          currentTrack: track,
+          isPlaying: playing,
+          currentTime: positionSecs,
+          duration: track.durationSecs || 0,
+        });
+        if (
+          typeof session.volume === "number" &&
+          Number.isFinite(session.volume) &&
+          Math.abs(session.volume - useEmifyStore.getState().volume) > 0.005
+        ) {
+          useEmifyStore.getState().setVolume(Math.max(0, Math.min(1, session.volume)));
+        }
+        audioEngine.attachToLiveNativeTrayPlayback(track, positionSecs, playing);
+      })
+      .catch(() => {
+        // ignore tray session consumption errors
+      });
+  }, [sessionStatus]);
 
   useEffect(() => {
     if (sessionStatus !== "authenticated") return;
@@ -989,7 +1163,8 @@ export function App() {
     let lastMprisPush = 0;
     let lastMprisKey = "";
     const pushMprisSnapshot = (st: ReturnType<typeof useEmifyStore.getState>, force = false) => {
-      const push = win.__GAMIFY_NATIVE__?.desktop?.updateMprisState;
+      const push =
+        win.__GAMIFY_NATIVE__?.desktop?.updateMprisState ?? bridge.desktop?.updateMprisState;
       if (!push) return;
       const now = Date.now();
       const key = `${st.currentTrack?.id ?? ""}|${st.isPlaying}|${Math.round(st.volume * 100)}`;
@@ -1494,6 +1669,21 @@ export function App() {
         <DesktopMiniPlayerShell />
         <ToastContainer />
       </>
+    );
+  }
+
+  if (
+    shellMinimizedParked &&
+    (sessionStatus === "authenticated" || sessionStatus === "demo")
+  ) {
+    return (
+      <div
+        data-minimized-parked="true"
+        className="flex h-dvh w-full flex-col overflow-hidden bg-[#08090f]"
+      >
+        <RootFloatingLyricsController />
+        <RootAutoOfflineController />
+      </div>
     );
   }
 

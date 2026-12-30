@@ -6,6 +6,7 @@ import { createConnectJamSlice } from "./slices/connectJamSlice";
 import { createOfflineSlice } from "./slices/offlineSlice";
 import {
   createPlaybackSlice,
+  isMultiSkipPending,
   maybeSubmitScrobble,
   persistActiveQueueState,
 } from "./slices/playbackSlice";
@@ -83,7 +84,11 @@ useEmifyStore.subscribe((state, prev) => {
 audioEngine.subscribe((eng) => {
   const prevState = useEmifyStore.getState();
   const clearFinishedSmartSkip =
-    prevState.isTransitioning && !eng.isTransitioning && prevState.smartSkipTarget !== null;
+    prevState.smartSkipTarget !== null &&
+    !eng.isTransitioning &&
+    !eng.isPreparingTransition &&
+    !isMultiSkipPending() &&
+    (prevState.isTransitioning || !eng.isPlaying || eng.currentTime > 0.05);
   useEmifyStore.setState({
     currentTime: eng.currentTime,
     duration: eng.duration,

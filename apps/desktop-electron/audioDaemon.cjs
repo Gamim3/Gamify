@@ -3,8 +3,14 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 class NativeAudioDaemonClient {
-  constructor(onEvent) {
+  constructor(onEvent, options = {}) {
     this.onEvent = typeof onEvent === "function" ? onEvent : () => {};
+    this.onMediaCommand =
+      typeof options?.onMediaCommand === "function" ? options.onMediaCommand : null;
+    this.getCatalogDbPath =
+      typeof options?.getCatalogDbPath === "function" ? options.getCatalogDbPath : null;
+    this.catalogDbPath =
+      typeof options?.catalogDbPath === "string" ? options.catalogDbPath : null;
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -13,6 +19,34 @@ class NativeAudioDaemonClient {
     this.disabled = false;
     this.startedAt = 0;
     this.lastError = null;
+  }
+
+  resolveCatalogDbPath() {
+    if (typeof process.env.EMIFY_CATALOG_DB_PATH === "string" && process.env.EMIFY_CATALOG_DB_PATH.trim()) {
+      return process.env.EMIFY_CATALOG_DB_PATH.trim();
+    }
+    if (this.catalogDbPath && this.catalogDbPath.trim()) {
+      return this.catalogDbPath.trim();
+    }
+    if (this.getCatalogDbPath) {
+      try {
+        const resolved = this.getCatalogDbPath();
+        if (typeof resolved === "string" && resolved.trim()) {
+          return resolved.trim();
+        }
+      } catch {
+        // fall through
+      }
+    }
+    try {
+      const electron = require("electron");
+      if (electron?.app && typeof electron.app.getPath === "function") {
+        return path.join(electron.app.getPath("userData"), "emify_catalog.sqlite");
+      }
+    } catch {
+      // non-Electron test harness
+    }
+    return null;
   }
 
   findBinary() {
@@ -56,7 +90,12 @@ class NativeAudioDaemonClient {
     }
 
     try {
+      const catalogDbPath = this.resolveCatalogDbPath();
       const child = spawn(bin, [], {
+        env: {
+          ...process.env,
+          ...(catalogDbPath ? { EMIFY_CATALOG_DB_PATH: catalogDbPath } : {}),
+        },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -103,6 +142,12 @@ class NativeAudioDaemonClient {
                 resolve(msg.result);
               } else {
                 reject(new Error(msg.error || "emify-audio-daemon RPC error"));
+              }
+            } else if (msg.event === "media_command") {
+              if (this.onMediaCommand) {
+                this.onMediaCommand(msg.data || {});
+              } else {
+                this.onEvent(msg);
               }
             } else if (typeof msg.event === "string") {
               this.onEvent(msg);
@@ -159,17 +204,24 @@ class NativeAudioDaemonClient {
       if (method === "list_output_devices") {
         return Promise.resolve([]);
       }
+      if (method === "get_mir_energy") {
+        return Promise.resolve(0);
+      }
       return Promise.reject(new Error(this.lastError || "Native audio daemon unavailable"));
     }
 
     const id = this.nextId++;
+    const timeoutMs =
+      method === "catalog_upsert_tracks" || method === "catalog_export_flow_corpus"
+        ? 30_000
+        : 15_000;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           reject(new Error(`Native audio RPC timeout: ${method}`));
         }
-      }, 15_000);
+      }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
       try {

@@ -2031,7 +2031,7 @@ export const createConnectJamSlice: EmifySliceCreator<ConnectJamSlice> = (
         s.jamRole !== "host" ||
         !session ||
         session.queue.length > 3 ||
-        s.tracks.length <= 1
+        ((s as { totalTrackCount?: number }).totalTrackCount || s.tracks.length) <= 1
       ) {
         return;
       }

@@ -1,4 +1,5 @@
 import type { EqSettings, ParametricEqBand, Track, TransitionMode } from "../types/music";
+import { getMemorySaverSnapshot } from "./memorySaver";
 import {
   getNativeBridge,
   type GamifyNativeAudioApi,
@@ -152,12 +153,17 @@ export class NativeAudioController {
   private unsubscribeEvent: (() => void) | null = null;
   private callbacks: NativeAudioCallbacks;
   private lastTrackEndedId: string | null = null;
+  private userPaused = false;
+  private trayAttached = false;
 
   constructor(callbacks: NativeAudioCallbacks) {
     this.callbacks = callbacks;
-    this.enabled = readBoolPref(NATIVE_AUDIO_PREF_KEY, true);
     this.bitPerfect = readBoolPref(BIT_PERFECT_PREF_KEY, false);
     this.exclusiveMode = readBoolPref(EXCLUSIVE_MODE_PREF_KEY, false);
+    // Keep Native Audio disabled by default so Myxer v3 runs on DualDeckAudioEngine
+    // unless the user explicitly opted into Native Audio, Bit-Perfect, or Exclusive DAC mode.
+    this.enabled =
+      readBoolPref(NATIVE_AUDIO_PREF_KEY, false) || this.bitPerfect || this.exclusiveMode;
     this.init();
   }
 
@@ -207,14 +213,26 @@ export class NativeAudioController {
       this.lastState = ev.data;
       this.callbacks.onState(ev.data);
     } else if (ev.event === "track_ended") {
-      if (this.lastTrackEndedId !== ev.data.trackId) {
-        this.lastTrackEndedId = ev.data.trackId;
+      const data = ev.data as { trackId?: string; track_id?: string };
+      const trackId = data.trackId ?? data.track_id;
+      if (trackId && this.lastTrackEndedId !== trackId) {
+        this.lastTrackEndedId = trackId;
         this.stopPolling();
-        this.callbacks.onTrackEnded(ev.data.trackId);
+        this.callbacks.onTrackEnded(trackId);
       }
     } else if (ev.event === "track_advanced") {
-      this.lastTrackEndedId = null;
-      this.callbacks.onTrackAdvanced(ev.data.fromTrackId, ev.data.toTrackId);
+      const data = ev.data as {
+        fromTrackId?: string;
+        from_track_id?: string;
+        toTrackId?: string;
+        to_track_id?: string;
+      };
+      const fromTrackId = data.fromTrackId ?? data.from_track_id;
+      const toTrackId = data.toTrackId ?? data.to_track_id;
+      if (fromTrackId && toTrackId) {
+        this.lastTrackEndedId = null;
+        this.callbacks.onTrackAdvanced(fromTrackId, toTrackId);
+      }
     } else if (ev.event === "error") {
       this.callbacks.onError(ev.data.message);
     }
@@ -230,6 +248,37 @@ export class NativeAudioController {
 
   isActive(): boolean {
     return this.isAvailable() && this.enabled;
+  }
+
+  isSessionActive(): boolean {
+    return this.isAvailable() && (this.enabled || this.trayAttached);
+  }
+
+  isTrayAttached(): boolean {
+    return this.trayAttached;
+  }
+
+  attachToLiveTraySession(isPlaying: boolean): void {
+    this.trayAttached = true;
+    this.lastTrackEndedId = null;
+    this.userPaused = !isPlaying;
+    if (this.isAvailable()) {
+      if (isPlaying) {
+        this.startPolling();
+      }
+      void this.refreshState();
+      if (this.fftSubscribers > 0 && this.api?.getFft) {
+        this.startFftPolling();
+      }
+    }
+  }
+
+  detachLiveTraySession(): void {
+    if (!this.trayAttached) return;
+    this.trayAttached = false;
+    if (!this.enabled) {
+      this.stopPolling();
+    }
   }
 
   isBitPerfect(): boolean {
@@ -274,10 +323,12 @@ export class NativeAudioController {
   async loadAndPlay(track: Track, autoplay = true, startPositionSecs?: number): Promise<boolean> {
     if (!this.isActive() || !this.api?.loadAndPlay || !track.streamUrl) return false;
     this.lastTrackEndedId = null;
+    this.userPaused = !autoplay;
     try {
       await this.api.loadAndPlay(trackToNativeLoadRequest(track, autoplay, startPositionSecs));
       if (autoplay) {
         this.startPolling();
+        void this.refreshState();
       } else {
         await this.refreshState();
       }
@@ -294,19 +345,24 @@ export class NativeAudioController {
   }
 
   async play(): Promise<void> {
-    if (!this.isActive() || !this.api?.play) return;
+    if (!this.isSessionActive() || !this.api?.play) return;
+    this.userPaused = false;
     await this.api.play().catch(() => {});
     this.startPolling();
+    void this.refreshState();
   }
 
   async pause(): Promise<void> {
-    if (!this.isActive() || !this.api?.pause) return;
+    if (!this.isSessionActive() || !this.api?.pause) return;
+    this.userPaused = true;
     await this.api.pause().catch(() => {});
     this.stopPolling();
     await this.refreshState();
   }
 
   async stop(): Promise<void> {
+    this.userPaused = true;
+    this.trayAttached = false;
     this.stopPolling();
     if (!this.isAvailable() || !this.api?.stop) return;
     await this.api.stop().catch(() => {});
@@ -314,7 +370,7 @@ export class NativeAudioController {
   }
 
   async seek(positionSecs: number): Promise<void> {
-    if (!this.isActive() || !this.api?.seek) return;
+    if (!this.isSessionActive() || !this.api?.seek) return;
     await this.api.seek(Math.max(0, positionSecs)).catch(() => {});
     await this.refreshState();
   }
@@ -379,8 +435,24 @@ export class NativeAudioController {
     try {
       const snap = await this.api.getState();
       if (snap) {
+        const prevState = this.lastState;
         this.lastState = snap;
         this.callbacks.onState(snap);
+        if (
+          prevState?.isPlaying &&
+          (!prevState.trackId || prevState.trackId === snap.trackId) &&
+          !snap.isPlaying &&
+          !this.userPaused &&
+          !snap.isBuffering &&
+          snap.trackId &&
+          snap.durationSecs > 0 &&
+          snap.positionSecs >= Math.max(0, snap.durationSecs - 1.0) &&
+          this.lastTrackEndedId !== snap.trackId
+        ) {
+          this.lastTrackEndedId = snap.trackId;
+          this.stopPolling();
+          this.callbacks.onTrackEnded(snap.trackId);
+        }
       }
       return snap;
     } catch {
@@ -406,17 +478,32 @@ export class NativeAudioController {
   private startFftPolling() {
     if (this.fftPollTimer !== null) return;
     this.fftPollTimer = setInterval(() => {
-      if (this.fftInFlight || !this.isActive() || !this.api?.getFft) return;
+      if (this.fftInFlight || !this.isSessionActive() || !this.api?.getFft) return;
+      if (getMemorySaverSnapshot().shouldPauseEffects) return;
+      if (this.lastState && !this.lastState.isPlaying) return;
       this.fftInFlight = true;
       void this.api
         .getFft()
-        .then((bins) => {
-          if (Array.isArray(bins) && bins.length > 0) {
+        .then((bins: unknown) => {
+          if (bins instanceof Uint8Array && bins.length > 0) {
+            if (!this.fftBuffer || this.fftBuffer.length !== bins.length) {
+              this.fftBuffer = new Uint8Array(bins.length);
+            }
+            this.fftBuffer.set(bins);
+            this.fftUpdatedAt = Date.now();
+          } else if (bins instanceof ArrayBuffer && bins.byteLength > 0) {
+            const view = new Uint8Array(bins);
+            if (!this.fftBuffer || this.fftBuffer.length !== view.length) {
+              this.fftBuffer = new Uint8Array(view.length);
+            }
+            this.fftBuffer.set(view);
+            this.fftUpdatedAt = Date.now();
+          } else if (Array.isArray(bins) && bins.length > 0) {
             if (!this.fftBuffer || this.fftBuffer.length !== bins.length) {
               this.fftBuffer = new Uint8Array(bins.length);
             }
             for (let i = 0; i < bins.length; i++) {
-              this.fftBuffer[i] = Math.max(0, Math.min(255, Math.round(bins[i] ?? 0)));
+              this.fftBuffer[i] = Math.max(0, Math.min(255, Math.round(Number(bins[i]) || 0)));
             }
             this.fftUpdatedAt = Date.now();
           }
@@ -438,9 +525,11 @@ export class NativeAudioController {
 
   private startPolling() {
     if (this.pollTimer !== null) return;
+    // stopPolling() is called on pause/stop/track_ended, so pollTimer only runs while playing.
+    const intervalMs = this.unsubscribeEvent ? 350 : 250;
     this.pollTimer = setInterval(() => {
       void this.refreshState();
-    }, 250);
+    }, intervalMs);
   }
 
   private stopPolling() {

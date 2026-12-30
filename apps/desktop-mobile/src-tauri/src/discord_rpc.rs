@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub struct DiscordPresencePayload {
     pub client_id: String,
     pub title: String,

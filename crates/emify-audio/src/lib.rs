@@ -2,6 +2,8 @@ pub mod decoder;
 pub mod dsp;
 pub mod engine;
 pub mod exclusive;
+#[cfg(target_os = "linux")]
+pub mod mpris_linux;
 pub mod plugin;
 pub mod rpc;
 

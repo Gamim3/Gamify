@@ -52,6 +52,7 @@ import {
   deriveEnergyCurveFromDna,
   filterPlayHistoryByRange,
   getPlayHistory,
+  getTimeRangeStartMs,
   importExternalListeningHistory,
   STATS_TIME_RANGE_LABELS,
   type ImportedHistorySummary,
@@ -71,6 +72,7 @@ import {
   toggleDontRecommendArtist,
   toggleDontRecommendTrack,
 } from "../lib/smartQueueEngine";
+import { isThinViewEnabled, thinGetLookbackStats, type ThinLookbackStats } from "../lib/thinViewBridge";
 import { useEmifyStore } from "../store/useEmifyStore";
 import { notify } from "../store/useToastStore";
 import type { Track } from "../types/music";
@@ -146,6 +148,9 @@ function resolveTracksForEvents(events: PlayHistoryEvent[], allTracks: Track[]):
 export function ListeningStatsView() {
   const tracks = useEmifyStore((s) => s.tracks);
   const albums = useEmifyStore((s) => s.albums);
+  const totalTrackCount = useEmifyStore((s) => s.totalTrackCount);
+  const thinViewActive = useEmifyStore((s) => s.thinViewActive);
+  const getCatalogServerKey = useEmifyStore((s) => s.getCatalogServerKey);
   const openArtist = useEmifyStore((s) => s.openArtist);
   const openAlbum = useEmifyStore((s) => s.openAlbum);
   const openPlaylist = useEmifyStore((s) => s.openPlaylist);
@@ -166,7 +171,26 @@ export function ListeningStatsView() {
   const [historyTick, setHistoryTick] = useState(0);
   const [importingHistory, setImportingHistory] = useState(false);
   const [lastImportSummary, setLastImportSummary] = useState<ImportedHistorySummary | null>(null);
+  const [thinLookback, setThinLookback] = useState<ThinLookbackStats | null>(null);
   const historyFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!thinViewActive || serverConfig.demoMode || !isThinViewEnabled()) {
+      setThinLookback(null);
+      return;
+    }
+    let cancelled = false;
+    const now = Date.now();
+    const sinceMs = getTimeRangeStartMs(timeRange, now);
+    void thinGetLookbackStats(getCatalogServerKey(), sinceMs, now, 20)
+      .then((res) => {
+        if (!cancelled) setThinLookback(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [thinViewActive, serverConfig.demoMode, timeRange, historyTick, getCatalogServerKey]);
 
   useEffect(() => {
     const u1 = subscribeSkipMemory(() => setSkipTick((n) => n + 1));
@@ -183,10 +207,24 @@ export function ListeningStatsView() {
     [allHistory, timeRange]
   );
 
-  const recap = useMemo(
-    () => computePeriodRecapSummary(tracks, allHistory, timeRange),
-    [tracks, allHistory, timeRange]
-  );
+  const recap = useMemo(() => {
+    const base = computePeriodRecapSummary(tracks, allHistory, timeRange);
+    if (thinViewActive && thinLookback && thinLookback.totalPlays > base.totalPlays) {
+      return {
+        ...base,
+        totalPlays: thinLookback.totalPlays,
+        totalSecs:
+          typeof thinLookback.totalDurationSecs === "number" && thinLookback.totalDurationSecs > base.totalSecs
+            ? thinLookback.totalDurationSecs
+            : base.totalSecs,
+      };
+    }
+    return base;
+  }, [tracks, allHistory, timeRange, thinViewActive, thinLookback]);
+
+  const effectiveTotalTrackCount =
+    thinViewActive && totalTrackCount > 0 ? Math.max(totalTrackCount, tracks.length) : tracks.length;
+  void effectiveTotalTrackCount;
 
   const dna = useMemo(() => computeListeningDna(rangeHistory), [rangeHistory]);
 

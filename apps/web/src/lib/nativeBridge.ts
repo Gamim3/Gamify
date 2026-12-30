@@ -163,6 +163,170 @@ export interface FloatingLyricFrame {
   isPlaying: boolean;
 }
 
+export type WindowVisibilityState = "visible" | "blurred" | "minimized" | "hidden";
+
+export interface WindowVisibilityPayload {
+  state: WindowVisibilityState;
+}
+
+export interface NativeCatalogCounts {
+  totalTracks: number;
+  totalAlbums: number;
+  totalArtists: number;
+  starredCount: number;
+  losslessCount: number;
+  topGenres: Array<[string, number]>;
+}
+
+export interface NativeCatalogTrackRecord {
+  id: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  albumId?: string;
+  artistId?: string;
+  genre?: string;
+  year?: number;
+  durationSecs?: number;
+  plays?: number;
+  rating?: number;
+  starred?: boolean;
+  suffix?: string;
+  bitrateKbps?: number;
+  sampleRateHz?: number;
+  bitDepth?: number;
+  bpm?: number;
+  dateAdded?: string;
+  lastPlayed?: string;
+  coverArtUrl?: string;
+  streamUrl?: string;
+  rawJson?: string;
+  raw_json?: string;
+  [key: string]: unknown;
+}
+
+export interface NativeCatalogPagedTracks {
+  total: number;
+  offset?: number;
+  limit?: number;
+  tracks?: NativeCatalogTrackRecord[];
+  trackIds?: string[];
+  rawTracks?: unknown[];
+}
+
+export interface NativeCatalogAlbumSummary {
+  id: string;
+  name: string;
+  artist: string;
+  artistId?: string;
+  year?: number;
+  genre?: string;
+  songCount: number;
+  durationSecs?: number;
+  coverArtUrl?: string;
+  coverArtId?: string;
+  palette?: [string, string, string];
+  [key: string]: unknown;
+}
+
+export interface NativeCatalogPagedAlbums {
+  total: number;
+  offset?: number;
+  limit?: number;
+  albums: NativeCatalogAlbumSummary[];
+}
+
+export interface NativeCatalogArtistSummary {
+  id?: string;
+  name: string;
+  trackCount?: number;
+  albumCount: number;
+  totalPlays?: number;
+  coverArtUrl?: string;
+  [key: string]: unknown;
+}
+
+export interface NativeCatalogPagedArtists {
+  total: number;
+  offset?: number;
+  limit?: number;
+  artists: NativeCatalogArtistSummary[];
+}
+
+export interface NativeCatalogSearchAllResult {
+  tracks: NativeCatalogTrackRecord[];
+  albums: NativeCatalogAlbumSummary[];
+  artists: NativeCatalogArtistSummary[];
+}
+
+export interface GamifyNativeCatalogApi {
+  available: boolean;
+  upsertTracks?: (serverKey: string, tracks: unknown[], replaceAll?: boolean) => Promise<number>;
+  getCounts?: (serverKey: string) => Promise<NativeCatalogCounts>;
+  queryPage?: (
+    serverKey: string,
+    request: {
+      query?: string;
+      starredOnly?: boolean;
+      losslessOnly?: boolean;
+      genre?: string;
+      sort?: string;
+      offset?: number;
+      limit?: number;
+    }
+  ) => Promise<NativeCatalogPagedTracks>;
+  queryAlbumsPage?: (
+    serverKey: string,
+    request: {
+      query?: string;
+      sort?: string;
+      offset?: number;
+      limit?: number;
+    }
+  ) => Promise<NativeCatalogPagedAlbums>;
+  queryArtistsPage?: (
+    serverKey: string,
+    request: {
+      query?: string;
+      sort?: string;
+      offset?: number;
+      limit?: number;
+    }
+  ) => Promise<NativeCatalogPagedArtists>;
+  getAlbumTracks?: (
+    serverKey: string,
+    params: { albumId?: string; albumName?: string; artistName?: string }
+  ) => Promise<NativeCatalogTrackRecord[]>;
+  getArtistTracks?: (serverKey: string, artistName: string) => Promise<NativeCatalogTrackRecord[]>;
+  getTracksByIds?: (serverKey: string, ids: string[]) => Promise<NativeCatalogTrackRecord[]>;
+  getWorkingSet?: (serverKey: string, limit?: number) => Promise<NativeCatalogTrackRecord[]>;
+  exportFlowCorpus?: (serverKey: string) => Promise<NativeCatalogTrackRecord[]>;
+  searchAll?: (
+    serverKey: string,
+    query: string,
+    limit?: number
+  ) => Promise<NativeCatalogSearchAllResult>;
+  evalSmartPlaylist?: (
+    serverKey: string,
+    rulesJson: string | Record<string, unknown>,
+    matchAll?: boolean,
+    limit?: number
+  ) => Promise<NativeCatalogTrackRecord[] | string[]>;
+  recordPlay?: (serverKey: string, entry: Record<string, unknown>) => Promise<void>;
+  lookbackStats?: (
+    serverKey: string,
+    sinceMs: number,
+    untilMs: number,
+    topLimit?: number
+  ) => Promise<unknown>;
+  upsertMyxerAnalysis?: (
+    serverKey: string,
+    trackId: string,
+    analysisJson: string
+  ) => Promise<void>;
+  getMyxerAnalysis?: (serverKey: string, trackId: string) => Promise<string | null>;
+}
+
 export interface GamifyNativeDesktopApi {
   getPrefs?: () => Promise<{
     closeToTray?: boolean;
@@ -170,8 +334,14 @@ export interface GamifyNativeDesktopApi {
     globalShortcuts?: GlobalShortcutBindings;
   }>;
   setCloseToTray?: (enabled: boolean) => Promise<unknown>;
+  onPrefsChanged?: (cb: (prefs: { closeToTray?: boolean; legacyGlobalMediaKeys?: boolean }) => void) => () => void;
   updateMprisState?: (state: Record<string, unknown>) => Promise<unknown>;
   onMediaCommand?: (cb: (payload: { action: string; [key: string]: unknown }) => void) => () => void;
+  onWindowVisibility?: (cb: (payload: WindowVisibilityPayload) => void) => () => void;
+  purgeRendererMemory?: () => void | Promise<unknown>;
+  onPrepareTrayHandoff?: (cb: (reqId: string) => void) => () => void;
+  sendTrayHandoffSnapshot?: (reqId: string, snapshot: Record<string, unknown>) => void;
+  consumeTraySession?: () => Promise<Record<string, unknown> | null>;
   setMiniPlayerMode?: (enabled: boolean, opts?: { alwaysOnTop?: boolean }) => Promise<MiniPlayerResult>;
   updateGlobalShortcuts?: (
     bindings: GlobalShortcutBindings
@@ -220,6 +390,12 @@ export interface GamifyNativeOfflineFsApi {
     mimeType: string,
     meta?: GamifyNativeOfflineTrackMeta
   ) => Promise<string>;
+  downloadTrack?: (
+    trackId: string,
+    url: string,
+    mimeType: string,
+    meta?: GamifyNativeOfflineTrackMeta
+  ) => Promise<{ nativeUrl: string; sizeBytes: number; mimeType?: string }>;
   readTrackUrl?: (trackId: string) => Promise<string | null>;
   deleteTrack?: (trackId: string) => Promise<void>;
   listTrackIds?: () => Promise<string[]>;
@@ -336,6 +512,25 @@ export type NativeAudioEvent =
   | { event: "track_advanced"; data: { fromTrackId: string; toTrackId: string } }
   | { event: "error"; data: { message: string } };
 
+export interface NativeAudioMyxerPlan {
+  moveKind: string;
+  crossfadeSecs: number;
+  mixOutSec?: number | null;
+  cueInSec: number;
+  bassSwapAtFraction: number;
+  initialPlaybackRate: number;
+  postMixReturnBars: number;
+  vocalDuckDb: number;
+  echoDelaySec: number;
+  echoFeedback: number;
+}
+
+export interface NativeAudioCrossfadeRequest {
+  track: NativeAudioLoadRequest;
+  crossfadeSecs?: number;
+  eqSweep?: boolean;
+}
+
 export interface GamifyNativeAudioApi {
   available: boolean;
   getState?: () => Promise<NativeAudioStateSnapshot>;
@@ -343,6 +538,8 @@ export interface GamifyNativeAudioApi {
   listOutputDevices?: () => Promise<NativeAudioDevice[]>;
   loadAndPlay?: (request: NativeAudioLoadRequest) => Promise<void>;
   preloadNext?: (request: NativeAudioLoadRequest) => Promise<void>;
+  setMyxerPlan?: (plan: NativeAudioMyxerPlan | null) => Promise<void>;
+  crossfadeToTrack?: (request: NativeAudioCrossfadeRequest) => Promise<void>;
   play?: () => Promise<void>;
   pause?: () => Promise<void>;
   stop?: () => Promise<void>;
@@ -392,6 +589,7 @@ export interface GamifyNativeBridge {
   offlineFs: GamifyNativeOfflineFsApi;
   companionSidecar: GamifyNativeCompanionSidecarApi;
   localFolders?: GamifyNativeLocalFoldersApi;
+  catalog?: GamifyNativeCatalogApi;
   audioEngine?: GamifyNativeAudioApi;
   desktop?: GamifyNativeDesktopApi;
   setMiniPlayerMode?: (enabled: boolean, opts?: { alwaysOnTop?: boolean }) => Promise<MiniPlayerResult>;
@@ -436,15 +634,119 @@ export function detectRuntimePlatform(): GamifyRuntimePlatform {
 
 export function getNativeBridge(): GamifyNativeBridge {
   if (typeof window !== "undefined") {
-    const existing = (window as unknown as { __GAMIFY_NATIVE__?: GamifyNativeBridge })
-      .__GAMIFY_NATIVE__;
+    const win = window as unknown as {
+      __GAMIFY_NATIVE__?: GamifyNativeBridge;
+      emifyDesktop?: Record<string, unknown>;
+    };
+    const existing = win.__GAMIFY_NATIVE__;
+    const electronApi = win.emifyDesktop;
+
+    const buildElectronCatalogFallback = (): GamifyNativeCatalogApi | undefined => {
+      if (existing?.catalog?.available) return existing.catalog;
+      if (!electronApi) return undefined;
+      const fn = <T extends (...args: never[]) => unknown>(name: string): T | undefined =>
+        typeof electronApi[name] === "function" ? (electronApi[name] as T) : undefined;
+      const getCounts = fn<(serverKey: string) => Promise<NativeCatalogCounts>>("catalogGetCounts");
+      if (!getCounts) return undefined;
+      return {
+        available: true,
+        upsertTracks: fn("catalogUpsertTracks"),
+        getCounts,
+        queryPage: fn("catalogQueryPage"),
+        queryAlbumsPage: fn("catalogQueryAlbumsPage"),
+        queryArtistsPage: fn("catalogQueryArtistsPage"),
+        getAlbumTracks: fn("catalogGetAlbumTracks"),
+        getArtistTracks: fn("catalogGetArtistTracks"),
+        getTracksByIds: fn("catalogGetTracksByIds"),
+        getWorkingSet: fn("catalogGetWorkingSet"),
+        exportFlowCorpus: fn("catalogExportFlowCorpus"),
+        searchAll: fn("catalogSearchAll"),
+        evalSmartPlaylist: fn("catalogEvalSmartPlaylist"),
+        recordPlay: fn("catalogRecordPlay"),
+        lookbackStats: fn("catalogLookbackStats"),
+        upsertMyxerAnalysis: fn("catalogUpsertMyxerAnalysis"),
+        getMyxerAnalysis: fn("catalogGetMyxerAnalysis"),
+      };
+    };
+
     if (existing) {
+      const resolvedCatalog = buildElectronCatalogFallback();
+      const resolvedOnWindowVisibility =
+        existing.desktop?.onWindowVisibility ??
+        (typeof electronApi?.onWindowVisibility === "function"
+          ? (electronApi.onWindowVisibility as GamifyNativeDesktopApi["onWindowVisibility"])
+          : undefined);
+      const resolvedPurgeMemory =
+        existing.desktop?.purgeRendererMemory ??
+        (typeof electronApi?.purgeRendererMemory === "function"
+          ? (electronApi.purgeRendererMemory as GamifyNativeDesktopApi["purgeRendererMemory"])
+          : undefined);
+      const rawOnPrepareTrayHandoff =
+        existing.desktop?.onPrepareTrayHandoff ??
+        (typeof electronApi?.onPrepareTrayHandoff === "function"
+          ? (electronApi.onPrepareTrayHandoff as (
+              cb: (payload: string | { requestId?: string; reqId?: string }) => void
+            ) => () => void)
+          : undefined);
+      const resolvedOnPrepareTrayHandoff: GamifyNativeDesktopApi["onPrepareTrayHandoff"] =
+        rawOnPrepareTrayHandoff
+          ? (cb) =>
+              rawOnPrepareTrayHandoff((payload: unknown) => {
+                const reqId =
+                  typeof payload === "string"
+                    ? payload
+                    : payload && typeof payload === "object"
+                      ? String(
+                          (payload as { requestId?: unknown; reqId?: unknown }).requestId ??
+                            (payload as { reqId?: unknown }).reqId ??
+                            ""
+                        )
+                      : "";
+                cb(reqId);
+              })
+          : undefined;
+      const rawRespondTrayHandoff =
+        (existing.desktop as Record<string, unknown> | undefined)?.respondTrayHandoff ??
+        electronApi?.respondTrayHandoff;
+      const resolvedSendTrayHandoffSnapshot: GamifyNativeDesktopApi["sendTrayHandoffSnapshot"] =
+        existing.desktop?.sendTrayHandoffSnapshot ??
+        (typeof electronApi?.sendTrayHandoffSnapshot === "function"
+          ? (electronApi.sendTrayHandoffSnapshot as GamifyNativeDesktopApi["sendTrayHandoffSnapshot"])
+          : typeof rawRespondTrayHandoff === "function"
+            ? (reqId, snapshot) => {
+                void (rawRespondTrayHandoff as (p: Record<string, unknown>) => unknown)({
+                  requestId: reqId,
+                  reqId,
+                  snapshot,
+                });
+              }
+            : undefined);
+      const resolvedConsumeTraySession =
+        existing.desktop?.consumeTraySession ??
+        (typeof electronApi?.consumeTraySession === "function"
+          ? (electronApi.consumeTraySession as GamifyNativeDesktopApi["consumeTraySession"])
+          : undefined);
+      const resolvedOfflineFs: GamifyNativeOfflineFsApi =
+        existing.offlineFs?.downloadTrack || typeof electronApi?.offlineFsDownloadTrack !== "function"
+          ? existing.offlineFs
+          : {
+              ...existing.offlineFs,
+              downloadTrack: electronApi.offlineFsDownloadTrack as GamifyNativeOfflineFsApi["downloadTrack"],
+            };
+
       if (IS_GAMIFY_LITE) {
         return {
           ...existing,
+          offlineFs: resolvedOfflineFs,
+          catalog: resolvedCatalog ?? existing.catalog,
           desktop: existing.desktop
             ? {
                 ...existing.desktop,
+                onWindowVisibility: resolvedOnWindowVisibility,
+                purgeRendererMemory: resolvedPurgeMemory,
+                onPrepareTrayHandoff: resolvedOnPrepareTrayHandoff,
+                sendTrayHandoffSnapshot: resolvedSendTrayHandoffSnapshot,
+                consumeTraySession: resolvedConsumeTraySession,
                 setMiniPlayerMode: async () => ({ enabled: false }),
                 updateGlobalShortcuts: async () => ({ ok: false, registered: {} }),
                 setFloatingLyricOpen: async () => ({ open: false }),
@@ -526,9 +828,16 @@ export function getNativeBridge(): GamifyNativeBridge {
 
       return {
         ...existing,
+        offlineFs: resolvedOfflineFs,
+        catalog: resolvedCatalog ?? existing.catalog,
         desktop: existing.desktop
           ? {
               ...existing.desktop,
+              onWindowVisibility: resolvedOnWindowVisibility,
+              purgeRendererMemory: resolvedPurgeMemory,
+              onPrepareTrayHandoff: resolvedOnPrepareTrayHandoff,
+              sendTrayHandoffSnapshot: resolvedSendTrayHandoffSnapshot,
+              consumeTraySession: resolvedConsumeTraySession,
               setMiniPlayerMode: wrappedSetMini,
               updateGlobalShortcuts: updateShortcuts,
               setFloatingLyricOpen: wrappedSetFloatingOpen,
@@ -660,6 +969,159 @@ export function getNativeBridge(): GamifyNativeBridge {
     };
   };
 
+  const onWindowVisibilityImpl = (
+    cb: (payload: WindowVisibilityPayload) => void
+  ): (() => void) => {
+    if (typeof window === "undefined") return () => {};
+    const w = window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (
+            event: string,
+            handler: (ev: { payload?: WindowVisibilityPayload }) => void
+          ) => Promise<() => void>;
+        };
+      };
+    };
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    if (w.__TAURI__?.event?.listen) {
+      void w.__TAURI__.event
+        .listen("emify-window-visibility", (ev) => {
+          if (!disposed && ev?.payload && typeof ev.payload.state === "string") {
+            cb(ev.payload);
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  };
+
+  const onPrefsChangedImpl = (
+    cb: (prefs: { closeToTray?: boolean; legacyGlobalMediaKeys?: boolean }) => void
+  ): (() => void) => {
+    if (typeof window === "undefined") return () => {};
+    const w = window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (
+            event: string,
+            handler: (ev: { payload?: { closeToTray?: boolean; legacyGlobalMediaKeys?: boolean } }) => void
+          ) => Promise<() => void>;
+        };
+      };
+    };
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    if (w.__TAURI__?.event?.listen) {
+      void w.__TAURI__.event
+        .listen("emify-desktop-prefs-changed", (ev) => {
+          if (!disposed && ev?.payload) {
+            cb(ev.payload);
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  };
+
+  const onPrepareTrayHandoffImpl = (cb: (reqId: string) => void): (() => void) => {
+    if (typeof window === "undefined") return () => {};
+    const w = window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (
+            event: string,
+            handler: (ev: { payload?: { requestId?: string; reqId?: string } | string }) => void
+          ) => Promise<() => void>;
+        };
+      };
+    };
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    if (w.__TAURI__?.event?.listen) {
+      void w.__TAURI__.event
+        .listen("emify-prepare-tray-handoff", (ev) => {
+          if (disposed) return;
+          const p = ev?.payload;
+          const reqId =
+            typeof p === "string"
+              ? p
+              : p && typeof p === "object"
+                ? String(p.requestId ?? p.reqId ?? "")
+                : "";
+          cb(reqId);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  };
+
+  const getPrefsImpl = async (): Promise<{
+    closeToTray?: boolean;
+    legacyGlobalMediaKeys?: boolean;
+  }> => {
+    if (!isDesktop || !invoke) return {};
+    return invoke<{ closeToTray?: boolean; legacyGlobalMediaKeys?: boolean }>(
+      "desktop_get_prefs"
+    ).catch(() => ({}));
+  };
+
+  const setCloseToTrayImpl = async (enabled: boolean): Promise<unknown> => {
+    if (!isDesktop || !invoke) return null;
+    return invoke("desktop_set_close_to_tray", { enabled: Boolean(enabled) }).catch(() => null);
+  };
+
+  const updateMprisStateImpl = async (state: Record<string, unknown>): Promise<unknown> => {
+    if (!isDesktop || !invoke) return null;
+    return invoke("desktop_mpris_state", { payload: state }).catch(() => null);
+  };
+
+  const sendTrayHandoffSnapshotImpl = (reqId: string, snapshot: Record<string, unknown>): void => {
+    if (!isDesktop || !invoke) return;
+    void invoke("desktop_tray_handoff_response", {
+      requestId: reqId,
+      snapshot,
+    }).catch(() => {});
+  };
+
+  const consumeTraySessionImpl = async (): Promise<Record<string, unknown> | null> => {
+    if (!isDesktop || !invoke) return null;
+    return invoke<Record<string, unknown> | null>("desktop_consume_tray_session").catch(
+      () => null
+    );
+  };
+
+  const purgeRendererMemoryImpl = (): void => {
+    try {
+      const g = globalThis as unknown as { gc?: () => void };
+      if (typeof g.gc === "function") g.gc();
+    } catch {
+      // ignore
+    }
+  };
+
   return {
     platform,
     isDesktop,
@@ -671,6 +1133,10 @@ export function getNativeBridge(): GamifyNativeBridge {
     showOsNotification: showOsNotificationImpl,
     desktop: isDesktop
       ? {
+          getPrefs: getPrefsImpl,
+          setCloseToTray: setCloseToTrayImpl,
+          onPrefsChanged: onPrefsChangedImpl,
+          updateMprisState: updateMprisStateImpl,
           setMiniPlayerMode: setMiniPlayerModeImpl,
           updateGlobalShortcuts: updateGlobalShortcutsImpl,
           setFloatingLyricOpen: setFloatingLyricOpenImpl,
@@ -678,6 +1144,11 @@ export function getNativeBridge(): GamifyNativeBridge {
           pushFloatingLyricFrame: pushFloatingLyricFrameImpl,
           showOsNotification: showOsNotificationImpl,
           onMediaCommand: onMediaCommandImpl,
+          onWindowVisibility: onWindowVisibilityImpl,
+          onPrepareTrayHandoff: onPrepareTrayHandoffImpl,
+          sendTrayHandoffSnapshot: sendTrayHandoffSnapshotImpl,
+          consumeTraySession: consumeTraySessionImpl,
+          purgeRendererMemory: purgeRendererMemoryImpl,
         }
       : undefined,
     deviceInfo: invoke
@@ -751,6 +1222,20 @@ export function getNativeBridge(): GamifyNativeBridge {
                 album: meta?.album,
                 durationSecs: meta?.durationSecs ? Math.round(meta.durationSecs) : 0,
               }),
+            downloadTrack: async (trackId, url, mimeType, meta) =>
+              invoke<{ nativeUrl: string; sizeBytes: number; mimeType?: string }>(
+                "offline_fs_download_track",
+                {
+                  trackId,
+                  url,
+                  mimeType: mimeType || "audio/mpeg",
+                  title: meta?.title,
+                  artist: meta?.artist,
+                  album: meta?.album,
+                  durationSecs: meta?.durationSecs ? Math.round(meta.durationSecs) : 0,
+                  meta,
+                }
+              ),
             readTrackUrl: async (trackId) =>
               invoke<string | null>("offline_fs_read_track_url", { trackId }).catch(() => null),
             deleteTrack: async (trackId) => {
@@ -791,6 +1276,93 @@ export function getNativeBridge(): GamifyNativeBridge {
               })),
           }
         : { available: false },
+    catalog:
+      invoke && (platform === "tauri_desktop" || platform === "tauri_mobile")
+        ? {
+            available: true,
+            upsertTracks: async (serverKey, tracks, replaceAll = false) =>
+              invoke<number>("catalog_upsert_tracks", { serverKey, tracks, replaceAll }),
+            getCounts: async (serverKey) =>
+              invoke<NativeCatalogCounts>("catalog_get_counts", { serverKey }),
+            queryPage: async (serverKey, request) =>
+              invoke<NativeCatalogPagedTracks>("catalog_query_page", {
+                serverKey,
+                ...request,
+                request,
+              }),
+            queryAlbumsPage: async (serverKey, request) =>
+              invoke<NativeCatalogPagedAlbums>("catalog_query_albums_page", {
+                serverKey,
+                ...request,
+                request,
+              }),
+            queryArtistsPage: async (serverKey, request) =>
+              invoke<NativeCatalogPagedArtists>("catalog_query_artists_page", {
+                serverKey,
+                ...request,
+                request,
+              }),
+            getAlbumTracks: async (serverKey, params) =>
+              invoke<NativeCatalogTrackRecord[]>("catalog_get_album_tracks", {
+                serverKey,
+                albumId: params.albumId,
+                albumName: params.albumName,
+                artistName: params.artistName,
+              }),
+            getArtistTracks: async (serverKey, artistName) =>
+              invoke<NativeCatalogTrackRecord[]>("catalog_get_artist_tracks", {
+                serverKey,
+                artistName,
+              }),
+            getTracksByIds: async (serverKey, ids) =>
+              invoke<NativeCatalogTrackRecord[]>("catalog_get_tracks_by_ids", {
+                serverKey,
+                ids,
+              }),
+            getWorkingSet: async (serverKey, limit = 300) =>
+              invoke<NativeCatalogTrackRecord[]>("catalog_get_working_set", {
+                serverKey,
+                limit,
+              }),
+            exportFlowCorpus: async (serverKey) =>
+              invoke<NativeCatalogTrackRecord[]>("catalog_export_flow_corpus", { serverKey }),
+            searchAll: async (serverKey, query, limit = 25) =>
+              invoke<NativeCatalogSearchAllResult>("catalog_search_all", {
+                serverKey,
+                query,
+                limit,
+              }),
+            evalSmartPlaylist: async (serverKey, rulesJson, matchAll = true, limit = 500) =>
+              invoke<NativeCatalogTrackRecord[] | string[]>("catalog_eval_smart_playlist", {
+                serverKey,
+                rulesJson: typeof rulesJson === "string" ? rulesJson : JSON.stringify(rulesJson),
+                matchAll,
+                limit,
+              }),
+            recordPlay: async (serverKey, entry) => {
+              await invoke("catalog_record_play", { serverKey, entry }).catch(() => {});
+            },
+            lookbackStats: async (serverKey, sinceMs, untilMs, topLimit = 20) =>
+              invoke("catalog_lookback_stats", {
+                serverKey,
+                sinceMs,
+                untilMs,
+                topLimit,
+              }),
+            upsertMyxerAnalysis: async (serverKey, trackId, analysisJson) => {
+              await invoke("catalog_upsert_myxer_analysis", {
+                serverKey,
+                trackId,
+                analysisJson,
+              }).catch(() => {});
+            },
+            getMyxerAnalysis: async (serverKey, trackId) =>
+              invoke<string | null>("catalog_get_myxer_analysis", {
+                serverKey,
+                trackId,
+              }).catch(() => null),
+          }
+        : { available: false },
     audioEngine:
       invoke && platform === "tauri_desktop"
         ? {
@@ -804,6 +1376,12 @@ export function getNativeBridge(): GamifyNativeBridge {
             },
             preloadNext: async (request) => {
               await invoke("native_audio_preload_next", { request });
+            },
+            setMyxerPlan: async (plan) => {
+              await invoke("native_audio_set_myxer_plan", { plan });
+            },
+            crossfadeToTrack: async (request) => {
+              await invoke("native_audio_crossfade_to_track", { request });
             },
             play: async () => {
               await invoke("native_audio_play");

@@ -221,26 +221,107 @@ function persistCacheMap(map: Map<string, MyxerTrackAnalysis>): void {
   }
 }
 
+interface NativeCatalogMyxerBridge {
+  upsertMyxerAnalysis?: (
+    trackId: string,
+    durationSec: number,
+    analysis: MyxerTrackAnalysis
+  ) => Promise<void> | void;
+  getMyxerAnalysis?: (
+    trackId: string,
+    durationSec?: number
+  ) => Promise<MyxerTrackAnalysis | null> | MyxerTrackAnalysis | null;
+}
+
+function getNativeCatalogMyxerBridge(): NativeCatalogMyxerBridge | null {
+  if (typeof window === "undefined") return null;
+  const nativeObj = (
+    window as unknown as {
+      __GAMIFY_NATIVE__?: { catalog?: NativeCatalogMyxerBridge };
+    }
+  ).__GAMIFY_NATIVE__;
+  const catalog = nativeObj?.catalog;
+  if (
+    catalog &&
+    (typeof catalog.upsertMyxerAnalysis === "function" ||
+      typeof catalog.getMyxerAnalysis === "function")
+  ) {
+    return catalog;
+  }
+  return null;
+}
+
+const nativeMyxerHydrateInFlight = new Set<string>();
+
 export function getCachedMyxerAnalysis(
   trackId: string | undefined,
   durationSec: number
 ): MyxerTrackAnalysis | null {
   if (!trackId) return null;
   const map = loadCacheMap();
-  const hit = map.get(makeCacheKey(trackId, durationSec));
-  if (!hit) return null;
-  // Touch LRU timestamp in memory
-  hit.analyzedAt = Date.now();
-  return hit;
+  const key = makeCacheKey(trackId, durationSec);
+  const hit = map.get(key);
+  if (hit) {
+    // Touch LRU timestamp in memory
+    hit.analyzedAt = Date.now();
+    return hit;
+  }
+  // When native SQLite catalog is available, opportunistically hydrate into memCache in the background
+  const bridge = getNativeCatalogMyxerBridge();
+  if (bridge?.getMyxerAnalysis && !nativeMyxerHydrateInFlight.has(key)) {
+    nativeMyxerHydrateInFlight.add(key);
+    void Promise.resolve(bridge.getMyxerAnalysis(trackId, durationSec))
+      .then((row) => {
+        if (row && typeof row.trackId === "string" && Number.isFinite(row.bpm)) {
+          loadCacheMap().set(key, { ...row, analyzedAt: row.analyzedAt ?? Date.now() });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        nativeMyxerHydrateInFlight.delete(key);
+      });
+  }
+  return null;
+}
+
+export async function hydrateCachedMyxerAnalysis(
+  trackId: string | undefined,
+  durationSec: number
+): Promise<MyxerTrackAnalysis | null> {
+  if (!trackId) return null;
+  const memHit = getCachedMyxerAnalysis(trackId, durationSec);
+  if (memHit) return memHit;
+  const bridge = getNativeCatalogMyxerBridge();
+  if (!bridge?.getMyxerAnalysis) return null;
+  try {
+    const row = await Promise.resolve(bridge.getMyxerAnalysis(trackId, durationSec));
+    if (row && typeof row.trackId === "string" && Number.isFinite(row.bpm)) {
+      const hydrated = { ...row, analyzedAt: row.analyzedAt ?? Date.now() };
+      loadCacheMap().set(makeCacheKey(trackId, durationSec), hydrated);
+      return hydrated;
+    }
+  } catch {
+    // ignore native bridge errors
+  }
+  return null;
 }
 
 export function saveCachedMyxerAnalysis(analysis: MyxerTrackAnalysis): void {
   if (!analysis.trackId) return;
   const map = loadCacheMap();
-  map.set(makeCacheKey(analysis.trackId, analysis.durationSec), {
+  const entry: MyxerTrackAnalysis = {
     ...analysis,
     analyzedAt: Date.now(),
-  });
+  };
+  map.set(makeCacheKey(analysis.trackId, analysis.durationSec), entry);
+  const bridge = getNativeCatalogMyxerBridge();
+  if (bridge?.upsertMyxerAnalysis) {
+    // Mirror to native SQLite catalog instead of bloating localStorage
+    void Promise.resolve(
+      bridge.upsertMyxerAnalysis(analysis.trackId, analysis.durationSec, entry)
+    ).catch(() => {});
+    return;
+  }
   persistCacheMap(map);
 }
 

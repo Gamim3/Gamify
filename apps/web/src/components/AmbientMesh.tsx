@@ -2,10 +2,13 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { extractAlbumAuroraPalette, type AuroraPalette } from "../lib/albumColorExtractor";
 import { useMemorySaver } from "../lib/memorySaver";
+import { bakeStaticSongBackdrop } from "../lib/staticSongBackdrop";
 import {
   getBackdropCapabilities,
   loadBackdropPrefs,
+  loadLiteGlassEnabled,
   subscribeBackdropPrefs,
+  subscribeLiteGlassEnabled,
 } from "../lib/themeManager";
 import { useEmifyStore } from "../store/useEmifyStore";
 
@@ -20,15 +23,81 @@ function prefersReducedMotion(): boolean {
  * Automatically pauses canvas animations when the tab is hidden or prefers-reduced-motion is enabled.
  */
 export function AmbientMesh() {
+  const trackId = useEmifyStore((s) => s.currentTrack?.id ?? null);
   const coverArtUrl = useEmifyStore((s) => s.currentTrack?.coverArtUrl ?? null);
   const trackPalette = useEmifyStore((s) => s.currentTrack?.palette ?? null);
   const isPlaying = useEmifyStore((s) => s.isPlaying);
   const backdrop = useSyncExternalStore(subscribeBackdropPrefs, loadBackdropPrefs, loadBackdropPrefs);
+  const liteGlassEnabled = useSyncExternalStore(
+    subscribeLiteGlassEnabled,
+    loadLiteGlassEnabled,
+    loadLiteGlassEnabled
+  );
   const memorySaver = useMemorySaver();
   const paused = memorySaver.shouldPauseEffects;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [extractedAurora, setExtractedAurora] = useState<AuroraPalette | null>(null);
+  const [bakedStaticUrl, setBakedStaticUrl] = useState<string | null>(null);
+  const [themeKey, setThemeKey] = useState<string>(() => {
+    if (typeof document === "undefined") return "dark|violet|";
+    const ds = document.documentElement.dataset;
+    return `${ds.theme ?? "dark"}|${ds.accent ?? "violet"}|${ds.customBase ?? ""}`;
+  });
+
+  const isWebkitGtk =
+    typeof document !== "undefined" && document.documentElement.dataset.webkitGtk === "true";
+
+  // On Linux WebKitGTK (Tauri 2), massive CSS blurs (blur-[110px]..blur-[155px]) overflow the
+  // blur surface limit into a flat washed-out grey box. Route album-mesh / album-aurora through
+  // the pre-baked once-per-song 192x120 backdrop so colors stay rich at 0% idle GPU cost.
+  const useStaticSongBackdrop =
+    !IS_GAMIFY_LITE &&
+    backdrop.mode !== "off" &&
+    backdrop.mode !== "custom-media" &&
+    (backdrop.mode === "static-song" ||
+      liteGlassEnabled ||
+      (isWebkitGtk && (backdrop.mode === "album-mesh" || backdrop.mode === "album-aurora")));
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const readKey = () => {
+      const ds = document.documentElement.dataset;
+      return `${ds.theme ?? "dark"}|${ds.accent ?? "violet"}|${ds.customBase ?? ""}`;
+    };
+    const observer = new MutationObserver(() => {
+      const next = readKey();
+      setThemeKey((prev) => (prev === next ? prev : next));
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-accent", "data-custom-base"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  // Bake a single static 192x120 backdrop ONCE per (trackId, coverArtUrl, theme) change
+  useEffect(() => {
+    if (!useStaticSongBackdrop) return;
+    let cancelled = false;
+    const ds = typeof document !== "undefined" ? document.documentElement.dataset : undefined;
+    const isLight =
+      ds?.theme === "light" || (ds?.theme === "custom" && ds?.customBase === "light");
+    const accentHex =
+      typeof document !== "undefined"
+        ? getComputedStyle(document.documentElement).getPropertyValue("--gamify-accent").trim() ||
+          "#8b5cf6"
+        : "#8b5cf6";
+
+    void bakeStaticSongBackdrop(coverArtUrl, trackPalette, accentHex, isLight).then((url) => {
+      if (!cancelled) setBakedStaticUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // Intentionally keyed on trackId, coverArtUrl, themeKey, and useStaticSongBackdrop so we bake strictly once per song/theme change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [useStaticSongBackdrop, trackId, coverArtUrl, themeKey]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -41,7 +110,7 @@ export function AmbientMesh() {
   }, [paused, backdrop.mode, backdrop.customMediaUrl]);
 
   useEffect(() => {
-    if (IS_GAMIFY_LITE || backdrop.mode !== "album-aurora" || !coverArtUrl) {
+    if (IS_GAMIFY_LITE || useStaticSongBackdrop || backdrop.mode !== "album-aurora" || !coverArtUrl) {
       return;
     }
     let cancelled = false;
@@ -51,7 +120,7 @@ export function AmbientMesh() {
     return () => {
       cancelled = true;
     };
-  }, [backdrop.mode, coverArtUrl]);
+  }, [backdrop.mode, coverArtUrl, useStaticSongBackdrop]);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -61,7 +130,7 @@ export function AmbientMesh() {
 
   // Canvas animation for starfield, starfield-mesh & wave-grid modes
   useEffect(() => {
-    if (IS_GAMIFY_LITE || paused) return;
+    if (IS_GAMIFY_LITE || useStaticSongBackdrop || paused) return;
     if (
       backdrop.mode !== "starfield" &&
       backdrop.mode !== "starfield-mesh" &&
@@ -76,38 +145,61 @@ export function AmbientMesh() {
 
     const reduced = prefersReducedMotion();
     let rafId = 0;
-    let width = (canvas.width = window.innerWidth);
-    let height = (canvas.height = window.innerHeight);
+    const scale = 0.6;
+    let width = (canvas.width = Math.max(320, Math.floor(window.innerWidth * scale)));
+    let height = (canvas.height = Math.max(200, Math.floor(window.innerHeight * scale)));
 
     const onResize = () => {
       if (!canvas) return;
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
+      width = canvas.width = Math.max(320, Math.floor(window.innerWidth * scale));
+      height = canvas.height = Math.max(200, Math.floor(window.innerHeight * scale));
     };
     window.addEventListener("resize", onResize);
+
+    const readAccent = () =>
+      getComputedStyle(document.documentElement).getPropertyValue("--gamify-accent").trim() ||
+      "#8b5cf6";
+    let cachedAccent = readAccent();
+    const themeObserver =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            cachedAccent = readAccent();
+          })
+        : null;
+    themeObserver?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["style", "class", "data-theme"],
+    });
 
     // Starfield particles
     const stars = Array.from({ length: 110 }, () => ({
       x: Math.random() * width,
       y: Math.random() * height,
-      r: 0.6 + Math.random() * 1.8,
-      speed: 0.15 + Math.random() * 0.55,
+      r: (0.6 + Math.random() * 1.8) * scale,
+      speed: (0.15 + Math.random() * 0.55) * scale,
       alpha: 0.25 + Math.random() * 0.65,
       twinkle: Math.random() * Math.PI * 2,
     }));
 
     let t = 0;
-    const renderFrame = () => {
+    let lastFrameMs = 0;
+    const minFrameIntervalMs = 33.3; // Cap ambient canvas to ~30 FPS
+    const renderFrame = (nowMs = performance.now()) => {
       if (document.visibilityState === "hidden") {
-        rafId = window.requestAnimationFrame(renderFrame);
+        // Effect tears down via memorySaver.shouldPauseEffects; never busy-spin rAF while hidden
         return;
       }
+      if (lastFrameMs > 0 && nowMs - lastFrameMs < minFrameIntervalMs) {
+        if (!reduced) {
+          rafId = window.requestAnimationFrame(renderFrame);
+        }
+        return;
+      }
+      lastFrameMs = nowMs;
 
-      const accent =
-        getComputedStyle(document.documentElement).getPropertyValue("--gamify-accent").trim() ||
-        "#8b5cf6";
+      const accent = cachedAccent;
       ctx.clearRect(0, 0, width, height);
-      const speedMult = reduced ? 0 : isPlaying ? 1.45 : 0.65;
+      const speedMult = reduced ? 0 : isPlaying ? 2.4 : 1.1;
       t += 0.012 * speedMult;
 
       if (backdrop.mode === "starfield" || backdrop.mode === "starfield-mesh") {
@@ -184,6 +276,7 @@ export function AmbientMesh() {
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("resize", onResize);
+      themeObserver?.disconnect();
     };
   }, [backdrop.mode, backdrop.intensity, isPlaying, paused]);
 
@@ -196,17 +289,35 @@ export function AmbientMesh() {
     );
   }
 
+  if (useStaticSongBackdrop) {
+    const staticFilter =
+      backdrop.brightness !== 1 ? `brightness(${backdrop.brightness})` : undefined;
+    return (
+      <div
+        aria-hidden="true"
+        data-backdrop-mode="static-song"
+        data-testid="static-song-backdrop"
+        className="emify-ambient-root pointer-events-none fixed inset-0 -z-10 bg-[#0a0b10] bg-cover bg-center bg-no-repeat"
+        style={{
+          backgroundImage: bakedStaticUrl ? `url("${bakedStaticUrl}")` : undefined,
+          opacity: Math.max(0.15, Math.min(1, backdrop.intensity)),
+          filter: staticFilter,
+        }}
+      />
+    );
+  }
+
   const caps = getBackdropCapabilities(backdrop.mode);
   const filterParts: string[] = [];
   if (caps.brightness && backdrop.brightness !== 1) {
     filterParts.push(`brightness(${backdrop.brightness})`);
   }
-  if (caps.blur && (backdrop.blur ?? 0) > 0) {
+  if (!isWebkitGtk && caps.blur && (backdrop.blur ?? 0) > 0) {
     filterParts.push(`blur(${backdrop.blur}px)`);
   }
   const wrapperFilter = filterParts.length > 0 ? filterParts.join(" ") : undefined;
   const wrapperTransform =
-    caps.blur && (backdrop.blur ?? 0) > 0
+    !isWebkitGtk && caps.blur && (backdrop.blur ?? 0) > 0
       ? `scale(${(1 + backdrop.blur * 0.003).toFixed(3)})`
       : undefined;
 

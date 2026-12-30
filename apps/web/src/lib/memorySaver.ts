@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { getNativeBridge } from "./nativeBridge";
 
 const MEMORY_SAVER_KEY = "gamify_memory_saver_v1";
 
@@ -11,6 +12,8 @@ export interface MemorySaverSnapshot {
   enabled: boolean;
   /** True when the document is hidden (tab switched / minimized / mobile backgrounded) */
   hidden: boolean;
+  /** True when the native desktop window explicitly reported minimized or hidden-to-tray (Wayland-safe) */
+  minimizedHidden: boolean;
   /** True when the browser/desktop window does not have focus (clicked off to another app) */
   unfocused: boolean;
   /** True when prefers-reduced-motion: reduce is active */
@@ -24,6 +27,9 @@ export interface MemorySaverSnapshot {
 const listeners = new Set<() => void>();
 let initialized = false;
 let modePref: MemorySaverMode = "normal";
+let nativeMinimizedHidden = false;
+let nativeBlurred = false;
+let unsubNativeVisibility: (() => void) | null = null;
 let cachedSnapshot: MemorySaverSnapshot | null = null;
 
 function readModePref(): MemorySaverMode {
@@ -49,11 +55,14 @@ function readReducedMotion(): boolean {
 }
 
 function computeSnapshot(): MemorySaverSnapshot {
-  const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  const docHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  const minimizedHidden = nativeMinimizedHidden;
+  const hidden = docHidden || minimizedHidden;
   const unfocused =
-    typeof document !== "undefined" && typeof document.hasFocus === "function"
+    nativeBlurred ||
+    (typeof document !== "undefined" && typeof document.hasFocus === "function"
       ? !document.hasFocus()
-      : false;
+      : false);
   const reducedMotion = readReducedMotion();
 
   const shouldFallbackToDefault = modePref === "heavy" && (hidden || unfocused);
@@ -66,6 +75,7 @@ function computeSnapshot(): MemorySaverSnapshot {
     mode: modePref,
     enabled: modePref !== "off",
     hidden,
+    minimizedHidden,
     unfocused,
     reducedMotion,
     shouldPauseEffects,
@@ -88,6 +98,7 @@ function refreshSnapshot(): void {
     cachedSnapshot &&
     cachedSnapshot.mode === next.mode &&
     cachedSnapshot.hidden === next.hidden &&
+    cachedSnapshot.minimizedHidden === next.minimizedHidden &&
     cachedSnapshot.unfocused === next.unfocused &&
     cachedSnapshot.reducedMotion === next.reducedMotion &&
     cachedSnapshot.shouldPauseEffects === next.shouldPauseEffects &&
@@ -98,6 +109,38 @@ function refreshSnapshot(): void {
   cachedSnapshot = next;
   syncDomPauseFlag(next);
   listeners.forEach((fn) => fn());
+}
+
+function bindNativeWindowVisibility(): void {
+  unsubNativeVisibility?.();
+  unsubNativeVisibility = null;
+  try {
+    const desktop = getNativeBridge().desktop;
+    if (desktop?.onWindowVisibility) {
+      unsubNativeVisibility = desktop.onWindowVisibility((payload) => {
+        const state = payload?.state;
+        let nextHidden = nativeMinimizedHidden;
+        let nextBlurred = nativeBlurred;
+        if (state === "minimized" || state === "hidden") {
+          nextHidden = true;
+          nextBlurred = false;
+        } else if (state === "blurred") {
+          nextHidden = false;
+          nextBlurred = true;
+        } else if (state === "visible") {
+          nextHidden = false;
+          nextBlurred = false;
+        }
+        if (nativeMinimizedHidden !== nextHidden || nativeBlurred !== nextBlurred) {
+          nativeMinimizedHidden = nextHidden;
+          nativeBlurred = nextBlurred;
+          refreshSnapshot();
+        }
+      });
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function ensureInitialized(): void {
@@ -116,6 +159,16 @@ function ensureInitialized(): void {
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", refreshSnapshot);
   }
+  bindNativeWindowVisibility();
+}
+
+export function resetMemorySaverForTests(): void {
+  unsubNativeVisibility?.();
+  unsubNativeVisibility = null;
+  nativeMinimizedHidden = false;
+  nativeBlurred = false;
+  initialized = false;
+  cachedSnapshot = null;
 }
 
 export function getMemorySaverSnapshot(): MemorySaverSnapshot {

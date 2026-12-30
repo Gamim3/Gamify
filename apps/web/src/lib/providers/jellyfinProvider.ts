@@ -768,10 +768,10 @@ export class JellyfinProvider implements MusicProvider {
       : `${this.baseUrl}/Items/${encodeURIComponent(trackId)}/Download`;
   }
 
-  getCoverArtUrl(coverId?: string, size = 500): string | undefined {
+  getCoverArtUrl(coverId?: string, size = 180): string | undefined {
     if (!coverId) return undefined;
-    const maxWidth = Math.max(64, Math.round(size));
-    return `${this.baseUrl}/Items/${encodeURIComponent(coverId)}/Images/Primary?maxWidth=${maxWidth}&quality=90`;
+    const dim = Math.max(64, Math.round(size));
+    return `${this.baseUrl}/Items/${encodeURIComponent(coverId)}/Images/Primary?maxWidth=${dim}&maxHeight=${dim}&quality=90`;
   }
 
   async getLyrics(trackId: string): Promise<LyricLine[]> {
@@ -897,7 +897,7 @@ export class JellyfinProvider implements MusicProvider {
       name,
       songCount: trackIds.length,
       durationLabel: "0 min",
-      coverArtUrl: this.getCoverArtUrl(id, 400) ?? "",
+      coverArtUrl: this.getCoverArtUrl(id) ?? "",
       trackIds: [...trackIds],
     };
   }
@@ -1031,7 +1031,7 @@ export class JellyfinProvider implements MusicProvider {
       rating,
       suffix: mediaSource?.Container || audioStream?.Codec,
       coverArtId,
-      coverArtUrl: this.getCoverArtUrl(coverArtId, 500),
+      coverArtUrl: this.getCoverArtUrl(coverArtId),
       streamUrl: this.getStreamUrl(id),
       starred: Boolean(item.UserData?.IsFavorite),
       palette: paletteForId(id),
@@ -1067,7 +1067,7 @@ export class JellyfinProvider implements MusicProvider {
       tags,
       songCount: item.RecursiveItemCount ?? item.ChildCount ?? item.SongCount ?? 0,
       coverArtId,
-      coverArtUrl: this.getCoverArtUrl(coverArtId ?? id, 500),
+      coverArtUrl: this.getCoverArtUrl(coverArtId ?? id),
       palette: paletteForId(id),
     };
   }
@@ -1078,7 +1078,7 @@ export class JellyfinProvider implements MusicProvider {
       id,
       name: item.Name || "Unknown Artist",
       albumCount: item.AlbumCount ?? item.ChildCount ?? 0,
-      coverArtUrl: item.ImageTags?.Primary ? this.getCoverArtUrl(id, 400) : undefined,
+      coverArtUrl: item.ImageTags?.Primary ? this.getCoverArtUrl(id) : undefined,
     };
   }
 
@@ -1090,7 +1090,7 @@ export class JellyfinProvider implements MusicProvider {
       name: item.Name || "Untitled Playlist",
       songCount: item.RecursiveItemCount ?? item.ChildCount ?? 0,
       durationLabel: formatDurationLabel(durationSecs),
-      coverArtUrl: this.getCoverArtUrl(id, 400) ?? "",
+      coverArtUrl: this.getCoverArtUrl(id) ?? "",
       trackIds: [],
     };
   }

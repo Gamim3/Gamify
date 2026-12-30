@@ -23,6 +23,7 @@ import {
 } from "../components/SubpageToolbar";
 import type { AlbumListType } from "../lib/subsonic";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
+import { isThinViewEnabled, thinQueryAlbumsPage } from "../lib/thinViewBridge";
 import { setSyncedSort } from "../lib/uiPrefsSync";
 import { groupAlbumEditions } from "../lib/libraryTools";
 import type { Track } from "../types/music";
@@ -49,6 +50,9 @@ export function AlbumsView() {
   const albums = useEmifyStore((s) => s.albums);
   const artists = useEmifyStore((s) => s.artists);
   const tracks = useEmifyStore((s) => s.tracks);
+  const storeTotalAlbumCount = useEmifyStore((s) => s.totalAlbumCount);
+  const thinViewActive = useEmifyStore((s) => s.thinViewActive);
+  const getCatalogServerKey = useEmifyStore((s) => s.getCatalogServerKey);
   const genres = useEmifyStore((s) => s.genres);
   const albumListType = useEmifyStore((s) => s.albumListType);
   const albumListGenre = useEmifyStore((s) => s.albumListGenre);
@@ -84,8 +88,35 @@ export function AlbumsView() {
   const [letterAlbums, setLetterAlbums] = useState<Album[]>([]);
   const [loadingLetter, setLoadingLetter] = useState(false);
   const [renderCount, setRenderCount] = useState(ALBUM_RENDER_BATCH);
+  const [thinPageAlbums, setThinPageAlbums] = useState<Album[]>([]);
+  const [thinPageTotal, setThinPageTotal] = useState<number>(0);
   const letterCacheRef = useRef<Map<string, Album[]>>(new Map());
   const sentinelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!thinViewActive || demoMode || !isThinViewEnabled()) {
+      setThinPageAlbums([]);
+      setThinPageTotal(0);
+      return;
+    }
+    let cancelled = false;
+    void thinQueryAlbumsPage(getCatalogServerKey(), {
+      query: deferredSearch.trim() || undefined,
+      sort: albumListType,
+      offset: 0,
+      limit: Math.max(renderCount + ALBUM_RENDER_BATCH, 120),
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setThinPageAlbums(res.albums);
+          setThinPageTotal(res.total);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [thinViewActive, demoMode, deferredSearch, albumListType, renderCount, getCatalogServerKey]);
 
   // Dynamically fetch albums starting with the chosen A–Z bookshelf letter from Navidrome
   useEffect(() => {
@@ -135,7 +166,7 @@ export function AlbumsView() {
     // Merge local albums with dynamically fetched letter-shelf albums
     const seen = new Set<string>();
     const combined: Album[] = [];
-    for (const a of [...albums, ...letterAlbums]) {
+    for (const a of [...albums, ...thinPageAlbums, ...letterAlbums]) {
       if (!seen.has(a.id)) {
         seen.add(a.id);
         combined.push(a);
@@ -284,8 +315,11 @@ export function AlbumsView() {
   };
 
   const totalAlbumCount = useMemo(
-    () => computeTotalAlbumCount(albums, artists, tracks),
-    [albums, artists, tracks]
+    () =>
+      thinViewActive
+        ? Math.max(storeTotalAlbumCount, thinPageTotal, albums.length)
+        : computeTotalAlbumCount(albums, artists, tracks),
+    [thinViewActive, storeTotalAlbumCount, thinPageTotal, albums, artists, tracks]
   );
   const isFiltered = Boolean(
     deferredSearch.trim() || letterFilter !== "All" || albumListGenre || decadeFilter

@@ -1,12 +1,16 @@
-const { app, BrowserWindow, ipcMain, shell, Tray, Menu, globalShortcut, nativeImage, dialog, session, Notification } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, globalShortcut, nativeImage, dialog, session, Notification, net } = require("electron");
 const http = require("node:http");
+const https = require("node:https");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const { spawn } = require("node:child_process");
 const { DiscordRpcClient } = require("./discordRpc.cjs");
 const { NativeAudioDaemonClient } = require("./audioDaemon.cjs");
+const { TrayAudioController } = require("./trayAudioController.cjs");
 const { scanLocalLanCastTargets } = require("./castDiscovery.cjs");
 const { readAudioFileMetadata, readAudioEmbeddedCover } = require("./localTagReader.cjs");
 
@@ -14,12 +18,12 @@ const { readAudioFileMetadata, readAudioEmbeddedCover } = require("./localTagRea
 // to start without requiring a fresh renderer user gesture.
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
-// Enable native Wayland/X11 Ozone GPU flags + Linux MPRIS2 MediaSession strictly on Linux
+// Enable native Wayland/X11 Ozone GPU flags strictly on Linux
 if (process.platform === "linux") {
   app.commandLine.appendSwitch("ozone-platform-hint", "auto");
   app.commandLine.appendSwitch(
     "enable-features",
-    "UseOzonePlatform,WaylandWindowDecorations,HardwareMediaKeyHandling,MediaSessionService"
+    "UseOzonePlatform,WaylandWindowDecorations"
   );
   app.commandLine.appendSwitch("enable-gpu-rasterization");
   app.commandLine.appendSwitch("enable-zero-copy");
@@ -27,6 +31,20 @@ if (process.platform === "linux") {
 } else if (process.platform === "win32") {
   app.commandLine.appendSwitch("enable-gpu-rasterization");
 }
+
+// Chromium memory-diet switches: cap V8 heap & expose gc() for Stage 1 purge,
+// auto-quit idle Chromium AudioService, and disable unused browser services.
+app.commandLine.appendSwitch("js-flags", "--max-old-space-size=256 --expose-gc");
+app.commandLine.appendSwitch("audio-service-quit-timeout-ms", "3000");
+const DISABLED_CHROMIUM_FEATURES = [
+  ...(process.platform === "linux" ? ["HardwareMediaKeyHandling", "MediaSessionService"] : []),
+  "Translate",
+  "Spellcheck",
+  "AutofillServerCommunication",
+  "MediaRouter",
+  "OptimizationHints",
+];
+app.commandLine.appendSwitch("disable-features", DISABLED_CHROMIUM_FEATURES.join(","));
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -788,76 +806,202 @@ function startStaticServer(distDir) {
 }
 
 let mainWindow = null;
+let createWindowPromise = null;
 let floatingLyricWindow = null;
 let floatingLyricClickThrough = false;
 let isMiniPlayerMode = false;
 let savedNormalBounds = null;
 let savedWasMaximized = false;
 let staticServer = null;
+let trayHandoffInFlight = false;
+let pendingTrayHandoff = null;
 const discordRpc = new DiscordRpcClient();
+const trayAudioController = new TrayAudioController();
+
+function requestRendererTraySnapshot(win, timeoutMs = 450) {
+  if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) {
+    return Promise.resolve(null);
+  }
+  const requestId = `tray-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (snapshot) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (pendingTrayHandoff && pendingTrayHandoff.requestId === requestId) {
+        pendingTrayHandoff = null;
+      }
+      resolve(snapshot || null);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    pendingTrayHandoff = { requestId, resolve: finish };
+    try {
+      win.webContents.send("emify-prepare-tray-handoff", { requestId });
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function showMainWindowFromTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    void createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+  rebuildTrayMenu();
+}
 
 async function createWindow() {
-  const distDir = resolveWebDistDir();
-  const { server, port } = await startStaticServer(distDir);
-  staticServer = server;
-  activeServerPort = port;
-
-  const iconPath = path.join(__dirname, "icon.png");
-
-  mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 860,
-    minWidth: 960,
-    minHeight: 640,
-    title: "Gamify",
-    icon: fs.existsSync(iconPath) ? iconPath : undefined,
-    frame: false,
-    backgroundColor: "#0a0b10",
-    autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.join(__dirname, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      backgroundThrottling: false,
-    },
-  });
-
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
-      safeOpenExternal(url);
+  if (createWindowPromise) {
+    return createWindowPromise;
+  }
+  createWindowPromise = (async () => {
+    const distDir = resolveWebDistDir();
+    if (!staticServer) {
+      const { server, port } = await startStaticServer(distDir);
+      staticServer = server;
+      activeServerPort = port;
     }
-    return { action: "deny" };
-  });
+    const port = activeServerPort;
 
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    if (!isAppOriginUrl(url)) {
-      event.preventDefault();
+    const iconPath = path.join(__dirname, "icon.png");
+
+    mainWindow = new BrowserWindow({
+      width: 1320,
+      height: 860,
+      minWidth: 960,
+      minHeight: 640,
+      title: "Gamify Dev (2.8.2-dev)",
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+      frame: false,
+      backgroundColor: "#0a0b10",
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: path.join(__dirname, "preload.cjs"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+
+    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(url)) {
         safeOpenExternal(url);
       }
-    }
-  });
+      return { action: "deny" };
+    });
 
-  mainWindow.webContents.on("will-redirect", (event, url) => {
-    if (!isAppOriginUrl(url)) {
-      event.preventDefault();
-      if (/^https?:\/\//i.test(url)) {
-        safeOpenExternal(url);
+    mainWindow.webContents.on("will-navigate", (event, url) => {
+      if (!isAppOriginUrl(url)) {
+        event.preventDefault();
+        if (/^https?:\/\//i.test(url)) {
+          safeOpenExternal(url);
+        }
       }
-    }
-  });
+    });
 
-  mainWindow.webContents.on("will-attach-webview", (event) => {
-    event.preventDefault();
-  });
+    mainWindow.webContents.on("will-redirect", (event, url) => {
+      if (!isAppOriginUrl(url)) {
+        event.preventDefault();
+        if (/^https?:\/\//i.test(url)) {
+          safeOpenExternal(url);
+        }
+      }
+    });
 
-  await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+    mainWindow.webContents.on("will-attach-webview", (event) => {
+      event.preventDefault();
+    });
 
-  mainWindow.on("closed", () => {
-    closeFloatingLyricWindow();
-    mainWindow = null;
-  });
+    await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+
+    // Wayland-safe window visibility signals for Myxer-safe UI unmounting & V8/WebFrame purge.
+    const sendWindowVisibility = (state) => {
+      try {
+        if (
+          mainWindow &&
+          !mainWindow.isDestroyed() &&
+          mainWindow.webContents &&
+          !mainWindow.webContents.isDestroyed()
+        ) {
+          mainWindow.webContents.send("emify-window-visibility", { state });
+        }
+      } catch {
+        // ignore if window is tearing down
+      }
+    };
+    mainWindow.on("minimize", () => sendWindowVisibility("minimized"));
+    mainWindow.on("hide", () => {
+      sendWindowVisibility("hidden");
+      rebuildTrayMenu();
+    });
+    mainWindow.on("restore", () => sendWindowVisibility("visible"));
+    mainWindow.on("show", () => {
+      sendWindowVisibility("visible");
+      rebuildTrayMenu();
+    });
+    mainWindow.on("blur", () => sendWindowVisibility("blurred"));
+    mainWindow.on("focus", () => sendWindowVisibility("visible"));
+
+    mainWindow.on("close", (event) => {
+      if (desktopPrefs.closeToTray && !isQuitting && tray && mainWindow && !mainWindow.isDestroyed()) {
+        event.preventDefault();
+        if (trayHandoffInFlight) return;
+        trayHandoffInFlight = true;
+        const closingWin = mainWindow;
+        void (async () => {
+          try {
+            const snapshot = await requestRendererTraySnapshot(closingWin, 450);
+            await trayAudioController.enterTrayMode(snapshot, {
+              nativeAudio,
+              updateMpris: updateLinuxMprisState,
+              onStateChanged: () => rebuildTrayMenu(),
+            });
+          } catch {
+            // always proceed to destroy window cleanly even if handoff fails
+          } finally {
+            closeFloatingLyricWindow();
+            if (closingWin && !closingWin.isDestroyed()) {
+              closingWin.destroy();
+            }
+            if (mainWindow === closingWin) {
+              mainWindow = null;
+            }
+            if (typeof global.gc === "function") {
+              try {
+                global.gc();
+              } catch {
+                // ignore
+              }
+            }
+            trayHandoffInFlight = false;
+            rebuildTrayMenu();
+          }
+        })();
+      }
+    });
+
+    mainWindow.on("closed", () => {
+      closeFloatingLyricWindow();
+      mainWindow = null;
+      rebuildTrayMenu();
+    });
+
+    rebuildTrayMenu();
+  })();
+
+  try {
+    await createWindowPromise;
+  } finally {
+    createWindowPromise = null;
+  }
 }
 
 // ============================================================================
@@ -1228,6 +1372,208 @@ handleTrustedIpc("discord_rpc_clear", () => {
 
 handleTrustedIpc("discord_rpc_status", () => {
   return discordRpc.status();
+});
+
+const OFFLINE_DOWNLOAD_TIMEOUT_MS = 60_000;
+const OFFLINE_DOWNLOAD_MAX_REDIRECTS = 5;
+
+function normalizeOfflineAudioMime(headerMime, hintMime) {
+  const cleanHeader = String(headerMime || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (cleanHeader === "application/ogg") return "audio/ogg";
+  if (/^audio\/[a-z0-9.+-]+$/i.test(cleanHeader)) return cleanHeader;
+
+  const cleanHint = String(hintMime || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (cleanHint === "application/ogg") return "audio/ogg";
+  if (/^audio\/[a-z0-9.+-]+$/i.test(cleanHint)) return cleanHint;
+  return "audio/mpeg";
+}
+
+function validateOfflineDownloadUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    throw new Error("Missing offline download URL");
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("Invalid offline download URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Unsupported offline download URL protocol "${parsed.protocol}" (expected http: or https:)`
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error("Invalid offline download URL hostname");
+  }
+  if (isLoopbackUpdateHost(parsed.hostname)) {
+    const portNum = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    if (portNum === activeServerPort && parsed.pathname.startsWith("/__offline/")) {
+      throw new Error("Refusing offline download from internal /__offline/ cache route");
+    }
+  }
+  return parsed;
+}
+
+function openOfflineHttpStream(initialUrl, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = validateOfflineDownloadUrl(initialUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const client = parsed.protocol === "https:" ? https : http;
+    const req = client.get(
+      parsed,
+      {
+        timeout: OFFLINE_DOWNLOAD_TIMEOUT_MS,
+        headers: {
+          "User-Agent": "Gamify-Desktop/2.8.2",
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+          typeof res.headers.location === "string" &&
+          res.headers.location.trim()
+        ) {
+          res.resume();
+          if (redirectCount >= OFFLINE_DOWNLOAD_MAX_REDIRECTS) {
+            reject(new Error("Offline download exceeded maximum HTTP redirects"));
+            return;
+          }
+          let nextHref;
+          try {
+            nextHref = new URL(res.headers.location.trim(), parsed).href;
+          } catch {
+            reject(new Error("Invalid redirect Location header during offline download"));
+            return;
+          }
+          openOfflineHttpStream(nextHref, redirectCount + 1).then(resolve, reject);
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new Error(`Offline download failed with HTTP ${status}`));
+          return;
+        }
+
+        resolve(res);
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error("Offline track download timed out"));
+    });
+    req.on("error", reject);
+  });
+}
+
+async function downloadOfflineTrackToDisk(args) {
+  const key = safeOfflineKey(args?.trackId);
+  if (!key) throw new Error("Invalid trackId");
+
+  const parsed = validateOfflineDownloadUrl(args?.url);
+  const cacheDir = getOfflineCacheDir();
+  const uniqueSuffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const tmpBinPath = path.join(cacheDir, `${key}.bin.${uniqueSuffix}.tmp`);
+  const finalBinPath = path.join(cacheDir, `${key}.bin`);
+  const tmpMetaPath = path.join(cacheDir, `${key}.json.${uniqueSuffix}.tmp`);
+  const finalMetaPath = path.join(cacheDir, `${key}.json`);
+
+  if (!finalBinPath.startsWith(cacheDir + path.sep) || !finalMetaPath.startsWith(cacheDir + path.sep)) {
+    throw new Error("Offline cache path escaped cache directory");
+  }
+
+  let sizeBytes = 0;
+  let resolvedMimeType = normalizeOfflineAudioMime(null, args?.mimeType);
+
+  try {
+    const res = await openOfflineHttpStream(parsed.href);
+    const contentLengthHeader = res.headers["content-length"];
+    if (typeof contentLengthHeader === "string" && contentLengthHeader.trim()) {
+      const declaredLength = Number.parseInt(contentLengthHeader.trim(), 10);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_OFFLINE_SAVE_BYTES) {
+        res.destroy();
+        throw new Error(
+          `Offline payload exceeds maximum allowed size (${MAX_OFFLINE_SAVE_BYTES} bytes)`
+        );
+      }
+    }
+    resolvedMimeType = normalizeOfflineAudioMime(res.headers["content-type"], args?.mimeType);
+
+    const limiter = new Transform({
+      transform(chunk, _encoding, callback) {
+        sizeBytes += chunk.length;
+        if (sizeBytes > MAX_OFFLINE_SAVE_BYTES) {
+          callback(
+            new Error(
+              `Offline payload exceeds maximum allowed size (${MAX_OFFLINE_SAVE_BYTES} bytes)`
+            )
+          );
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+
+    await pipeline(res, limiter, fs.createWriteStream(tmpBinPath));
+    await fs.promises.rename(tmpBinPath, finalBinPath);
+
+    const metaIn = args?.meta && typeof args.meta === "object" ? args.meta : {};
+    const title = typeof (metaIn.title ?? args?.title) === "string" ? (metaIn.title ?? args.title) : undefined;
+    const artist = typeof (metaIn.artist ?? args?.artist) === "string" ? (metaIn.artist ?? args.artist) : undefined;
+    const album = typeof (metaIn.album ?? args?.album) === "string" ? (metaIn.album ?? args.album) : undefined;
+    const rawDuration = metaIn.durationSecs ?? args?.durationSecs;
+    const durationSecs =
+      typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration >= 0
+        ? Math.round(rawDuration)
+        : undefined;
+
+    await fs.promises.writeFile(
+      tmpMetaPath,
+      JSON.stringify({
+        trackId: args.trackId,
+        mimeType: resolvedMimeType,
+        sizeBytes,
+        ...(title !== undefined ? { title } : {}),
+        ...(artist !== undefined ? { artist } : {}),
+        ...(album !== undefined ? { album } : {}),
+        ...(durationSecs !== undefined ? { durationSecs } : {}),
+      }),
+      "utf8"
+    );
+    await fs.promises.rename(tmpMetaPath, finalMetaPath);
+
+    return {
+      nativeUrl: `http://127.0.0.1:${activeServerPort}/__offline/${encodeURIComponent(key)}`,
+      sizeBytes,
+      mimeType: resolvedMimeType,
+    };
+  } catch (err) {
+    await fs.promises.unlink(tmpBinPath).catch(() => {});
+    await fs.promises.unlink(tmpMetaPath).catch(() => {});
+    throw err;
+  }
+}
+
+handleTrustedIpc("offline_fs_download_track", (_event, args) => {
+  return downloadOfflineTrackToDisk(args);
 });
 
 handleTrustedIpc("offline_fs_save", (_event, args) => {
@@ -1853,21 +2199,82 @@ handleTrustedIpc("companion_sidecar_pick_music_dir", async () => {
   return chosen;
 });
 
-const nativeAudio = new NativeAudioDaemonClient((event) => {
-  if (
-    mainWindow &&
-    !mainWindow.isDestroyed() &&
-    mainWindow.webContents &&
-    !mainWindow.webContents.isDestroyed()
-  ) {
-    mainWindow.webContents.send("emify-audio-event", event);
+function handleDaemonMediaCommand(data) {
+  if (!data || typeof data !== "object") return;
+  const rawAction = String(data.action || "").trim().toLowerCase();
+  if (!rawAction) return;
+  if (rawAction === "raise") {
+    showMainWindowFromTray();
+    return;
   }
-});
+  if (rawAction === "quit") {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
+  const normalized =
+    rawAction === "toggle" || rawAction === "playpause" || rawAction === "play_pause"
+      ? "toggle_play"
+      : rawAction === "previous"
+        ? "prev"
+        : rawAction === "seek" && typeof data.offsetSec === "number" && typeof data.positionSec !== "number"
+          ? "seek_offset"
+          : rawAction;
+  sendMediaCommand(normalized, data);
+}
+
+const nativeAudio = new NativeAudioDaemonClient(
+  (event) => {
+    if (!event || typeof event !== "object") return;
+    if (event.event === "media_command") {
+      handleDaemonMediaCommand(event.data || {});
+      return;
+    }
+    if (trayAudioController.isActive()) {
+      void trayAudioController.handleAudioEvent(event);
+    }
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.webContents &&
+      !mainWindow.webContents.isDestroyed()
+    ) {
+      mainWindow.webContents.send("emify-audio-event", event);
+    }
+  },
+  {
+    getCatalogDbPath: () => path.join(app.getPath("userData"), "emify_catalog.sqlite"),
+    onMediaCommand: (data) => {
+      handleDaemonMediaCommand(data || {});
+    },
+  }
+);
 
 handleTrustedIpc("native_audio_state", () => nativeAudio.call("get_state"));
 handleTrustedIpc("native_audio_get_fft", () => nativeAudio.call("get_fft"));
+handleTrustedIpc("native_audio_get_mir_energy", () => nativeAudio.call("get_mir_energy"));
 handleTrustedIpc("native_audio_list_devices", () => nativeAudio.call("list_output_devices"));
 handleTrustedIpc("cast_scan_lan", () => scanLocalLanCastTargets());
+for (const catalogRpc of [
+  "catalog_upsert_tracks",
+  "catalog_get_counts",
+  "catalog_query_page",
+  "catalog_query_albums_page",
+  "catalog_query_artists_page",
+  "catalog_get_album_tracks",
+  "catalog_get_artist_tracks",
+  "catalog_get_tracks_by_ids",
+  "catalog_get_working_set",
+  "catalog_export_flow_corpus",
+  "catalog_search_all",
+  "catalog_eval_smart_playlist",
+  "catalog_record_play",
+  "catalog_lookback_stats",
+  "catalog_upsert_myxer_analysis",
+  "catalog_get_myxer_analysis",
+]) {
+  handleTrustedIpc(catalogRpc, (_event, args) => nativeAudio.call(catalogRpc, args || {}));
+}
 handleTrustedIpc("native_audio_load_and_play", (_event, args) =>
   nativeAudio.call("load_and_play", args?.request || args || {})
 );
@@ -1901,6 +2308,12 @@ handleTrustedIpc("native_audio_set_karaoke", (_event, args) =>
 handleTrustedIpc("native_audio_set_transition", (_event, args) =>
   nativeAudio.call("set_transition", args?.config || args || {})
 );
+handleTrustedIpc("native_audio_set_myxer_plan", (_event, args) =>
+  nativeAudio.call("set_myxer_plan", args?.plan || args || {})
+);
+handleTrustedIpc("native_audio_crossfade_to_track", (_event, args) =>
+  nativeAudio.call("crossfade_to_track", args?.request || args || {})
+);
 handleTrustedIpc("native_audio_set_bit_perfect", (_event, args) =>
   nativeAudio.call("set_bit_perfect", { enabled: Boolean(args?.enabled) })
 );
@@ -1925,7 +2338,7 @@ function loadDesktopPrefs() {
     const raw = fs.readFileSync(getDesktopPrefsPath(), "utf8");
     const parsed = JSON.parse(raw);
     return {
-      closeToTray: Boolean(parsed?.closeToTray),
+      closeToTray: parsed?.closeToTray === undefined ? true : Boolean(parsed.closeToTray),
       legacyGlobalMediaKeys: Boolean(parsed?.legacyGlobalMediaKeys),
       globalShortcuts:
         parsed?.globalShortcuts && typeof parsed.globalShortcuts === "object"
@@ -1934,7 +2347,7 @@ function loadDesktopPrefs() {
     };
   } catch {
     return {
-      closeToTray: false,
+      closeToTray: true,
       legacyGlobalMediaKeys: false,
       globalShortcuts: { ...DEFAULT_CUSTOM_SHORTCUTS },
     };
@@ -1949,7 +2362,7 @@ function saveDesktopPrefs(prefs) {
   }
 }
 
-let desktopPrefs = { closeToTray: false, legacyGlobalMediaKeys: false };
+let desktopPrefs = { closeToTray: true, legacyGlobalMediaKeys: false };
 
 function sendMediaCommand(action, extra = {}) {
   if (
@@ -1959,70 +2372,11 @@ function sendMediaCommand(action, extra = {}) {
     !mainWindow.webContents.isDestroyed()
   ) {
     mainWindow.webContents.send("emify-media-command", { action, ...extra });
+    return;
   }
-}
-
-let mprisProc = null;
-
-function resolveMprisBridgeScript() {
-  const packaged = path.join(process.resourcesPath || "", "mprisBridge.py");
-  if (fs.existsSync(packaged)) return packaged;
-  const local = path.join(__dirname, "mprisBridge.py");
-  if (fs.existsSync(local)) return local;
-  return null;
-}
-
-function startLinuxMprisBridge() {
-  if (process.platform !== "linux" || mprisProc) return;
-  const script = resolveMprisBridgeScript();
-  if (!script) return;
-  try {
-    const child = spawn("python3", [script], {
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    mprisProc = child;
-    let buf = "";
-    child.stdout.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      let nl;
-      while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg.action === "raise") {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.show();
-              mainWindow.focus();
-            }
-          } else if (msg.action === "quit") {
-            isQuitting = true;
-            app.quit();
-          } else if (typeof msg.action === "string") {
-            sendMediaCommand(msg.action, msg);
-          }
-        } catch {
-          // ignore malformed bridge line
-        }
-      }
-    });
-    child.on("exit", () => {
-      if (mprisProc === child) mprisProc = null;
-    });
-  } catch {
-    mprisProc = null;
+  if (trayAudioController.isActive()) {
+    void trayAudioController.handleMediaCommand(action, extra);
   }
-}
-
-function stopLinuxMprisBridge() {
-  if (!mprisProc) return;
-  try {
-    mprisProc.kill();
-  } catch {
-    // ignore
-  }
-  mprisProc = null;
 }
 
 const mprisArtCache = new Map();
@@ -2068,12 +2422,10 @@ function prefetchMprisCoverArt(url, payloadSnapshot) {
         if (firstKey) mprisArtCache.delete(firstKey);
       }
       mprisArtCache.set(url, outPath);
-      if (mprisProc && mprisProc.stdin && !mprisProc.stdin.destroyed) {
-        mprisProc.stdin.write(JSON.stringify({ ...payloadSnapshot, coverArtFile: outPath }) + "\n");
-      }
+      nativeAudio.call("set_mpris_state", { ...payloadSnapshot, coverArtFile: outPath }).catch(() => {});
     })
     .catch(() => {
-      // mprisBridge.py fallback worker will still attempt direct fetch
+      // ignore cover prefetch errors
     })
     .finally(() => {
       if (mprisArtInFlightUrl === url) mprisArtInFlightUrl = "";
@@ -2081,7 +2433,7 @@ function prefetchMprisCoverArt(url, payloadSnapshot) {
 }
 
 function updateLinuxMprisState(payload) {
-  if (!mprisProc || !mprisProc.stdin || mprisProc.stdin.destroyed) return;
+  if (process.platform !== "linux" || !payload || typeof payload !== "object") return;
   try {
     const artUrl = typeof payload?.coverArtUrl === "string" ? payload.coverArtUrl.trim() : "";
     const cachedFile = artUrl ? mprisArtCache.get(artUrl) : null;
@@ -2089,12 +2441,12 @@ function updateLinuxMprisState(payload) {
       cachedFile && fs.existsSync(cachedFile)
         ? { ...payload, coverArtFile: cachedFile }
         : payload;
-    mprisProc.stdin.write(JSON.stringify(enriched) + "\n");
+    nativeAudio.call("set_mpris_state", enriched).catch(() => {});
     if (artUrl && !cachedFile && /^https?:\/\//i.test(artUrl)) {
       prefetchMprisCoverArt(artUrl, payload);
     }
   } catch {
-    // ignore broken pipe
+    // ignore daemon RPC errors
   }
 }
 
@@ -2106,16 +2458,15 @@ function rebuildTrayMenu() {
       label: isWinVisible ? "Hide Gamify" : "Show Gamify",
       click: () => {
         if (!mainWindow || mainWindow.isDestroyed()) {
-          void createWindow();
+          showMainWindowFromTray();
           return;
         }
         if (mainWindow.isVisible()) {
           mainWindow.hide();
+          rebuildTrayMenu();
         } else {
-          mainWindow.show();
-          mainWindow.focus();
+          showMainWindowFromTray();
         }
-        rebuildTrayMenu();
       },
     },
     { type: "separator" },
@@ -2130,6 +2481,7 @@ function rebuildTrayMenu() {
       click: (item) => {
         desktopPrefs = { ...desktopPrefs, closeToTray: Boolean(item.checked) };
         saveDesktopPrefs(desktopPrefs);
+        broadcastDesktopPrefsChanged();
       },
     },
     { type: "separator" },
@@ -2144,32 +2496,63 @@ function rebuildTrayMenu() {
   tray.setContextMenu(menu);
 }
 
+function broadcastDesktopPrefsChanged() {
+  try {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.webContents &&
+      !mainWindow.webContents.isDestroyed()
+    ) {
+      mainWindow.webContents.send("emify-desktop-prefs-changed", desktopPrefs);
+    }
+  } catch {
+    // ignore if window is tearing down
+  }
+}
+
+function loadTrayIconImage() {
+  const iconCandidates = [
+    "/app/share/icons/hicolor/128x128/apps/dev.emify.client.png",
+    "/app/share/icons/hicolor/32x32/apps/dev.emify.client.png",
+    path.join(process.resourcesPath || "", "tray-icon.png"),
+    path.join(__dirname, "icon.png"),
+    path.join(__dirname, "web-dist/icons/iconlogo.png"),
+    path.resolve(__dirname, "../web/public/icons/iconlogo.png"),
+    path.resolve(__dirname, "../desktop-mobile/src-tauri/icons/128x128.png"),
+  ];
+  for (const candidate of iconCandidates) {
+    if (!candidate) continue;
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      // Read via Electron's ASAR-aware Node fs and decode with createFromBuffer so icons inside
+      // app.asar AND unpacked Flatpak paths both yield a non-empty NativeImage for D-Bus IconPixmap.
+      const buf = fs.readFileSync(candidate);
+      if (buf && buf.length > 0) {
+        const fromBuf = nativeImage.createFromBuffer(buf);
+        if (fromBuf && !fromBuf.isEmpty()) {
+          return fromBuf.resize({ width: 24, height: 24 });
+        }
+      }
+      const fromPath = nativeImage.createFromPath(candidate);
+      if (fromPath && !fromPath.isEmpty()) {
+        return fromPath.resize({ width: 24, height: 24 });
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
 function createSystemTray() {
   if (tray) return;
-  const iconCandidates = [
-    path.join(__dirname, "build/icon.png"),
-    path.join(__dirname, "web-dist/icons/icon-192.png"),
-    path.resolve(__dirname, "../web/public/icons/icon-192.png"),
-  ];
-  const iconPath = iconCandidates.find((p) => fs.existsSync(p));
   try {
-    const img = iconPath
-      ? nativeImage.createFromPath(iconPath).resize({ width: 22, height: 22 })
-      : nativeImage.createEmpty();
+    const img = loadTrayIconImage();
     tray = new Tray(img);
     tray.setToolTip("Gamify Music");
     tray.on("click", () => {
-      if (!mainWindow || mainWindow.isDestroyed()) {
-        void createWindow();
-        return;
-      }
-      if (mainWindow.isVisible()) {
-        mainWindow.focus();
-      } else {
-        mainWindow.show();
-        mainWindow.focus();
-      }
-      rebuildTrayMenu();
+      showMainWindowFromTray();
     });
     rebuildTrayMenu();
   } catch {
@@ -2209,12 +2592,27 @@ handleTrustedIpc("desktop_set_close_to_tray", (_event, args) => {
   desktopPrefs = { ...desktopPrefs, closeToTray: Boolean(args?.enabled) };
   saveDesktopPrefs(desktopPrefs);
   rebuildTrayMenu();
+  broadcastDesktopPrefsChanged();
   return desktopPrefs;
 });
 
 handleTrustedIpc("desktop_mpris_state", (_event, args) => {
   if (args && typeof args === "object") {
     updateLinuxMprisState(args);
+  }
+  return { ok: true };
+});
+
+handleTrustedIpc("desktop_consume_tray_session", () => {
+  return trayAudioController.consumeSessionForWindow();
+});
+
+handleTrustedIpc("desktop_tray_handoff_response", (_event, args) => {
+  if (pendingTrayHandoff) {
+    const incomingId = args?.requestId;
+    if (!incomingId || incomingId === pendingTrayHandoff.requestId) {
+      pendingTrayHandoff.resolve(args?.snapshot ?? args ?? null);
+    }
   }
   return { ok: true };
 });
@@ -2260,11 +2658,7 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindowFromTray();
   });
 }
 
@@ -2306,26 +2700,12 @@ app.whenReady().then(() => {
   createSystemTray();
   registerGlobalMediaKeys();
   registerCustomGlobalShortcuts(desktopPrefs.globalShortcuts);
-  startLinuxMprisBridge();
-  void createWindow().then(() => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.on("close", (event) => {
-        if (desktopPrefs.closeToTray && !isQuitting && tray && mainWindow && !mainWindow.isDestroyed()) {
-          event.preventDefault();
-          mainWindow.hide();
-          rebuildTrayMenu();
-        }
-      });
-      mainWindow.on("show", rebuildTrayMenu);
-      mainWindow.on("hide", rebuildTrayMenu);
-    }
-  });
+  if (process.platform === "linux") {
+    nativeAudio.ensureStarted();
+  }
+  void createWindow();
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void createWindow();
-    } else if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-    }
+    showMainWindowFromTray();
   });
 });
 
@@ -2344,10 +2724,12 @@ app.on("before-quit", () => {
   }
   nativeAudio.stop();
   stopCompanionSidecar();
-  stopLinuxMprisBridge();
 });
 
 app.on("window-all-closed", () => {
+  if (desktopPrefs.closeToTray && !isQuitting && tray) {
+    return;
+  }
   try {
     session.defaultSession.flushStorageData();
   } catch {
@@ -2355,7 +2737,6 @@ app.on("window-all-closed", () => {
   }
   nativeAudio.stop();
   stopCompanionSidecar();
-  stopLinuxMprisBridge();
   void discordRpc.clear();
   if (staticServer) {
     staticServer.close();

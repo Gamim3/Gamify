@@ -1,4 +1,5 @@
 pub mod audiomuse;
+pub mod catalog;
 
 use std::sync::OnceLock;
 use std::time::Duration;

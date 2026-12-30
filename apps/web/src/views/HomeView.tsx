@@ -75,6 +75,9 @@ export function HomeView() {
   const tracks = useEmifyStore((s) => s.tracks);
   const albums = useEmifyStore((s) => s.albums);
   const artists = useEmifyStore((s) => s.artists);
+  const totalTrackCount = useEmifyStore((s) => s.totalTrackCount);
+  const storeTotalAlbumCount = useEmifyStore((s) => s.totalAlbumCount);
+  const thinViewActive = useEmifyStore((s) => s.thinViewActive);
   const genres = useEmifyStore((s) => s.genres);
   const serverConfig = useEmifyStore((s) => s.serverConfig);
   const recentTracks = useEmifyStore((s) => s.recentTracks);
@@ -507,9 +510,16 @@ export function HomeView() {
   };
 
   const totalAlbumCount = useMemo(
-    () => computeTotalAlbumCount(albums, artists, tracks),
-    [albums, artists, tracks]
+    () =>
+      thinViewActive && storeTotalAlbumCount > 0
+        ? storeTotalAlbumCount
+        : computeTotalAlbumCount(albums, artists, tracks),
+    [thinViewActive, storeTotalAlbumCount, albums, artists, tracks]
   );
+  const displayedTrackCount =
+    thinViewActive && totalTrackCount > 0
+      ? Math.max(totalTrackCount, tracks.length)
+      : tracks.length;
 
   return (
     <div className="min-w-0 space-y-5 pb-8">
@@ -524,7 +534,7 @@ export function HomeView() {
           </span>
           <span className="text-zinc-600">·</span>
           <span className="shrink-0">
-            {tracks.length.toLocaleString()} {tracks.length === 1 ? "track" : "tracks"}
+            {displayedTrackCount.toLocaleString()} {displayedTrackCount === 1 ? "track" : "tracks"}
           </span>
           {offlineTrackIds.length > 0 && !isPhone && viewport.width >= viewport.height && (
             <>

@@ -343,7 +343,7 @@ export class PlexProvider implements MusicProvider {
       starred,
       suffix: part?.container || media?.container || media?.audioCodec,
       coverArtId: coverPath,
-      coverArtUrl: this.getCoverArtUrl(coverPath, 400),
+      coverArtUrl: this.getCoverArtUrl(coverPath),
       streamUrl: this.getStreamUrl(id),
       palette: paletteForId(raw.parentRatingKey || id),
       source: "navidrome",
@@ -367,7 +367,7 @@ export class PlexProvider implements MusicProvider {
       moods: moods.length > 0 ? moods : undefined,
       songCount: raw.leafCount ?? raw.childCount ?? 0,
       coverArtId: coverPath,
-      coverArtUrl: this.getCoverArtUrl(coverPath, 400),
+      coverArtUrl: this.getCoverArtUrl(coverPath),
       palette: paletteForId(id),
     };
   }
@@ -378,7 +378,7 @@ export class PlexProvider implements MusicProvider {
       id,
       name: raw.title || "Unknown Artist",
       albumCount: raw.childCount ?? raw.leafCount ?? 0,
-      coverArtUrl: this.getCoverArtUrl(raw.thumb, 400),
+      coverArtUrl: this.getCoverArtUrl(raw.thumb),
     };
   }
 
@@ -391,7 +391,7 @@ export class PlexProvider implements MusicProvider {
       name: raw.title || "Untitled Playlist",
       songCount: raw.leafCount ?? 0,
       durationLabel: formatDurationLabel(durationSecs),
-      coverArtUrl: this.getCoverArtUrl(coverPath, 400) ?? "",
+      coverArtUrl: this.getCoverArtUrl(coverPath) ?? "",
       trackIds: [],
     };
   }
@@ -545,7 +545,7 @@ export class PlexProvider implements MusicProvider {
     return `${base}/music/:/transcode/universal/start.mp3?${params.toString()}`;
   }
 
-  getCoverArtUrl(coverId?: string, size = 400): string | undefined {
+  getCoverArtUrl(coverId?: string, size = 180): string | undefined {
     if (!coverId) return undefined;
     if (/^https?:\/\//i.test(coverId)) {
       return coverId;

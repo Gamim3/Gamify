@@ -8,7 +8,7 @@ use emify_audio::engine::{EngineEvent, NativeAudioEngine};
 #[cfg(desktop)]
 use std::sync::Arc;
 #[cfg(desktop)]
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 pub struct NativeAudioState {
     #[cfg(desktop)]
@@ -21,7 +21,16 @@ impl NativeAudioState {
         {
             let handle = app_handle.clone();
             let engine = NativeAudioEngine::new(Some(Arc::new(move |event: EngineEvent| {
-                let _ = handle.emit("emify-audio-event", &event);
+                if let Some(tray_audio) =
+                    handle.try_state::<crate::tray_audio::TrayAudioState>()
+                {
+                    if tray_audio.is_active() {
+                        tray_audio.handle_engine_event(&handle, &event);
+                    }
+                }
+                if let Some(win) = handle.get_webview_window("main") {
+                    let _ = win.emit("emify-audio-event", &event);
+                }
             })));
             Self { engine }
         }
@@ -50,15 +59,28 @@ pub fn native_audio_state(state: tauri::State<'_, NativeAudioState>) -> EngineSt
 }
 
 #[tauri::command]
-pub fn native_audio_get_fft(state: tauri::State<'_, NativeAudioState>) -> Vec<u8> {
+pub fn native_audio_get_fft(state: tauri::State<'_, NativeAudioState>) -> tauri::ipc::Response {
     #[cfg(desktop)]
     {
-        state.engine.get_fft_bins()
+        tauri::ipc::Response::new(state.engine.get_fft_bins())
     }
     #[cfg(not(desktop))]
     {
         let _ = state;
-        vec![0u8; 32]
+        tauri::ipc::Response::new(vec![0u8; 32])
+    }
+}
+
+#[tauri::command]
+pub fn native_audio_get_mir_energy(state: tauri::State<'_, NativeAudioState>) -> f32 {
+    #[cfg(desktop)]
+    {
+        state.engine.get_mir_energy()
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        0.0
     }
 }
 

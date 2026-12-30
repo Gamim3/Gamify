@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.8.0"
+version = "2.8.2-dev"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["Gamime - Nodemi"]
@@ -33,3 +33,9 @@ strip = true
 lto = "thin"
 opt-level = "z"
 codegen-units = 1
+
+[profile.release.package.emify-audio]
+opt-level = 3
+
+[profile.release.package.emify-core]
+opt-level = 3

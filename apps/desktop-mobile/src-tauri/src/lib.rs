@@ -1,19 +1,28 @@
+mod catalog_commands;
 mod discord_rpc;
+mod local_folders;
+mod media_protocol;
+mod mpris;
 mod native_audio;
+mod tray;
+mod tray_audio;
+mod updater;
 
 use emify_audio::TransitionPlan;
-use emify_protocol::TransitionMode;
+use emify_protocol::{CastTarget, TransitionMode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Manager;
 
 static AUTO_CMD_QUEUE_LOCK: Mutex<()> = Mutex::new(());
+static OFFLINE_INDEX_LOCK: Mutex<()> = Mutex::new(());
 const MAX_AUTO_CMD_BYTES: usize = 64 * 1024; // 64 KB per command
 const MAX_AUTO_CMD_QUEUE_LINES: usize = 256;
 const MAX_AUTO_CMD_QUEUE_BYTES: usize = 512 * 1024; // 512 KB total FIFO queue cap
+const MAX_OFFLINE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB max offline audio track size
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,8 +267,85 @@ fn save_offline_index(
 }
 
 #[tauri::command]
+fn offline_fs_save_track_raw(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, media_protocol::MediaRegistry>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected raw binary body for offline_fs_save_track_raw".to_string());
+    };
+    let header_str = |name: &str| -> String {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let track_id = header_str("x-track-id");
+    if track_id.is_empty() {
+        return Err("Missing x-track-id header".to_string());
+    }
+    let mime_type = header_str("x-mime-type");
+    let title = header_str("x-title");
+    let artist = header_str("x-artist");
+    let album = header_str("x-album");
+    let duration_secs: u32 = header_str("x-duration-secs").parse().unwrap_or(0);
+
+    let dir = offline_dir(&app)?;
+    let ext = ext_for_mime(&mime_type);
+    let file_name = format!("{}.{}", sanitize_track_filename(&track_id), ext);
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    let dst = dir.join(&file_name);
+    let size_bytes = bytes.len() as u64;
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+
+    {
+        let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = load_offline_index(&dir);
+        if let Some(prev) = index.get(&track_id) {
+            if prev.file_name != file_name {
+                let _ = std::fs::remove_file(dir.join(&prev.file_name));
+            }
+        }
+        index.insert(
+            track_id.clone(),
+            OfflineTrackEntry {
+                id: track_id.clone(),
+                file_name,
+                mime_type: mime_type.clone(),
+                size_bytes,
+                title,
+                artist,
+                album,
+                duration_secs,
+            },
+        );
+        save_offline_index(&dir, &index)?;
+    }
+
+    registry.insert(
+        format!("offline/{}", sanitize_track_filename(&track_id)),
+        media_protocol::MediaEntry::File {
+            path: dst.clone(),
+            mime: if mime_type.is_empty() {
+                "audio/mpeg".to_string()
+            } else {
+                mime_type
+            },
+            sandbox_csp: false,
+        },
+    );
+
+    Ok(format!("file://{}", dst.to_string_lossy()))
+}
+
+#[tauri::command]
 fn offline_fs_save_track(
     app: tauri::AppHandle,
+    registry: tauri::State<'_, media_protocol::MediaRegistry>,
     track_id: String,
     bytes: Vec<u8>,
     mime_type: String,
@@ -270,52 +356,323 @@ fn offline_fs_save_track(
 ) -> Result<String, String> {
     let dir = offline_dir(&app)?;
     let ext = ext_for_mime(&mime_type);
-    let file_name = format!("{}.{}", sanitize_track_filename(&track_id), ext);
+    let sanitized_id = sanitize_track_filename(&track_id);
+    let file_name = format!("{sanitized_id}.{ext}");
     let tmp = dir.join(format!("{file_name}.tmp"));
     let dst = dir.join(&file_name);
     let size_bytes = bytes.len() as u64;
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
 
-    let mut index = load_offline_index(&dir);
-    index.insert(
-        track_id.clone(),
-        OfflineTrackEntry {
-            id: track_id,
-            file_name,
-            mime_type,
-            size_bytes,
-            title: title.unwrap_or_default(),
-            artist: artist.unwrap_or_default(),
-            album: album.unwrap_or_default(),
-            duration_secs: duration_secs.unwrap_or(0),
+    {
+        let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = load_offline_index(&dir);
+        if let Some(prev) = index.get(&track_id) {
+            if prev.file_name != file_name {
+                let _ = std::fs::remove_file(dir.join(&prev.file_name));
+            }
+        }
+        index.insert(
+            track_id.clone(),
+            OfflineTrackEntry {
+                id: track_id,
+                file_name,
+                mime_type: mime_type.clone(),
+                size_bytes,
+                title: title.unwrap_or_default(),
+                artist: artist.unwrap_or_default(),
+                album: album.unwrap_or_default(),
+                duration_secs: duration_secs.unwrap_or(0),
+            },
+        );
+        save_offline_index(&dir, &index)?;
+    }
+
+    registry.insert(
+        format!("offline/{sanitized_id}"),
+        media_protocol::MediaEntry::File {
+            path: dst.clone(),
+            mime: if mime_type.is_empty() {
+                "audio/mpeg".to_string()
+            } else {
+                mime_type
+            },
+            sandbox_csp: false,
         },
     );
-    save_offline_index(&dir, &index)?;
+
     Ok(format!("file://{}", dst.to_string_lossy()))
 }
 
 #[tauri::command]
-fn offline_fs_read_track_url(app: tauri::AppHandle, track_id: String) -> Option<String> {
+fn offline_fs_read_track_url(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, media_protocol::MediaRegistry>,
+    track_id: String,
+) -> Option<String> {
     let dir = offline_dir(&app).ok()?;
     let index = load_offline_index(&dir);
     let entry = index.get(&track_id)?;
     let path = dir.join(&entry.file_name);
     if path.exists() {
+        registry.insert(
+            format!("offline/{}", sanitize_track_filename(&track_id)),
+            media_protocol::MediaEntry::File {
+                path: path.clone(),
+                mime: if entry.mime_type.is_empty() {
+                    "audio/mpeg".to_string()
+                } else {
+                    entry.mime_type.clone()
+                },
+                sandbox_csp: false,
+            },
+        );
         Some(format!("file://{}", path.to_string_lossy()))
     } else {
         None
     }
 }
 
-#[tauri::command]
-fn offline_fs_delete_track(app: tauri::AppHandle, track_id: String) -> Result<(), String> {
-    let dir = offline_dir(&app)?;
-    let mut index = load_offline_index(&dir);
-    if let Some(entry) = index.remove(&track_id) {
-        let _ = std::fs::remove_file(dir.join(entry.file_name));
-        save_offline_index(&dir, &index)?;
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct OfflineDownloadTrackMeta {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    duration_secs: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfflineDownloadTrackResult {
+    native_url: String,
+    size_bytes: u64,
+    mime_type: String,
+}
+
+async fn download_offline_track_to_dir(
+    dir: &Path,
+    registry: &media_protocol::MediaRegistry,
+    track_id: &str,
+    raw_url: &str,
+    mime_type_hint: Option<&str>,
+    title: String,
+    artist: String,
+    album: String,
+    duration_secs: u32,
+    max_bytes: u64,
+) -> Result<OfflineDownloadTrackResult, String> {
+    use tokio::io::{AsyncWriteExt, BufWriter};
+
+    let trimmed_id = track_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("Missing trackId for offline track download".to_string());
     }
+    let trimmed_url = raw_url.trim();
+    if trimmed_url.is_empty() || trimmed_url.chars().any(|c| c.is_control()) {
+        return Err("Invalid offline download URL".to_string());
+    }
+    let parsed_url =
+        url::Url::parse(trimmed_url).map_err(|e| format!("Invalid offline download URL: {e}"))?;
+    if parsed_url.scheme() != "http" && parsed_url.scheme() != "https" {
+        return Err("Offline track download URL must use http:// or https://".to_string());
+    }
+
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let client = emify_core::build_streaming_http_client();
+    let mut resp = client
+        .get(parsed_url)
+        .send()
+        .await
+        .map_err(|e| format!("Offline track HTTP request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Offline track download failed with HTTP {}",
+            resp.status()
+        ));
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes {
+            return Err(format!(
+                "Offline track exceeds maximum allowed size ({cl} > {max_bytes} bytes)"
+            ));
+        }
+    }
+
+    let hint_mime = mime_type_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("application/octet-stream"));
+    let header_mime = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("application/octet-stream"))
+        .map(|s| s.to_ascii_lowercase());
+    let resolved_mime = match (header_mime, hint_mime) {
+        (Some(h), _) if h.starts_with("audio/") => h,
+        (_, Some(hint)) => hint.to_string(),
+        (Some(h), None) => h,
+        (None, None) => "audio/mpeg".to_string(),
+    };
+
+    let ext = ext_for_mime(&resolved_mime);
+    let sanitized_id = sanitize_track_filename(trimmed_id);
+    let file_name = format!("{sanitized_id}.{ext}");
+    let unique_nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!("{file_name}.{unique_nonce}.tmp"));
+    let dst = dir.join(&file_name);
+
+    let file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut size_bytes: u64 = 0;
+
+    let stream_res: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Error reading offline audio stream chunk: {e}"))?
+        {
+            size_bytes = size_bytes.saturating_add(chunk.len() as u64);
+            if size_bytes > max_bytes {
+                return Err(format!(
+                    "Offline track exceeded maximum allowed size of {max_bytes} bytes"
+                ));
+            }
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| format!("Failed writing offline audio chunk: {e}"))?;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing offline audio file: {e}"))?;
+        Ok(())
+    }
+    .await;
+
+    drop(writer);
+    if let Err(err) = stream_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp, &dst).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("Failed finalizing offline track file: {err}"));
+    }
+
+    {
+        let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = load_offline_index(dir);
+        if let Some(prev) = index.get(trimmed_id) {
+            if prev.file_name != file_name {
+                let _ = std::fs::remove_file(dir.join(&prev.file_name));
+            }
+        }
+        index.insert(
+            trimmed_id.to_string(),
+            OfflineTrackEntry {
+                id: trimmed_id.to_string(),
+                file_name,
+                mime_type: resolved_mime.clone(),
+                size_bytes,
+                title,
+                artist,
+                album,
+                duration_secs,
+            },
+        );
+        save_offline_index(dir, &index)?;
+    }
+
+    registry.insert(
+        format!("offline/{sanitized_id}"),
+        media_protocol::MediaEntry::File {
+            path: dst.clone(),
+            mime: resolved_mime.clone(),
+            sandbox_csp: false,
+        },
+    );
+
+    Ok(OfflineDownloadTrackResult {
+        native_url: format!("file://{}", dst.to_string_lossy()),
+        size_bytes,
+        mime_type: resolved_mime,
+    })
+}
+
+#[tauri::command]
+async fn offline_fs_download_track(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, media_protocol::MediaRegistry>,
+    track_id: String,
+    url: String,
+    mime_type: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_secs: Option<f64>,
+    meta: Option<OfflineDownloadTrackMeta>,
+) -> Result<OfflineDownloadTrackResult, String> {
+    let dir = offline_dir(&app)?;
+    let meta = meta.unwrap_or_default();
+    let resolved_title = title.or(meta.title).unwrap_or_default();
+    let resolved_artist = artist.or(meta.artist).unwrap_or_default();
+    let resolved_album = album.or(meta.album).unwrap_or_default();
+    let resolved_duration = duration_secs
+        .or(meta.duration_secs)
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map(|d| d.round() as u32)
+        .unwrap_or(0);
+
+    download_offline_track_to_dir(
+        &dir,
+        &registry,
+        &track_id,
+        &url,
+        mime_type.as_deref(),
+        resolved_title,
+        resolved_artist,
+        resolved_album,
+        resolved_duration,
+        MAX_OFFLINE_DOWNLOAD_BYTES,
+    )
+    .await
+}
+
+#[tauri::command]
+fn offline_fs_delete_track(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, media_protocol::MediaRegistry>,
+    track_id: String,
+) -> Result<(), String> {
+    let dir = offline_dir(&app)?;
+    {
+        let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = load_offline_index(&dir);
+        if let Some(entry) = index.remove(&track_id) {
+            let _ = std::fs::remove_file(dir.join(entry.file_name));
+            save_offline_index(&dir, &index)?;
+        }
+    }
+    registry.remove(&format!("offline/{}", sanitize_track_filename(&track_id)));
     Ok(())
 }
 
@@ -449,6 +806,7 @@ struct CompanionSidecarStatus {
 struct CompanionSidecarState {
     child: std::sync::Mutex<Option<std::process::Child>>,
     last_error: std::sync::Mutex<Option<String>>,
+    logs: std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
     local_ipc_token: String,
 }
 
@@ -490,9 +848,37 @@ impl CompanionSidecarState {
         Self {
             child: std::sync::Mutex::new(None),
             last_error: std::sync::Mutex::new(None),
+            logs: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(200))),
             local_ipc_token: generate_local_ipc_token(),
         }
     }
+
+    fn push_log_to(logs: &std::sync::Mutex<VecDeque<String>>, line: String) {
+        if let Ok(mut guard) = logs.lock() {
+            if guard.len() >= 200 {
+                guard.pop_front();
+            }
+            guard.push_back(line);
+        }
+    }
+
+    fn push_log(&self, line: String) {
+        Self::push_log_to(&self.logs, line);
+    }
+}
+
+#[tauri::command]
+fn companion_sidecar_logs(state: tauri::State<'_, CompanionSidecarState>) -> Vec<String> {
+    state
+        .logs
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn cast_scan_lan() -> Vec<CastTarget> {
+    Vec::new()
 }
 
 fn find_gci_companion_binary(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
@@ -620,8 +1006,8 @@ fn companion_sidecar_start(
             .env("MUSIC_DIR", &resolved_music_dir)
             .env("MUSIC_LIBRARY_DIR", &resolved_music_dir)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         if let Some(url) = navidrome_url {
             let trimmed = url.trim();
             if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
@@ -631,7 +1017,38 @@ fn companion_sidecar_start(
             }
         }
         match cmd.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
+                state.push_log(format!("[sidecar] started {}", bin.display()));
+                if let Some(stdout) = child.stdout.take() {
+                    let logs_out = std::sync::Arc::clone(&state.logs);
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                CompanionSidecarState::push_log_to(
+                                    &logs_out,
+                                    format!("[stdout] {trimmed}"),
+                                );
+                            }
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let logs_err = std::sync::Arc::clone(&state.logs);
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                CompanionSidecarState::push_log_to(
+                                    &logs_err,
+                                    format!("[stderr] {trimmed}"),
+                                );
+                            }
+                        }
+                    });
+                }
                 *guard = Some(child);
                 if let Ok(mut e) = state.last_error.lock() {
                     *e = None;
@@ -646,6 +1063,7 @@ fn companion_sidecar_start(
             }
             Err(err) => {
                 let msg = format!("Failed to launch GCI - Toolset: {err}");
+                state.push_log(format!("[sidecar] {msg}"));
                 if let Ok(mut e) = state.last_error.lock() {
                     *e = Some(msg.clone());
                 }
@@ -678,6 +1096,7 @@ fn companion_sidecar_stop(
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
             let _ = child.wait();
+            state.push_log("[sidecar] stopped".to_string());
         }
     }
     let bin = find_gci_companion_binary(&app);
@@ -867,10 +1286,14 @@ struct FloatingLyricStatus {
 }
 
 struct DesktopShellState {
+    #[cfg(desktop)]
     mini_player_active: Mutex<bool>,
+    #[cfg(desktop)]
     saved_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
     shortcuts: Mutex<HashMap<String, String>>,
+    #[cfg(desktop)]
     floating_lyric_open: Mutex<bool>,
+    #[cfg(desktop)]
     floating_lyric_click_through: Mutex<bool>,
 }
 
@@ -880,10 +1303,14 @@ impl DesktopShellState {
         defaults.insert("starTrack".to_string(), "CommandOrControl+Alt+S".to_string());
         defaults.insert("toggleFloatingLyrics".to_string(), "CommandOrControl+Alt+L".to_string());
         Self {
+            #[cfg(desktop)]
             mini_player_active: Mutex::new(false),
+            #[cfg(desktop)]
             saved_bounds: Mutex::new(None),
             shortcuts: Mutex::new(defaults),
+            #[cfg(desktop)]
             floating_lyric_open: Mutex::new(false),
+            #[cfg(desktop)]
             floating_lyric_click_through: Mutex::new(false),
         }
     }
@@ -1126,27 +1553,128 @@ fn floating_lyric_push_frame(
     Ok(())
 }
 
+#[cfg(desktop)]
+pub(crate) fn configure_linux_webview(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window.with_webview(|webview| {
+            use webkit2gtk::{
+                CacheModel, HardwareAccelerationPolicy, SettingsExt, WebContextExt, WebViewExt,
+            };
+            let inner = webview.inner();
+            if let Some(ctx) = inner.context() {
+                ctx.set_cache_model(CacheModel::DocumentViewer);
+            }
+            if let Some(settings) = inner.settings() {
+                settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+                settings.set_enable_webgl(true);
+                settings.set_enable_smooth_scrolling(true);
+                settings.set_enable_page_cache(false);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .setup(|app| {
-            #[cfg(target_os = "linux")]
+    let media_registry = media_protocol::MediaRegistry::new();
+    let media_registry_for_proto = media_registry.clone();
+
+    let app = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("emify-media", move |_ctx, req, responder| {
+            let reg = media_registry_for_proto.clone();
+            std::thread::spawn(move || {
+                let res = media_protocol::handle_media_request(&reg, req);
+                responder.respond(res);
+            });
+        })
+        .setup(move |app| {
+            #[cfg(desktop)]
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.with_webview(|webview| {
-                    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
-                    if let Some(settings) = webview.inner().settings() {
-                        settings.set_hardware_acceleration_policy(
-                            HardwareAccelerationPolicy::Always,
-                        );
-                        settings.set_enable_webgl(true);
-                        settings.set_enable_smooth_scrolling(true);
-                    }
-                });
+                configure_linux_webview(&window);
             }
+            app.manage(media_registry);
+            app.manage(catalog_commands::CatalogState::open_for_app(app.handle()));
             app.manage(native_audio::NativeAudioState::new(app.handle().clone()));
             app.manage(CompanionSidecarState::new());
             app.manage(DesktopShellState::new());
+            app.manage(tray::DesktopPrefsState::load(app.handle()));
+            app.manage(tray_audio::TrayAudioState::new());
+            app.manage(local_folders::LocalFoldersState::load(app.handle()));
+            app.manage(mpris::MprisState::new());
+            #[cfg(desktop)]
+            {
+                let _ = tray::setup_system_tray(app.handle());
+                mpris::init_linux_mpris(app.handle());
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            {
+                use tauri::Emitter;
+                if window.label() == "main" {
+                    match event {
+                        tauri::WindowEvent::Focused(focused) => {
+                            let state = if *focused { "visible" } else { "blurred" };
+                            let _ = window.emit(
+                                "emify-window-visibility",
+                                serde_json::json!({ "state": state }),
+                            );
+                        }
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            let should_tray = window
+                                .app_handle()
+                                .try_state::<tray::DesktopPrefsState>()
+                                .map(|s| s.should_close_to_tray())
+                                .unwrap_or(false);
+                            if should_tray {
+                                api.prevent_close();
+                                let app_handle = window.app_handle().clone();
+                                let closing_win = window.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let req_id = format!(
+                                        "tray-{}",
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis())
+                                            .unwrap_or(0)
+                                    );
+                                    if let Some(tray_audio) =
+                                        app_handle.try_state::<tray_audio::TrayAudioState>()
+                                    {
+                                        let rx = tray_audio.begin_handoff(req_id.clone());
+                                        let _ = closing_win.emit(
+                                            "emify-prepare-tray-handoff",
+                                            serde_json::json!({ "requestId": req_id }),
+                                        );
+                                        if let Ok(Ok(snapshot)) = tokio::time::timeout(
+                                            std::time::Duration::from_millis(450),
+                                            rx,
+                                        )
+                                        .await
+                                        {
+                                            tray_audio.enter_tray_mode(&app_handle, snapshot);
+                                        }
+                                    }
+                                    // True Tray Window Destroy: terminates WebKitWebProcess (~300-450 MiB)
+                                    // while pure-Rust emify-app + emify-audio (~30-45 MiB) keeps playing.
+                                    let _ = closing_win.destroy();
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            #[cfg(not(desktop))]
+            {
+                let _ = (window, event);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             compute_transition_plan,
@@ -1155,6 +1683,8 @@ pub fn run() {
             auto_player_command,
             auto_player_state,
             offline_fs_save_track,
+            offline_fs_save_track_raw,
+            offline_fs_download_track,
             offline_fs_read_track_url,
             offline_fs_delete_track,
             offline_fs_list_tracks,
@@ -1162,12 +1692,41 @@ pub fn run() {
             companion_sidecar_status,
             companion_sidecar_start,
             companion_sidecar_stop,
+            companion_sidecar_logs,
+            local_folders::companion_sidecar_pick_music_dir,
+            local_folders::companion_sidecar_pick_updates_dir,
+            local_folders::local_folders_list,
+            local_folders::local_folders_pick_and_link,
+            local_folders::local_folders_unlink,
+            cast_scan_lan,
+            catalog_commands::catalog_upsert_tracks,
+            catalog_commands::catalog_get_counts,
+            catalog_commands::catalog_query_page,
+            catalog_commands::catalog_query_albums_page,
+            catalog_commands::catalog_query_artists_page,
+            catalog_commands::catalog_get_album_tracks,
+            catalog_commands::catalog_get_artist_tracks,
+            catalog_commands::catalog_get_tracks_by_ids,
+            catalog_commands::catalog_get_working_set,
+            catalog_commands::catalog_export_flow_corpus,
+            catalog_commands::catalog_search_all,
+            catalog_commands::catalog_eval_smart_playlist,
+            catalog_commands::catalog_record_play,
+            catalog_commands::catalog_lookback_stats,
+            catalog_commands::catalog_upsert_myxer_analysis,
+            catalog_commands::catalog_get_myxer_analysis,
             local_update_verify_sha256,
+            updater::local_update_download_and_install,
             window_minimize,
             window_toggle_maximize,
             window_close,
             window_start_dragging,
             window_set_title,
+            tray::desktop_get_prefs,
+            tray::desktop_set_close_to_tray,
+            tray_audio::desktop_tray_handoff_response,
+            tray_audio::desktop_consume_tray_session,
+            mpris::desktop_mpris_state,
             desktop_set_mini_player,
             desktop_update_global_shortcuts,
             desktop_show_notification,
@@ -1180,6 +1739,7 @@ pub fn run() {
             discord_rpc::discord_rpc_status,
             native_audio::native_audio_state,
             native_audio::native_audio_get_fft,
+            native_audio::native_audio_get_mir_energy,
             native_audio::native_audio_list_devices,
             native_audio::native_audio_load_and_play,
             native_audio::native_audio_preload_next,
@@ -1198,6 +1758,119 @@ pub fn run() {
             native_audio::native_audio_set_exclusive_mode,
             native_audio::native_audio_set_output_device
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Emify Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Emify Tauri application");
+
+    app.run(|app_handle, event| {
+        #[cfg(desktop)]
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            let keep_alive = !tray::is_explicit_quit()
+                && app_handle
+                    .try_state::<tray::DesktopPrefsState>()
+                    .map(|s| s.should_close_to_tray())
+                    .unwrap_or(false);
+            if keep_alive {
+                api.prevent_exit();
+            }
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = (app_handle, event);
+        }
+    });
+}
+
+#[cfg(test)]
+mod offline_download_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn streams_http_audio_directly_to_disk_and_enforces_size_limit() {
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_payload = payload.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    for chunk in server_payload.chunks(16 * 1024) {
+                        let _ = stream.write_all(chunk).await;
+                    }
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "emify_offline_dl_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = media_protocol::MediaRegistry::new();
+        let url = format!("http://{addr}/rest/stream.view?id=song-99");
+
+        // 1. Valid streaming download writes exact bytes, updates index.json, and registers media entry
+        let ok_res = download_offline_track_to_dir(
+            &test_dir,
+            &registry,
+            "nav:song-99",
+            &url,
+            Some("audio/mpeg"),
+            "Test Song".into(),
+            "Test Artist".into(),
+            "Test Album".into(),
+            180,
+            MAX_OFFLINE_DOWNLOAD_BYTES,
+        )
+        .await
+        .expect("offline stream download should succeed");
+
+        assert_eq!(ok_res.size_bytes, payload.len() as u64);
+        assert_eq!(ok_res.mime_type, "audio/flac");
+        assert!(ok_res.native_url.starts_with("file://"));
+        assert!(ok_res.native_url.ends_with("nav_song-99.flac"));
+
+        let saved_path = test_dir.join("nav_song-99.flac");
+        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+        let idx = load_offline_index(&test_dir);
+        assert_eq!(idx.get("nav:song-99").unwrap().size_bytes, payload.len() as u64);
+        assert!(registry.get("offline/nav_song-99").is_some());
+
+        // 2. Exceeding max_bytes aborts and leaves zero .tmp files behind
+        let err_res = download_offline_track_to_dir(
+            &test_dir,
+            &registry,
+            "nav:too-large",
+            &url,
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            32 * 1024, // 32 KiB cap < 96 KiB payload
+        )
+        .await;
+        assert!(err_res.is_err());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&test_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "must not leave .tmp files on size failure");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
 }

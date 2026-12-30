@@ -59,6 +59,7 @@ import {
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { useFeatureConfig } from "../lib/featurePacks";
 import { getNativeBridge } from "../lib/nativeBridge";
+import { isThinViewEnabled, thinQueryTracksPage } from "../lib/thinViewBridge";
 import {
   countActiveTrackFilters,
   extractAvailableCodecs,
@@ -261,6 +262,9 @@ const SORT_FIELD_TO_STORE: Partial<Record<TrackSortField, LibrarySortField>> = {
 export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" }) {
   const tracks = useEmifyStore((s) => s.tracks);
   const albums = useEmifyStore((s) => s.albums);
+  const totalTrackCount = useEmifyStore((s) => s.totalTrackCount);
+  const thinViewActive = useEmifyStore((s) => s.thinViewActive);
+  const getCatalogServerKey = useEmifyStore((s) => s.getCatalogServerKey);
   const genres = useEmifyStore((s) => s.genres);
   const sessionStatus = useEmifyStore((s) => s.sessionStatus);
   const offlineTrackIds = useEmifyStore((s) => s.offlineTrackIds);
@@ -560,9 +564,62 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
     };
   }, [mode, letterFilter, sessionStatus]);
 
+  const [thinPageTracks, setThinPageTracks] = useState<Track[]>([]);
+  const [thinPageTotal, setThinPageTotal] = useState<number>(0);
+
+  useEffect(() => {
+    if (!thinViewActive || sessionStatus === "demo" || mode === "albums" || !isThinViewEnabled()) {
+      setThinPageTracks([]);
+      setThinPageTotal(0);
+      return;
+    }
+    let cancelled = false;
+    const effectiveQuery =
+      deferredSearch.trim() || (letterFilter !== "All" && letterFilter !== "#" ? letterFilter : undefined);
+    void thinQueryTracksPage(getCatalogServerKey(), {
+      query: effectiveQuery,
+      starredOnly: mode === "favorites" || libraryFilters.starredOnly,
+      losslessOnly: libraryFilters.losslessOnly,
+      genre: selectedGenre ?? undefined,
+      sort: `${primarySortField}:${primarySortDir}`,
+      offset: 0,
+      limit: 250,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setThinPageTracks(res.tracks);
+          setThinPageTotal(res.total);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    thinViewActive,
+    sessionStatus,
+    mode,
+    deferredSearch,
+    letterFilter,
+    libraryFilters.starredOnly,
+    libraryFilters.losslessOnly,
+    selectedGenre,
+    primarySortField,
+    primarySortDir,
+    getCatalogServerKey,
+  ]);
+
   const mergedTracks = useMemo(() => {
     const byId = new Map(tracks.map((t) => [t.id, t]));
     const extras: Track[] = [];
+    if (thinPageTracks.length > 0) {
+      for (const tt of thinPageTracks) {
+        if (!byId.has(tt.id)) {
+          byId.set(tt.id, tt);
+          extras.push(tt);
+        }
+      }
+    }
     if (mode === "favorites" && starredData.tracks.length > 0) {
       for (const st of starredData.tracks) {
         if (!byId.has(st.id)) {
@@ -586,7 +643,7 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
       }
     }
     return extras.length > 0 ? [...tracks, ...extras] : tracks;
-  }, [tracks, liveTracks, mode, starredData.tracks, letterTracks]);
+  }, [tracks, thinPageTracks, liveTracks, mode, starredData.tracks, letterTracks]);
 
   const favoriteAlbumsList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1146,7 +1203,15 @@ export function LibraryView({ mode }: { mode: "favorites" | "albums" | "tracks" 
               ? `${favoriteAlbumsList.length} albums`
               : mode === "favorites" && favoritesTab === "artists"
                 ? `${favoriteArtistsList.length} artists`
-                : `${filtered.length} tracks`
+                : `${(
+                    thinViewActive
+                      ? thinPageTotal > 0
+                        ? Math.max(filtered.length, thinPageTotal)
+                        : activeFilterCount === 0 && !deferredSearch.trim() && mode === "tracks"
+                          ? Math.max(filtered.length, totalTrackCount)
+                          : filtered.length
+                      : filtered.length
+                  ).toLocaleString()} tracks`
         }
         metaPills={
           mode === "favorites"

@@ -31,6 +31,7 @@ modules:
       - install -Dm644 dev.emify.client.metainfo.xml /app/share/metainfo/dev.emify.client.metainfo.xml
       - install -Dm644 128x128.png /app/share/icons/hicolor/128x128/apps/dev.emify.client.png
       - install -Dm644 128x128@2x.png /app/share/icons/hicolor/256x256/apps/dev.emify.client.png
+      - install -Dm644 32x32.png /app/share/icons/hicolor/32x32/apps/dev.emify.client.png
     sources:
       - type: file
         path: ../../target/release/emify-app
@@ -42,3 +43,5 @@ modules:
         path: ../../apps/desktop-mobile/src-tauri/icons/128x128.png
       - type: file
         path: ../../apps/desktop-mobile/src-tauri/icons/128x128@2x.png
+      - type: file
+        path: ../../apps/desktop-mobile/src-tauri/icons/32x32.png

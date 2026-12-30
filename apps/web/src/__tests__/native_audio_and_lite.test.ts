@@ -151,6 +151,10 @@ describe("Native Rust Audio Engine & Gamify v2.0.0 / Lite v1.0.0", () => {
   it("delegates DualDeckAudioEngine playback, DSP, Bit-Perfect, and cpal devices to Native Rust Engine", async () => {
     const engine = new DualDeckAudioEngine();
     expect(engine.isNativeAudioAvailable()).toBe(true);
+    // Native Rust Audio is opt-in by default so Myxer v3 runs on DualDeckAudioEngine
+    expect(engine.isNativeAudioEnabled()).toBe(false);
+    engine.setNativeAudioEnabled(true);
+    engine.setTransitionMode("gapless");
     expect(engine.isNativeAudioEnabled()).toBe(true);
     expect(DualDeckAudioEngine.isOutputDeviceSelectionSupported()).toBe(true);
 
@@ -184,14 +188,17 @@ describe("Native Rust Audio Engine & Gamify v2.0.0 / Lite v1.0.0", () => {
     expect(mockAudioApi.stop).toHaveBeenCalled();
   });
 
-  it("controller cleanly disables native audio and persists preference", () => {
+  it("controller defaults to opt-in disabled, enables on demand, and cleanly disables with persisted preference", () => {
     const ctrl = new NativeAudioController({
       onState: () => {},
       onTrackEnded: () => {},
       onTrackAdvanced: () => {},
       onError: () => {},
     });
+    expect(ctrl.isActive()).toBe(false);
+    ctrl.setEnabled(true);
     expect(ctrl.isActive()).toBe(true);
+    expect(window.localStorage.getItem("gamify_native_audio_enabled")).toBe("true");
     ctrl.setEnabled(false);
     expect(ctrl.isActive()).toBe(false);
     expect(window.localStorage.getItem("gamify_native_audio_enabled")).toBe("false");

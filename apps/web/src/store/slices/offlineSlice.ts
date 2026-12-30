@@ -16,6 +16,7 @@ import {
   enforceOfflineQuota,
   evaluateAutoOfflineCandidates,
   getLocalPrivateBlob,
+  getOfflineCacheServerId,
   isAbortError,
   listLocalPrivateTracks,
   listOfflineTracks,
@@ -556,42 +557,20 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
 
       set((s) => ({ downloadingIds: { ...s.downloadingIds, [track.id]: true } }));
       try {
-        let blob: Blob;
         const client = getActiveSubsonicClient();
         const effectiveCacheFormat: OfflineCacheFormat = !IS_GAMIFY_LITE
           ? (options?.cacheFormat ?? get().autoOfflineConfig.cacheFormat)
           : "original";
         const useOpusCache = effectiveCacheFormat === "opus_160";
+        const downloadQuality = get().offlineDownloadQuality;
         const downloadUrl =
           client && track.source === "navidrome"
             ? useOpusCache
               ? client.getOfflineCacheUrl(track.id, "opus_160")
-              : client.getDownloadUrl(track.id, get().offlineDownloadQuality)
+              : client.getDownloadUrl(track.id, downloadQuality)
             : track.streamUrl;
-        if (downloadUrl) {
-          const fetchSignal = localController?.signal ?? signal;
-          const res = await fetch(
-            downloadUrl,
-            fetchSignal ? { signal: fetchSignal } : undefined
-          );
-          if (isCancelled()) {
-            throw new DOMException("Download aborted", "AbortError");
-          }
-          if (!res.ok) throw new Error("Failed to download audio stream");
-          blob = await res.blob();
-          if (isCancelled()) {
-            throw new DOMException("Download aborted", "AbortError");
-          }
-        } else {
-          blob = new Blob([`emify-demo-offline:${track.id}`], {
-            type: useOpusCache ? "audio/ogg; codecs=opus" : "audio/mpeg",
-          });
-        }
 
-        if (isCancelled()) {
-          throw new DOMException("Download aborted", "AbortError");
-        }
-        const objectUrl = await saveOfflineTrack(track, blob, {
+        const saveOpts = {
           maxQuotaBytes: get().cacheStats.quotaBytes,
           evictLru: true,
           origin,
@@ -605,7 +584,122 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
               latestTrackPersistedGenerations.set(track.id, myTrackGeneration);
             }
           },
-        });
+        };
+
+        const nativeFs = getNativeBridge().offlineFs;
+        let objectUrl: string;
+        let cachedBytes: number;
+
+        if (
+          downloadUrl &&
+          /^https?:\/\//i.test(downloadUrl) &&
+          nativeFs.available &&
+          typeof nativeFs.downloadTrack === "function"
+        ) {
+          const sfx = (track.suffix || "").toLowerCase();
+          const mimeTypeHint = useOpusCache
+            ? "audio/ogg; codecs=opus"
+            : downloadQuality !== "original"
+              ? "audio/mpeg"
+              : sfx === "flac"
+                ? "audio/flac"
+                : sfx === "ogg" || sfx === "opus"
+                  ? "audio/ogg"
+                  : sfx === "m4a" || sfx === "mp4" || sfx === "aac"
+                    ? "audio/mp4"
+                    : sfx === "wav"
+                      ? "audio/wav"
+                      : sfx === "webm"
+                        ? "audio/webm"
+                        : "audio/mpeg";
+          const serverId = getOfflineCacheServerId();
+          const storageId = serverId ? `${serverId}::${track.id}` : track.id;
+          const nativeRes = await nativeFs.downloadTrack(storageId, downloadUrl, mimeTypeHint, {
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationSecs: track.durationSecs,
+          });
+          if (isCancelled()) {
+            await nativeFs.deleteTrack?.(storageId).catch(() => {});
+            throw new DOMException("Download aborted", "AbortError");
+          }
+          saveOpts.onPersisting();
+          // Persist lightweight metadata stub in IndexedDB without touching renderer audio buffers
+          if (typeof indexedDB !== "undefined") {
+            await new Promise<void>((resolve, reject) => {
+              const openReq = indexedDB.open("emify_storage_v1", 1);
+              openReq.onupgradeneeded = () => {
+                const db = openReq.result;
+                if (!db.objectStoreNames.contains("offline_tracks")) {
+                  db.createObjectStore("offline_tracks", { keyPath: "id" });
+                }
+                if (!db.objectStoreNames.contains("local_private_tracks")) {
+                  db.createObjectStore("local_private_tracks", { keyPath: "id" });
+                }
+              };
+              openReq.onsuccess = () => {
+                const db = openReq.result;
+                const tx = db.transaction("offline_tracks", "readwrite");
+                tx.objectStore("offline_tracks").put({
+                  id: storageId,
+                  track: {
+                    ...track,
+                    source: "downloaded",
+                    offlineOrigin: origin,
+                    ...(useOpusCache ? { cachedCodec: "opus" } : {}),
+                    streamUrl: undefined,
+                  },
+                  blob: new Blob([], { type: nativeRes.mimeType || mimeTypeHint }),
+                  sizeBytes: Number.isFinite(nativeRes.sizeBytes) ? nativeRes.sizeBytes : 0,
+                  savedAt: Date.now(),
+                  downloadGeneration: myTrackGeneration,
+                  serverId: serverId ?? undefined,
+                  origin,
+                  ...(useOpusCache ? { cachedCodec: "opus" } : {}),
+                });
+                tx.oncomplete = () => {
+                  db.close();
+                  resolve();
+                };
+                tx.onerror = () => {
+                  db.close();
+                  reject(tx.error);
+                };
+              };
+              openReq.onerror = () => reject(openReq.error);
+            });
+          }
+          objectUrl = nativeRes.nativeUrl;
+          cachedBytes = Number.isFinite(nativeRes.sizeBytes) ? nativeRes.sizeBytes : 0;
+        } else {
+          let blob: Blob;
+          if (downloadUrl) {
+            const fetchSignal = localController?.signal ?? signal;
+            const res = await fetch(
+              downloadUrl,
+              fetchSignal ? { signal: fetchSignal } : undefined
+            );
+            if (isCancelled()) {
+              throw new DOMException("Download aborted", "AbortError");
+            }
+            if (!res.ok) throw new Error("Failed to download audio stream");
+            blob = await res.blob();
+            if (isCancelled()) {
+              throw new DOMException("Download aborted", "AbortError");
+            }
+          } else {
+            blob = new Blob([`emify-demo-offline:${track.id}`], {
+              type: useOpusCache ? "audio/ogg; codecs=opus" : "audio/mpeg",
+            });
+          }
+
+          if (isCancelled()) {
+            throw new DOMException("Download aborted", "AbortError");
+          }
+          objectUrl = await saveOfflineTrack(track, blob, saveOpts);
+          cachedBytes = blob.size;
+        }
         if (isCancelled()) {
           return await abortPersistedDownload();
         }
@@ -619,7 +713,7 @@ export const createOfflineSlice: EmifySliceCreator<OfflineSlice> = (set, get) =>
         reconcileOfflineTracks(patchedList, totalBytes);
         gamifyPluginRegistry.emit("offline:cached", {
           trackId: track.id,
-          bytes: blob.size,
+          bytes: cachedBytes,
         });
       } finally {
         clearAbortPendingIfMarked();

@@ -1767,6 +1767,192 @@ impl SpectrumAnalyzer {
     }
 }
 
+fn default_myxer_move_kind() -> String {
+    "harmonic_blend".to_string()
+}
+
+fn default_myxer_crossfade_secs() -> f32 {
+    6.0
+}
+
+fn default_myxer_bass_swap_fraction() -> f32 {
+    0.5
+}
+
+fn default_myxer_initial_playback_rate() -> f32 {
+    1.0
+}
+
+/// Native Myxer v3 transition plan executed headlessly inside `emify-audio`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyxerNativePlan {
+    #[serde(default = "default_myxer_move_kind")]
+    pub move_kind: String,
+    #[serde(default = "default_myxer_crossfade_secs")]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub mix_out_sec: Option<f64>,
+    #[serde(default)]
+    pub cue_in_sec: f64,
+    #[serde(default = "default_myxer_bass_swap_fraction")]
+    pub bass_swap_at_fraction: f32,
+    #[serde(default = "default_myxer_initial_playback_rate")]
+    pub initial_playback_rate: f32,
+    #[serde(default)]
+    pub post_mix_return_bars: u32,
+    #[serde(default)]
+    pub vocal_duck_db: f32,
+    #[serde(default)]
+    pub echo_delay_sec: f32,
+    #[serde(default)]
+    pub echo_feedback: f32,
+}
+
+impl Default for MyxerNativePlan {
+    fn default() -> Self {
+        Self {
+            move_kind: default_myxer_move_kind(),
+            crossfade_secs: default_myxer_crossfade_secs(),
+            mix_out_sec: None,
+            cue_in_sec: 0.0,
+            bass_swap_at_fraction: default_myxer_bass_swap_fraction(),
+            initial_playback_rate: default_myxer_initial_playback_rate(),
+            post_mix_return_bars: 0,
+            vocal_duck_db: 0.0,
+            echo_delay_sec: 0.0,
+            echo_feedback: 0.0,
+        }
+    }
+}
+
+impl MyxerNativePlan {
+    /// Returns a sanitized copy with all numeric parameters finite and clamped to safe DSP bounds.
+    pub fn sanitized(mut self) -> Self {
+        self.crossfade_secs = sanitize_finite(self.crossfade_secs, 0.0).clamp(0.0, 20.0);
+        self.mix_out_sec = self.mix_out_sec.filter(|v| v.is_finite() && *v >= 0.0);
+        self.cue_in_sec = if self.cue_in_sec.is_finite() {
+            self.cue_in_sec.max(0.0)
+        } else {
+            0.0
+        };
+        self.bass_swap_at_fraction =
+            sanitize_finite(self.bass_swap_at_fraction, 0.5).clamp(0.15, 0.85);
+        self.initial_playback_rate =
+            sanitize_finite(self.initial_playback_rate, 1.0).clamp(0.85, 1.18);
+        self.vocal_duck_db = sanitize_finite(self.vocal_duck_db, 0.0).clamp(0.0, 12.0);
+        self.echo_delay_sec = sanitize_finite(self.echo_delay_sec, 0.0).clamp(0.0, 1.2);
+        self.echo_feedback = sanitize_finite(self.echo_feedback, 0.0).clamp(0.0, 0.75);
+        self
+    }
+
+    #[inline]
+    pub fn is_echo_enabled(&self) -> bool {
+        self.echo_feedback > 0.01 && self.echo_delay_sec > 0.02
+    }
+}
+
+/// Compact lazily-allocated stereo echo-out delay bus (max 1.2s stereo f32 ring buffer ~460 KB at 48 kHz).
+/// Zero heap allocation when unused or reset.
+#[derive(Debug, Clone)]
+pub struct StereoEchoBus {
+    max_frames: usize,
+    buf: Vec<f32>,
+    write_idx: usize,
+}
+
+impl Default for StereoEchoBus {
+    fn default() -> Self {
+        Self::new(48_000.0)
+    }
+}
+
+impl StereoEchoBus {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_finite(sample_rate, 48_000.0).clamp(8_000.0, 192_000.0);
+        let max_frames = ((sr * 1.2).ceil() as usize).max(1);
+        Self {
+            max_frames,
+            buf: Vec::new(),
+            write_idx: 0,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sanitize_finite(sample_rate, 48_000.0).clamp(8_000.0, 192_000.0);
+        let next_max = ((sr * 1.2).ceil() as usize).max(1);
+        if next_max != self.max_frames {
+            self.max_frames = next_max;
+            self.reset();
+        }
+    }
+
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
+    /// Clears and releases the internal ring buffer so idle playback uses zero heap.
+    pub fn reset(&mut self) {
+        self.buf = Vec::new();
+        self.write_idx = 0;
+    }
+
+    /// Processes one stereo frame through the echo-out delay line and returns the wet `(l, r)` echo tail.
+    pub fn process_stereo(
+        &mut self,
+        l: f32,
+        r: f32,
+        send_gain: f32,
+        delay_samples: usize,
+        feedback: f32,
+    ) -> (f32, f32) {
+        let fb = sanitize_finite(feedback, 0.0).clamp(0.0, 0.75);
+        let send = sanitize_finite(send_gain, 0.0).clamp(0.0, 1.0);
+        let in_l = if l.is_finite() { l.clamp(-4.0, 4.0) } else { 0.0 };
+        let in_r = if r.is_finite() { r.clamp(-4.0, 4.0) } else { 0.0 };
+
+        if self.buf.is_empty() {
+            if fb <= 0.01 || delay_samples == 0 || send <= 1e-6 {
+                return (0.0, 0.0);
+            }
+            let alloc_frames = self.max_frames.max(delay_samples.min(self.max_frames) + 1);
+            self.buf = vec![0.0_f32; alloc_frames * 2];
+            self.write_idx = 0;
+        }
+
+        let len_frames = self.buf.len() / 2;
+        if len_frames < 2 {
+            return (0.0, 0.0);
+        }
+
+        let delay = delay_samples.clamp(1, len_frames - 1);
+        let read_idx = (self.write_idx + len_frames - delay) % len_frames;
+        let wet_l = self.buf[read_idx * 2];
+        let wet_r = self.buf[read_idx * 2 + 1];
+
+        let mut next_l = in_l * send + wet_l * fb;
+        let mut next_r = in_r * send + wet_r * fb;
+
+        if !next_l.is_finite() || next_l.abs() < 1e-20 {
+            next_l = 0.0;
+        } else {
+            next_l = next_l.clamp(-2.0, 2.0);
+        }
+        if !next_r.is_finite() || next_r.abs() < 1e-20 {
+            next_r = 0.0;
+        } else {
+            next_r = next_r.clamp(-2.0, 2.0);
+        }
+
+        self.buf[self.write_idx * 2] = next_l;
+        self.buf[self.write_idx * 2 + 1] = next_r;
+        self.write_idx = (self.write_idx + 1) % len_frames;
+
+        (wet_l, wet_r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2681,5 +2867,86 @@ mod tests {
         assert!(anchored.continuity_clamped);
         assert!((anchored.effective_lufs.unwrap() - (-17.5)).abs() < 0.05);
         assert!((anchored.effective_lufs.unwrap() - (-18.5)).abs() <= 1.5);
+    }
+
+    #[test]
+    fn stereo_echo_bus_lazy_alloc_stability_zero_nan_and_decay() {
+        let mut bus = StereoEchoBus::new(48_000.0);
+        assert!(!bus.is_allocated(), "StereoEchoBus must allocate zero heap when unused");
+
+        // Below feedback/delay thresholds -> stays unallocated and silent
+        assert_eq!(bus.process_stereo(0.8, -0.8, 0.5, 4800, 0.005), (0.0, 0.0));
+        assert_eq!(bus.process_stereo(0.8, -0.8, 0.5, 0, 0.5), (0.0, 0.0));
+        assert!(!bus.is_allocated());
+
+        // Impulse at frame 0 with 100ms delay (4800 frames) and 0.5 feedback
+        let delay = 4800usize;
+        let (l0, r0) = bus.process_stereo(1.0, -0.5, 0.8, delay, 0.5);
+        assert!(bus.is_allocated());
+        assert_eq!((l0, r0), (0.0, 0.0));
+
+        let mut tap1 = (0.0f32, 0.0f32);
+        let mut tap2 = (0.0f32, 0.0f32);
+        let mut tap3 = (0.0f32, 0.0f32);
+        for f in 1..=(delay * 3 + 10) {
+            let out = bus.process_stereo(0.0, 0.0, 0.0, delay, 0.5);
+            assert!(out.0.is_finite() && out.1.is_finite());
+            if f == delay {
+                tap1 = out;
+            } else if f == delay * 2 {
+                tap2 = out;
+            } else if f == delay * 3 {
+                tap3 = out;
+            }
+        }
+
+        // Geometric decay: tap1 ~ (0.8, -0.4), tap2 ~ (0.4, -0.2), tap3 ~ (0.2, -0.1)
+        assert!((tap1.0 - 0.8).abs() < 1e-4 && (tap1.1 + 0.4).abs() < 1e-4);
+        assert!((tap2.0 - 0.4).abs() < 1e-4 && (tap2.1 + 0.2).abs() < 1e-4);
+        assert!((tap3.0 - 0.2).abs() < 1e-4 && (tap3.1 + 0.1).abs() < 1e-4);
+
+        // Zero-NaN safety with extreme/non-finite inputs
+        let bad = bus.process_stereo(f32::NAN, f32::INFINITY, f32::NAN, delay, f32::INFINITY);
+        assert!(bad.0.is_finite() && bad.1.is_finite());
+        for _ in 0..(delay * 12) {
+            let out = bus.process_stereo(0.0, 0.0, 0.0, delay, 0.5);
+            assert!(out.0.is_finite() && out.1.is_finite() && out.0.abs() <= 2.0);
+        }
+        let tail = bus.process_stereo(0.0, 0.0, 0.0, delay, 0.5);
+        assert!(tail.0.abs() < 0.01 && tail.1.abs() < 0.01);
+
+        // Reset releases heap buffer
+        bus.reset();
+        assert!(!bus.is_allocated());
+    }
+
+    #[test]
+    fn myxer_native_plan_serde_and_sanitization() {
+        let plan = serde_json::from_value::<MyxerNativePlan>(serde_json::json!({
+            "moveKind": "vocal_relay",
+            "crossfadeSecs": 7.5,
+            "mixOutSec": 182.4,
+            "cueInSec": 8.0,
+            "bassSwapAtFraction": 0.99,
+            "initialPlaybackRate": 1.5,
+            "postMixReturnBars": 4,
+            "vocalDuckDb": 18.0,
+            "echoDelaySec": 2.5,
+            "echoFeedback": 0.95
+        }))
+        .expect("MyxerNativePlan should deserialize from camelCase JSON")
+        .sanitized();
+
+        assert_eq!(plan.move_kind, "vocal_relay");
+        assert!((plan.crossfade_secs - 7.5).abs() < 1e-5);
+        assert_eq!(plan.mix_out_sec, Some(182.4));
+        assert_eq!(plan.cue_in_sec, 8.0);
+        assert!((plan.bass_swap_at_fraction - 0.85).abs() < 1e-5);
+        assert!((plan.initial_playback_rate - 1.18).abs() < 1e-5);
+        assert_eq!(plan.post_mix_return_bars, 4);
+        assert!((plan.vocal_duck_db - 12.0).abs() < 1e-5);
+        assert!((plan.echo_delay_sec - 1.2).abs() < 1e-5);
+        assert!((plan.echo_feedback - 0.75).abs() < 1e-5);
+        assert!(plan.is_echo_enabled());
     }
 }

@@ -16,6 +16,23 @@ fn main() {
         }
     })));
 
+    #[cfg(target_os = "linux")]
+    {
+        let stdout_mpris = Arc::clone(&stdout);
+        emify_audio::mpris_linux::init_global_mpris(Arc::new(move |cmd_data: serde_json::Value| {
+            let notif = serde_json::json!({
+                "event": "media_command",
+                "data": cmd_data,
+            });
+            if let Ok(line) = serde_json::to_string(&notif) {
+                if let Ok(mut out) = stdout_mpris.lock() {
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+            }
+        }));
+    }
+
     // Emit initial ready event
     if let Ok(ready) = serde_json::to_string(&EngineEvent::State(engine.get_state())) {
         if let Ok(mut out) = stdout.lock() {

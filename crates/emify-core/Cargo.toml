@@ -11,6 +11,8 @@ reqwest.workspace = true
 thiserror.workspace = true
 md5.workspace = true
 uuid.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 tokio.workspace = true
+tempfile = "3"

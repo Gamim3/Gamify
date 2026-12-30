@@ -461,6 +461,7 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       );
 
       const engine = new DualDeckAudioEngine();
+      engine.setTransitionMode("auto_mix");
       const [deckA, deckB] = createdAudioElements;
       expect(deckA).toBeDefined();
       expect(deckB).toBeDefined();
@@ -583,6 +584,7 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       const createdAudioElements = stubSpyAudio();
 
       const engine = new DualDeckAudioEngine();
+      engine.setTransitionMode("auto_mix");
       const [deckA, deckB] = createdAudioElements;
       const trackA = makeStreamTrack({
         id: "cancel-a",
@@ -683,6 +685,7 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       const mock = createMockAudioContext("running");
       const createdAudioElements = stubSpyAudio();
       const engine = new DualDeckAudioEngine();
+      engine.setTransitionMode("auto_mix");
       const [deckA, deckB] = createdAudioElements;
       const trackA = makeStreamTrack({
         id: "skip-a",
@@ -721,6 +724,7 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       const createdAudioElements = stubSpyAudio();
 
       const engine = new DualDeckAudioEngine();
+      engine.setTransitionMode("auto_mix");
       const [deckA, deckB] = createdAudioElements;
       const trackA = makeStreamTrack({
         id: "rep1-a",
@@ -936,6 +940,7 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       const createdAudioElements = stubSpyAudio();
 
       const engine = new DualDeckAudioEngine();
+      engine.setTransitionMode("auto_mix");
       const [deckA, deckB] = createdAudioElements;
       const trackA = makeStreamTrack({
         id: "blob-a",
@@ -1416,6 +1421,7 @@ describe("M3 — Audio DSP, Karaoke Stage, NowPlayingOverlay & EqualizerModal", 
       const mock = createMockAudioContext("running");
       const createdAudioElements = stubSpyAudio();
       const engine = new DualDeckAudioEngine();
+      engine.setTransitionMode("auto_mix");
       const [deckA, deckB] = createdAudioElements;
 
       const track = makeStreamTrack({

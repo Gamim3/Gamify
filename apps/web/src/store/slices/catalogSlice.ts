@@ -6,6 +6,19 @@ import {
   applyGamifyTagsToTracks,
 } from "../../lib/gamifyTagStore";
 import { matchesLocalizedSearch } from "../../lib/localizationStore";
+import { setPlayHistoryServerKey } from "../../lib/playHistory";
+import {
+  THIN_VIEW_WORKING_SET_MAX,
+  isThinViewEnabled,
+  sharedWorkingSetLru,
+  thinExportFlowCorpus,
+  thinGetAlbumTracks,
+  thinGetArtistTracks,
+  thinGetCounts,
+  thinGetWorkingSet,
+  thinSearchAll,
+  thinUpsertTracks,
+} from "../../lib/thinViewBridge";
 import {
   DEMO_ALBUMS,
   DEMO_GENRES,
@@ -160,13 +173,19 @@ export interface CatalogSlice {
 
   tracks: Track[];
   albums: Album[];
+  totalTrackCount: number;
   totalAlbumCount: number;
+  totalArtistCount: number;
+  thinViewActive: boolean;
   artists: ArtistSummary[];
   playlists: PlaylistSummary[];
   genres: GenreItem[];
   mixes: MixCard[];
 
   getTotalAlbumCount: () => number;
+  getCatalogServerKey: () => string;
+  ensureFullCatalogLoaded: () => Promise<Track[]>;
+  releaseFullCatalogToWorkingSet: () => Promise<void>;
 
   navigate: (
     tab: NavTab,
@@ -217,6 +236,38 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
   let artistDetailSeq = 0;
   let playlistDetailSeq = 0;
 
+  const resolveCatalogServerKey = (): string => {
+    const cfg = get().serverConfig;
+    if (cfg.demoMode) return "demo";
+    if (cfg.localOnlyMode) return "local";
+    const url = (cfg.navidromeUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+    const user = (cfg.username || "").trim().toLowerCase();
+    const key = url ? `${cfg.providerType || "subsonic"}::${url}::${user || "anon"}` : "default";
+    setPlayHistoryServerKey(key);
+    return key;
+  };
+
+  const buildBoundedWorkingSet = (
+    sqliteWorkingSet: readonly Track[],
+    extraPriority: readonly Track[] = []
+  ): Track[] => {
+    const st = get();
+    const seen = new Set<string>();
+    const result: Track[] = [];
+    const pushIfRoom = (track: Track | null | undefined) => {
+      if (!track?.id || seen.has(track.id) || result.length >= THIN_VIEW_WORKING_SET_MAX) return;
+      seen.add(track.id);
+      result.push(track);
+      sharedWorkingSetLru.set(track);
+    };
+    pushIfRoom(st.currentTrack);
+    for (const qTrack of st.queue) pushIfRoom(qTrack);
+    for (const pTrack of extraPriority) pushIfRoom(pTrack);
+    for (const wsTrack of sqliteWorkingSet) pushIfRoom(wsTrack);
+    for (const locTrack of st.localTracks) pushIfRoom(locTrack);
+    return result;
+  };
+
   const loadAlbumDetailData = async (album: Album) => {
     const seq = ++albumDetailSeq;
     set({ selectedAlbum: applyGamifyTagsToAlbum(album), loadingDetail: true });
@@ -229,7 +280,23 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
         return;
       } catch {
         if (seq !== albumDetailSeq) return;
-        // fallback to local filter
+        // fallback to SQLite or local filter
+      }
+    }
+    if (isThinViewEnabled() && !get().serverConfig.demoMode) {
+      try {
+        const sqliteTracks = await thinGetAlbumTracks(resolveCatalogServerKey(), {
+          albumId: album.id,
+          albumName: album.name,
+          artistName: album.artist,
+        });
+        if (seq !== albumDetailSeq) return;
+        if (sqliteTracks.length > 0) {
+          set({ selectedAlbumTracks: applyGamifyTagsToTracks(sqliteTracks), loadingDetail: false });
+          return;
+        }
+      } catch {
+        if (seq !== albumDetailSeq) return;
       }
     }
     if (seq !== albumDetailSeq) return;
@@ -368,9 +435,23 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
     const matchingAlbums = get().albums.filter(
       (a) => a.artist.toLowerCase() === artistName.toLowerCase()
     );
-    const matchingTracks = get()
+    let matchingTracks = get()
       .tracks.filter((t) => t.artist.toLowerCase() === artistName.toLowerCase())
       .sort((a, b) => (b.plays ?? 0) - (a.plays ?? 0));
+    if (isThinViewEnabled() && !get().serverConfig.demoMode) {
+      try {
+        const sqliteTracks = await thinGetArtistTracks(
+          resolveCatalogServerKey(),
+          matchedSummary?.name ?? artistName
+        );
+        if (seq !== artistDetailSeq) return;
+        if (sqliteTracks.length > 0) {
+          matchingTracks = sqliteTracks.sort((a, b) => (b.plays ?? 0) - (a.plays ?? 0));
+        }
+      } catch {
+        if (seq !== artistDetailSeq) return;
+      }
+    }
     set({
       selectedArtist: {
         id: resolvedId || artistName,
@@ -524,11 +605,14 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
 
     tracks: DEMO_TRACKS,
     albums: DEMO_ALBUMS,
+    totalTrackCount: DEMO_TRACKS.length,
     totalAlbumCount: computeTotalAlbumCount(
       DEMO_ALBUMS,
       deriveArtistsFromCatalog(DEMO_TRACKS, DEMO_ALBUMS),
       DEMO_TRACKS
     ),
+    totalArtistCount: deriveArtistsFromCatalog(DEMO_TRACKS, DEMO_ALBUMS).length,
+    thinViewActive: false,
     artists: deriveArtistsFromCatalog(DEMO_TRACKS, DEMO_ALBUMS),
     playlists: DEMO_PLAYLISTS,
     genres: DEMO_GENRES,
@@ -536,7 +620,37 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
 
     getTotalAlbumCount: () => {
       const s = get();
+      if (s.thinViewActive && s.totalAlbumCount > 0) return s.totalAlbumCount;
       return computeTotalAlbumCount(s.albums, s.artists, s.tracks);
+    },
+
+    getCatalogServerKey: () => resolveCatalogServerKey(),
+
+    ensureFullCatalogLoaded: async () => {
+      const s = get();
+      if (isThinViewEnabled() && s.thinViewActive && !s.serverConfig.demoMode) {
+        const corpus = await thinExportFlowCorpus(resolveCatalogServerKey()).catch(() => [] as Track[]);
+        if (corpus.length > 0) return corpus;
+      }
+      return s.tracks;
+    },
+
+    releaseFullCatalogToWorkingSet: async () => {
+      if (!isThinViewEnabled() || get().serverConfig.demoMode) return;
+      const serverKey = resolveCatalogServerKey();
+      const [ws, counts] = await Promise.all([
+        thinGetWorkingSet(serverKey, 250).catch(() => [] as Track[]),
+        thinGetCounts(serverKey),
+      ]);
+      if (ws.length === 0 && !counts) return;
+      const bounded = buildBoundedWorkingSet(ws);
+      set((s) => ({
+        tracks: bounded.length > 0 ? bounded : s.tracks.slice(0, THIN_VIEW_WORKING_SET_MAX),
+        totalTrackCount: counts?.totalTracks ?? Math.max(s.totalTrackCount, bounded.length),
+        totalAlbumCount: counts?.totalAlbums ?? s.totalAlbumCount,
+        totalArtistCount: counts?.totalArtists ?? s.totalArtistCount,
+        thinViewActive: true,
+      }));
     },
 
     navigate: (tab, params = {}, options = {}) => {
@@ -878,61 +992,169 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
         };
 
         const activeProvider = provider!;
-        const [albumsRes, artistsRes, playlistsRes, genresRes, songsRes] = await Promise.allSettled([
-          fetchAllAlbums(),
-          activeProvider.getArtists(),
-          activeProvider.getPlaylists(),
-          activeProvider.getGenres ? activeProvider.getGenres() : Promise.resolve(get().genres),
-          fetchAllSongs(),
-        ]);
+        const useThinView = isThinViewEnabled();
 
-        const localPrivate = get().localTracks;
-        const prevTracksById = new Map(get().tracks.map((t) => [t.id, t]));
-        const nextAlbums = applyGamifyTagsToAlbums(
-          albumsRes.status === "fulfilled" && albumsRes.value.length > 0
-            ? albumsRes.value
-            : get().albums
-        );
-        const nextArtists = artistsRes.status === "fulfilled" ? artistsRes.value : get().artists;
-        const nextPlaylists = playlistsRes.status === "fulfilled" ? playlistsRes.value : get().playlists;
-        const nextGenres = genresRes.status === "fulfilled" ? genresRes.value : get().genres;
+        if (useThinView) {
+          const serverKey = resolveCatalogServerKey();
+          const localPrivate = get().localTracks;
+          const prevDownloadedById = new Map(
+            get()
+              .tracks.filter((t) => t.source === "downloaded")
+              .map((t) => [t.id, t])
+          );
 
-        const patch: Partial<ReturnType<typeof get>> = {
-          albums: nextAlbums,
-          albumsHasMore: false,
-          artists: nextArtists,
-          playlists: nextPlaylists,
-          genres: nextGenres,
-        };
+          const streamPagesToSqlite = async (): Promise<number> => {
+            const PAGE_SIZE = 500;
+            const MAX_PAGES = 60;
+            let totalUpserted = 0;
+            let firstBatch = true;
 
-        if (songsRes.status === "fulfilled" && songsRes.value.length > 0) {
-          const freshServer = songsRes.value.map((tr) => {
-            const prev = prevTracksById.get(tr.id);
-            if (prev && prev.source === "downloaded") {
-              return {
-                ...tr,
-                source: "downloaded" as const,
-                streamUrl: prev.streamUrl || tr.streamUrl,
-              };
+            if (localPrivate.length > 0) {
+              const taggedLocal = applyGamifyTagsToTracks(localPrivate);
+              await thinUpsertTracks(serverKey, taggedLocal, true);
+              totalUpserted += taggedLocal.length;
+              firstBatch = false;
             }
-            return tr;
-          });
-          const seen = new Set(localPrivate.map((t) => t.id));
-          const mergedTracks = applyGamifyTagsToTracks([
-            ...localPrivate,
-            ...freshServer.filter((t) => !seen.has(t.id)),
+
+            const seenIds = new Set<string>(localPrivate.map((t) => t.id));
+            for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+              const offset = pageIdx * PAGE_SIZE;
+              const rawPage = client
+                ? await client.getSongsPage(PAGE_SIZE, offset).catch(() => [] as Track[])
+                : await activeProvider.getTracks(PAGE_SIZE, offset).catch(() => [] as Track[]);
+              if (rawPage.length === 0) break;
+
+              const freshPage: Track[] = [];
+              for (const tr of rawPage) {
+                if (seenIds.has(tr.id)) continue;
+                seenIds.add(tr.id);
+                const prev = prevDownloadedById.get(tr.id);
+                freshPage.push(
+                  prev
+                    ? {
+                        ...tr,
+                        source: "downloaded" as const,
+                        streamUrl: prev.streamUrl || tr.streamUrl,
+                      }
+                    : tr
+                );
+              }
+
+              if (freshPage.length > 0) {
+                const taggedPage = applyGamifyTagsToTracks(freshPage);
+                await thinUpsertTracks(serverKey, taggedPage, firstBatch);
+                firstBatch = false;
+                totalUpserted += taggedPage.length;
+              }
+              if (rawPage.length < PAGE_SIZE || freshPage.length === 0) break;
+            }
+            return totalUpserted;
+          };
+
+          const [albumsRes, artistsRes, playlistsRes, genresRes, upsertedRes] =
+            await Promise.allSettled([
+              fetchAllAlbums(),
+              activeProvider.getArtists(),
+              activeProvider.getPlaylists(),
+              activeProvider.getGenres ? activeProvider.getGenres() : Promise.resolve(get().genres),
+              streamPagesToSqlite(),
+            ]);
+
+          const nextAlbums = applyGamifyTagsToAlbums(
+            albumsRes.status === "fulfilled" && albumsRes.value.length > 0
+              ? albumsRes.value
+              : get().albums
+          );
+          const nextArtists = artistsRes.status === "fulfilled" ? artistsRes.value : get().artists;
+          const nextPlaylists =
+            playlistsRes.status === "fulfilled" ? playlistsRes.value : get().playlists;
+          const nextGenres = genresRes.status === "fulfilled" ? genresRes.value : get().genres;
+
+          const [counts, workingSet] = await Promise.all([
+            thinGetCounts(serverKey),
+            thinGetWorkingSet(serverKey, 250).catch(() => [] as Track[]),
           ]);
-          patch.tracks = mergedTracks;
-          patch.tracksHasMore = false;
+          const boundedTracks = buildBoundedWorkingSet(workingSet);
+          const upsertedCount = upsertedRes.status === "fulfilled" ? upsertedRes.value : 0;
+
+          set({
+            albums: nextAlbums,
+            albumsHasMore: false,
+            artists: nextArtists,
+            playlists: nextPlaylists,
+            genres: nextGenres,
+            ...(boundedTracks.length > 0 ? { tracks: boundedTracks } : {}),
+            tracksHasMore: false,
+            thinViewActive: true,
+            totalTrackCount:
+              counts?.totalTracks ?? Math.max(upsertedCount, boundedTracks.length),
+            totalAlbumCount:
+              counts?.totalAlbums ??
+              computeTotalAlbumCount(nextAlbums, nextArtists, boundedTracks),
+            totalArtistCount: counts?.totalArtists ?? nextArtists.length,
+          });
+        } else {
+          const [albumsRes, artistsRes, playlistsRes, genresRes, songsRes] =
+            await Promise.allSettled([
+              fetchAllAlbums(),
+              activeProvider.getArtists(),
+              activeProvider.getPlaylists(),
+              activeProvider.getGenres ? activeProvider.getGenres() : Promise.resolve(get().genres),
+              fetchAllSongs(),
+            ]);
+
+          const localPrivate = get().localTracks;
+          const prevTracksById = new Map(get().tracks.map((t) => [t.id, t]));
+          const nextAlbums = applyGamifyTagsToAlbums(
+            albumsRes.status === "fulfilled" && albumsRes.value.length > 0
+              ? albumsRes.value
+              : get().albums
+          );
+          const nextArtists = artistsRes.status === "fulfilled" ? artistsRes.value : get().artists;
+          const nextPlaylists =
+            playlistsRes.status === "fulfilled" ? playlistsRes.value : get().playlists;
+          const nextGenres = genresRes.status === "fulfilled" ? genresRes.value : get().genres;
+
+          const patch: Partial<ReturnType<typeof get>> = {
+            albums: nextAlbums,
+            albumsHasMore: false,
+            artists: nextArtists,
+            playlists: nextPlaylists,
+            genres: nextGenres,
+          };
+
+          if (songsRes.status === "fulfilled" && songsRes.value.length > 0) {
+            const freshServer = songsRes.value.map((tr) => {
+              const prev = prevTracksById.get(tr.id);
+              if (prev && prev.source === "downloaded") {
+                return {
+                  ...tr,
+                  source: "downloaded" as const,
+                  streamUrl: prev.streamUrl || tr.streamUrl,
+                };
+              }
+              return tr;
+            });
+            const seen = new Set(localPrivate.map((t) => t.id));
+            const mergedTracks = applyGamifyTagsToTracks([
+              ...localPrivate,
+              ...freshServer.filter((t) => !seen.has(t.id)),
+            ]);
+            patch.tracks = mergedTracks;
+            patch.tracksHasMore = false;
+            patch.totalTrackCount = mergedTracks.length;
+          }
+
+          patch.totalAlbumCount = computeTotalAlbumCount(
+            nextAlbums,
+            nextArtists,
+            patch.tracks ?? get().tracks
+          );
+          patch.totalArtistCount = nextArtists.length;
+          patch.thinViewActive = false;
+
+          set(patch);
         }
-
-        patch.totalAlbumCount = computeTotalAlbumCount(
-          nextAlbums,
-          nextArtists,
-          patch.tracks ?? get().tracks
-        );
-
-        set(patch);
 
         const curAlbum = get().selectedAlbum;
         if (curAlbum) {
@@ -1249,22 +1471,43 @@ export const createCatalogSlice: EmifySliceCreator<CatalogSlice> = (set, get) =>
         ),
       });
 
+      const mergeById = <T extends { id: string }>(primary: T[], extra: T[]): T[] => {
+        const seen = new Set(primary.map((item) => item.id));
+        const out = [...primary];
+        for (const item of extra) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            out.push(item);
+          }
+        }
+        return out;
+      };
+
+      if (isThinViewEnabled() && !get().serverConfig.demoMode) {
+        try {
+          const sqliteRes = await thinSearchAll(resolveCatalogServerKey(), q, 30);
+          if (
+            sqliteRes.tracks.length > 0 ||
+            sqliteRes.albums.length > 0 ||
+            sqliteRes.artists.length > 0
+          ) {
+            const local = localMatches();
+            return {
+              tracks: mergeById(sqliteRes.tracks, local.tracks),
+              albums: mergeById(sqliteRes.albums, local.albums),
+              artists: mergeById(sqliteRes.artists, local.artists),
+            };
+          }
+        } catch {
+          // Fall through to provider search
+        }
+      }
+
       const provider = getActiveMusicProvider();
       if (provider && !get().serverConfig.demoMode) {
         try {
           const res = await provider.search(q);
           const local = localMatches();
-          const mergeById = <T extends { id: string }>(primary: T[], extra: T[]): T[] => {
-            const seen = new Set(primary.map((item) => item.id));
-            const out = [...primary];
-            for (const item of extra) {
-              if (!seen.has(item.id)) {
-                seen.add(item.id);
-                out.push(item);
-              }
-            }
-            return out;
-          };
           return {
             tracks: mergeById(res.tracks, local.tracks),
             albums: mergeById(res.albums, local.albums),

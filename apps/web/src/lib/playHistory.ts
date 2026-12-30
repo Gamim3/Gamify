@@ -2,6 +2,7 @@ import type { Track } from "../types/music";
 import { IS_GAMIFY_LITE } from "./appFlavor";
 import { inferCamelotKey } from "./deepMixEngine";
 import { resolveCanonicalArtistKeys } from "./smartQueueFlowEngine";
+import { isThinViewEnabled, thinRecordPlay } from "./thinViewBridge";
 
 export type PlayServerType = "navidrome" | "jellyfin" | "plex" | "local";
 
@@ -167,6 +168,17 @@ function roundOneDecimal(value: number): number {
 
 const PLAY_HISTORY_KEY = "gamify_play_history_v1";
 const MAX_HISTORY_EVENTS = 5000;
+const MAX_THIN_VIEW_HISTORY_EVENTS = 500;
+
+let activePlayHistoryServerKey = "default";
+
+export function setPlayHistoryServerKey(serverKey: string | null): void {
+  activePlayHistoryServerKey = serverKey?.trim() || "default";
+}
+
+export function getPlayHistoryServerKey(): string {
+  return activePlayHistoryServerKey;
+}
 
 let memoryHistory: PlayHistoryEvent[] | null = null;
 let storageListenerAttached = false;
@@ -307,10 +319,33 @@ export function recordPlayEvent(
   };
 
   list.push(event);
-  if (list.length > MAX_HISTORY_EVENTS) {
-    list.splice(0, list.length - MAX_HISTORY_EVENTS);
+  const maxEvents = isThinViewEnabled() ? MAX_THIN_VIEW_HISTORY_EVENTS : MAX_HISTORY_EVENTS;
+  if (list.length > maxEvents) {
+    list.splice(0, list.length - maxEvents);
   }
   saveHistory(list);
+
+  // Mirror timestamped play event to native Rust SQLite catalog when available
+  if (isThinViewEnabled()) {
+    void thinRecordPlay(activePlayHistoryServerKey, {
+      trackId: event.trackId,
+      title: event.title,
+      artist: event.artist,
+      album: event.album,
+      genre: event.genre ?? null,
+      durationSecs: event.durationSecs,
+      playedAt: event.playedAt,
+      listenedSecs: event.listenedSecs ?? null,
+      completionPct: event.completionPct ?? null,
+      outcome: event.outcome ?? null,
+      serverType: event.serverType ?? "navidrome",
+      bpm: event.bpm ?? null,
+      camelotKey: event.camelotKey ?? null,
+      format: event.format ?? null,
+      lossless: typeof event.lossless === "boolean" ? event.lossless : null,
+      afkDampened: Boolean(event.afkDampened),
+    });
+  }
 }
 
 export function getPlayHistory(sinceMs?: number): PlayHistoryEvent[] {

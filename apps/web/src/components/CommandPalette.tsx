@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import { IS_GAMIFY_LITE } from "../lib/appFlavor";
 import { fuzzyMatchAny } from "../lib/fuzzySearch";
+import { isThinViewEnabled, thinSearchAll } from "../lib/thinViewBridge";
+import type { Album, ArtistSummary, Track } from "../types/music";
 import {
   filterTracks,
   findMatchingLyricSnippet,
@@ -50,6 +52,9 @@ export function CommandPalette({
   const albums = useEmifyStore((s) => s.albums);
   const artists = useEmifyStore((s) => s.artists);
   const playlists = useEmifyStore((s) => s.playlists);
+  const thinViewActive = useEmifyStore((s) => s.thinViewActive);
+  const demoMode = useEmifyStore((s) => s.serverConfig.demoMode);
+  const getCatalogServerKey = useEmifyStore((s) => s.getCatalogServerKey);
   const isPlaying = useEmifyStore((s) => s.isPlaying);
   const transitionMode = useEmifyStore((s) => s.transitionMode);
   const karaokeEnabled = useEmifyStore((s) => s.karaokeEnabled);
@@ -70,7 +75,38 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [lyricsIndexTick, setLyricsIndexTick] = useState(0);
+  const [thinSearchResults, setThinSearchResults] = useState<{
+    tracks: Track[];
+    albums: Album[];
+    artists: ArtistSummary[];
+  } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open || !thinViewActive || demoMode || !isThinViewEnabled()) {
+      setThinSearchResults(null);
+      return;
+    }
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setThinSearchResults(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void thinSearchAll(getCatalogServerKey(), trimmed, 16)
+        .then((res) => {
+          if (!cancelled) setThinSearchResults(res);
+        })
+        .catch(() => {
+          if (!cancelled) setThinSearchResults(null);
+        });
+    }, 75);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query, thinViewActive, demoMode, getCatalogServerKey]);
 
   useEffect(() => {
     if (open) {
@@ -103,13 +139,29 @@ export function CommandPalette({
       {
         id: "act-automix",
         group: "Actions",
-        label: transitionMode === "auto_mix" ? "Switch to Gapless Mode" : "Enable FlowMix Transitions",
+        label: !IS_GAMIFY_LITE
+          ? transitionMode === "myxer"
+            ? "Switch to Gapless Mode"
+            : "Enable Myxer v3 Transitions"
+          : transitionMode === "auto_mix"
+            ? "Switch to Gapless Mode"
+            : "Enable FlowMix Transitions",
         subtitle: `Current: ${transitionMode.replace("_", " ")}`,
         icon: Sparkles,
         run: () => {
-          const next = transitionMode === "auto_mix" ? "gapless" : "auto_mix";
+          const next = !IS_GAMIFY_LITE
+            ? transitionMode === "myxer"
+              ? "gapless"
+              : "myxer"
+            : transitionMode === "auto_mix"
+              ? "gapless"
+              : "auto_mix";
           setTransitionMode(next);
-          notify(`Transition mode: ${next === "auto_mix" ? "FlowMix" : "Gapless"}`);
+          notify(
+            `Transition mode: ${
+              next === "myxer" ? "Myxer v3" : next === "auto_mix" ? "FlowMix" : "Gapless"
+            }`
+          );
         },
       },
       {
@@ -193,8 +245,18 @@ export function CommandPalette({
           });
         }
       } else {
-        for (const t of tracks) {
-          if (match(t.title, `${t.artist} ${t.album}`)) {
+        const searchTracksPool =
+          thinSearchResults && thinSearchResults.tracks.length > 0
+            ? [
+                ...thinSearchResults.tracks,
+                ...tracks.filter((t) => !thinSearchResults.tracks.some((st) => st.id === t.id)),
+              ]
+            : tracks;
+        for (const t of searchTracksPool) {
+          if (
+            (thinSearchResults && thinSearchResults.tracks.some((st) => st.id === t.id)) ||
+            match(t.title, `${t.artist} ${t.album}`)
+          ) {
             out.push({
               id: `trk-${t.id}`,
               group: "Tracks",
@@ -202,14 +264,24 @@ export function CommandPalette({
               subtitle: `${t.artist} · ${t.album}`,
               icon: Music,
               cover: t.coverArtUrl,
-              run: () => playTrack(t, tracks),
+              run: () => playTrack(t, searchTracksPool),
             });
             if (out.filter((x) => x.group === "Tracks").length >= 6) break;
           }
         }
       }
-      for (const a of albums) {
-        if (match(a.name, a.artist)) {
+      const searchAlbumsPool =
+        thinSearchResults && thinSearchResults.albums.length > 0
+          ? [
+              ...thinSearchResults.albums,
+              ...albums.filter((a) => !thinSearchResults.albums.some((sa) => sa.id === a.id)),
+            ]
+          : albums;
+      for (const a of searchAlbumsPool) {
+        if (
+          (thinSearchResults && thinSearchResults.albums.some((sa) => sa.id === a.id)) ||
+          match(a.name, a.artist)
+        ) {
           out.push({
             id: `alb-${a.id}`,
             group: "Albums",
@@ -222,8 +294,18 @@ export function CommandPalette({
           if (out.filter((x) => x.group === "Albums").length >= 4) break;
         }
       }
-      for (const ar of artists) {
-        if (match(ar.name)) {
+      const searchArtistsPool =
+        thinSearchResults && thinSearchResults.artists.length > 0
+          ? [
+              ...thinSearchResults.artists,
+              ...artists.filter((ar) => !thinSearchResults.artists.some((sa) => sa.id === ar.id)),
+            ]
+          : artists;
+      for (const ar of searchArtistsPool) {
+        if (
+          (thinSearchResults && thinSearchResults.artists.some((sa) => sa.id === ar.id)) ||
+          match(ar.name)
+        ) {
           out.push({
             id: `art-${ar.id}`,
             group: "Artists",
@@ -263,6 +345,7 @@ export function CommandPalette({
   }, [
     query,
     lyricsIndexTick,
+    thinSearchResults,
     tracks,
     albums,
     artists,

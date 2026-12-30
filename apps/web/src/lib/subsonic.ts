@@ -389,7 +389,7 @@ export class SubsonicClient {
     return body as unknown as T;
   }
 
-  getCoverArtUrl(coverArtId?: string, size = 300): string | undefined {
+  getCoverArtUrl(coverArtId?: string, size = 180): string | undefined {
     if (!coverArtId) return undefined;
     const params = new URLSearchParams({
       u: this.username,

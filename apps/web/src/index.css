@@ -86,24 +86,55 @@ html[data-webkit-gtk="true"] [class*="backdrop-blur"] {
 }
 
 html[data-webkit-gtk="true"] .glass-surface {
-  background: rgba(15, 16, 23, 0.94);
+  background: rgba(15, 16, 24, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 html[data-webkit-gtk="true"] .glass-panel {
-  background: rgba(17, 18, 26, 0.92);
+  background: rgba(16, 17, 26, 0.74);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 html[data-webkit-gtk="true"] .glass-card {
-  background: rgba(24, 25, 36, 0.78);
+  background: rgba(20, 21, 32, 0.68);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 html[data-webkit-gtk="true"] .glass-player {
-  background: rgba(13, 14, 22, 0.96);
+  background: rgba(13, 14, 22, 0.84);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+html[data-webkit-gtk="true"][data-theme="light"] .glass-surface,
+html[data-webkit-gtk="true"][data-theme="light"] .glass-panel,
+html[data-webkit-gtk="true"][data-theme="light"] .glass-card,
+html[data-webkit-gtk="true"][data-theme="light"] .glass-player,
+html[data-webkit-gtk="true"][data-theme="custom"][data-custom-base="light"] .glass-surface,
+html[data-webkit-gtk="true"][data-theme="custom"][data-custom-base="light"] .glass-panel,
+html[data-webkit-gtk="true"][data-theme="custom"][data-custom-base="light"] .glass-card,
+html[data-webkit-gtk="true"][data-theme="custom"][data-custom-base="light"] .glass-player {
+  background: rgba(255, 255, 255, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+html[data-webkit-gtk="true"][data-theme="frosted-grey"] .glass-surface,
+html[data-webkit-gtk="true"][data-theme="frosted-grey"] .glass-panel,
+html[data-webkit-gtk="true"][data-theme="frosted-grey"] .glass-card,
+html[data-webkit-gtk="true"][data-theme="frosted-grey"] .glass-player {
+  background: rgba(48, 56, 68, 0.76);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 html[data-webkit-gtk="true"] .blur-3xl,
 html[data-webkit-gtk="true"] .blur-2xl {
   filter: blur(24px) !important;
+}
+
+/* Clamp arbitrary blur-[110px]..blur-[155px] on WebKitGTK so live aurora/mesh modes never
+   overflow WebKitGTK's blur surface cap into a flat grey rectangle. */
+html[data-webkit-gtk="true"] .emify-ambient-img,
+html[data-webkit-gtk="true"] .emify-ambient-orb {
+  filter: blur(36px) saturate(145%) !important;
 }
 
 .specular-top {
@@ -1935,4 +1966,56 @@ html[data-theme="custom"][data-backdrop="custom-media"] .emify-shell-chrome {
   --shell-mid: var(--custom-mid, rgba(16, 18, 30, 0.18));
   --shell-dock: var(--custom-dock, rgba(18, 20, 32, 0.72));
   --shell-dock-border: var(--custom-dock-border, rgba(139, 92, 246, 0.22));
+}
+
+/* ============================================================================
+ * "Lite Glass (Once-Per-Song)" — Zero live GPU backdrop-filter FBOs
+ * Disables continuous backdrop-filter recompositing across panels/cards/player
+ * and replaces them with translucent frosted tints + glass rim highlights so
+ * the pre-blurred 192x120 song backdrop glows naturally through every surface.
+ * ============================================================================ */
+html[data-lite-glass="true"] .glass-surface,
+html[data-lite-glass="true"] .glass-panel,
+html[data-lite-glass="true"] .glass-card,
+html[data-lite-glass="true"] .glass-player,
+html[data-lite-glass="true"] .emify-shell-chrome,
+html[data-lite-glass="true"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-lite-glass="true"] .glass-surface,
+html[data-lite-glass="true"] .glass-panel {
+  background: rgba(16, 17, 26, 0.76);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085);
+}
+
+html[data-lite-glass="true"] .glass-card {
+  background: rgba(16, 17, 26, 0.68);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085);
+}
+
+html[data-lite-glass="true"] .glass-player {
+  background: rgba(14, 15, 23, 0.84);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085);
+}
+
+html[data-lite-glass="true"][data-theme="light"] .glass-surface,
+html[data-lite-glass="true"][data-theme="light"] .glass-panel,
+html[data-lite-glass="true"][data-theme="light"] .glass-card,
+html[data-lite-glass="true"][data-theme="light"] .glass-player,
+html[data-lite-glass="true"][data-theme="custom"][data-custom-base="light"] .glass-surface,
+html[data-lite-glass="true"][data-theme="custom"][data-custom-base="light"] .glass-panel,
+html[data-lite-glass="true"][data-theme="custom"][data-custom-base="light"] .glass-card,
+html[data-lite-glass="true"][data-theme="custom"][data-custom-base="light"] .glass-player {
+  background: rgba(255, 255, 255, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+html[data-lite-glass="true"][data-theme="frosted-grey"] .glass-surface,
+html[data-lite-glass="true"][data-theme="frosted-grey"] .glass-panel,
+html[data-lite-glass="true"][data-theme="frosted-grey"] .glass-card,
+html[data-lite-glass="true"][data-theme="frosted-grey"] .glass-player {
+  background: rgba(48, 56, 68, 0.76);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
