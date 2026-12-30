@@ -5,9 +5,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-if [ ! -f "${ROOT_DIR}/target/release/emify-app" ]; then
-  echo "Building Linux release binary first..."
-  (cd "${ROOT_DIR}" && pnpm --filter @emify/desktop-mobile tauri build --no-bundle)
+ELECTRON_BIN="${ROOT_DIR}/apps/desktop-electron/dist-electron/linux-unpacked/gamify"
+if [ ! -f "${ELECTRON_BIN}" ]; then
+  echo "Building Electron Linux bundle first..."
+  (cd "${ROOT_DIR}" && pnpm --filter @emify/web build && cargo build --release -p emify-audio --bin emify-audio-daemon && pnpm --filter @emify/desktop-electron build:dir)
 fi
 
 mkdir -p "${ROOT_DIR}/releases"
